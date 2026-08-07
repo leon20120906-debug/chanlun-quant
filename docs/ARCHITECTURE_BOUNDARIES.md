@@ -1,5 +1,11 @@
 # chan.py_ver8 architecture boundaries
 
+## Upstream acknowledgment
+
+The classical Chan structure layer (K-line combine / Bi / Seg / ZS-style centers and related models under `delivery/src/chan_recursive_engine/chan_core/`) is **based on** the open-source project **[chan.py](https://github.com/Vespa314/chan.py)** by [Vespa314](https://github.com/Vespa314).
+
+This repository adds recursive L0→L4 same-level engines, Rust acceleration, MT5/A-share delivery, and operational tooling. Please credit and license-respect the upstream project when redistributing.
+
 ## Current ownership
 
 This workspace is a cleaned monorepo layout evolved from the ver7 migration package.

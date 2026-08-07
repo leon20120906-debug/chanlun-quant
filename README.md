@@ -8,6 +8,27 @@
 
 ---
 
+## 致谢与上游依赖
+
+本仓库的**底层缠论结构实现**建立在开源项目 **[chan.py](https://github.com/Vespa314/chan.py)**（作者 [Vespa314](https://github.com/Vespa314)）之上。
+
+| 说明 | 内容 |
+|------|------|
+| 上游项目 | [https://github.com/Vespa314/chan.py](https://github.com/Vespa314/chan.py) |
+| 关系 | 笔 / 段 / 中枢 / K 线合并等经典结构层，源自或大量参考该项目的设计与实现 |
+| 本仓库增量 | L0→L4 同级别递推、Rust 加速与 MT5/A 股交付链路、sidepath 规则与工程化脚本等 |
+
+**特别感谢 Vespa314 与 chan.py 社区** 将缠论工程化并开源，使后续研究与改造成为可能。  
+使用或二次开发时，请同时尊重上游项目的许可证与署名要求；本仓库的改动与扩展并不代表上游作者观点。
+
+若你从本仓库受益，也请考虑给上游点星、阅读其文档，或按上游 LICENSE 履行义务：
+
+```text
+https://github.com/Vespa314/chan.py
+```
+
+---
+
 ## 30 秒了解结构
 
 ```text
@@ -172,6 +193,8 @@ pytest -q delivery/tests/test_json_contract.py delivery/tests/test_sidepath_mt5_
 ## 许可证
 
 见 [LICENSE](LICENSE)。第三方依赖遵循各自许可证。
+
+底层结构相关代码与思路依赖 **[Vespa314/chan.py](https://github.com/Vespa314/chan.py)**，请一并遵守该上游项目的开源许可与致谢要求。
 
 ---
 

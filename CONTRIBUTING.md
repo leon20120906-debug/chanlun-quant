@@ -1,5 +1,9 @@
 # Contributing
 
+## Upstream
+
+Core Chan structure concepts and much of the early engine design come from **[Vespa314/chan.py](https://github.com/Vespa314/chan.py)**. Keep that attribution visible in docs when you refactor `chan_core` or related modules. Do not remove LICENSE/attribution notices that belong to upstream code paths.
+
 ## Rules of the road
 
 1. **Do not rename** Python packages `chan_recursive_engine` / `mt5_sync_*` for cosmetic reasons.
