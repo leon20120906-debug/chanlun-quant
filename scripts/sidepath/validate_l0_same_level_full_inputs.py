@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 
+ROOT = Path(__file__).resolve().parents[1]
 from _paths import VER5_SRC as ENGINE, REPO_ROOT as ROOT, add_project_paths  # noqa: E402
 add_project_paths()
 sys.path.insert(0, str(ENGINE))

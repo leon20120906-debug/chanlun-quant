@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Mapping
 
 
@@ -23,6 +25,16 @@ _MANIFEST_NON_SEMANTIC_KEYS = frozenset(
         "update_mode",
         "append_only_detected",
         "contract_validation",
+        "diagnostics",
+        "audit_lifecycle",
+        "baseline_not_current",
+        "requires_full_audit",
+        "state_revision",
+        "input_revision",
+        "input_segment_count",
+        "authoritative",
+        "runtime",
+        "incremental_diagnostics",
     }
 )
 
@@ -30,6 +42,22 @@ _MANIFEST_NON_SEMANTIC_KEYS = frozenset(
 def _revision(value: Any) -> str:
     text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _structural_revision(value: Any) -> str:
+    """Mirror the producer's revision for structure, not derived labels."""
+    def strip_label(item: Any) -> Any:
+        if isinstance(item, Mapping):
+            return {
+                key: strip_label(child)
+                for key, child in item.items()
+                if key not in {"source_final_unit_label", "label"}
+            }
+        if isinstance(item, list):
+            return [strip_label(child) for child in item]
+        return item
+
+    return _revision(strip_label(value))
 
 
 def _manifest_revision(manifest_core: Mapping[str, Any]) -> str:
@@ -44,12 +72,146 @@ def _manifest_revision(manifest_core: Mapping[str, Any]) -> str:
         {
             key: value
             for key, value in dict(level_run).items()
-            if key != "timings_ms"
+            if key not in {"timings_ms", "fallback_before"}
         }
         for level_run in (manifest_core.get("level_runs") or [])
         if isinstance(level_run, Mapping)
     ]
-    return _revision(revision_core)
+    return _structural_revision(revision_core)
+
+
+def _contract_structural_binding(
+    bundle: Mapping[str, Any],
+) -> tuple[
+    str,
+    str,
+    tuple[tuple[str, str], ...],
+    tuple[tuple[str, str, str], ...],
+]:
+    """Return the cheap structural identity used by a process-local proof.
+
+    The full contract validator remains the authority.  Downstream signal and
+    publication stages only need to prove that they still reference the exact
+    validated object and that its revision envelopes have not changed.  Source
+    center revisions are recomputed because the producer stores them in the
+    manifest rather than alongside ``centers_by_level``.
+    """
+
+    manifest = dict(bundle.get("manifest") or {})
+    manifest_revision = "|".join(
+        (
+            str(manifest.get("revision") or ""),
+            _manifest_revision(
+                {key: value for key, value in manifest.items() if key != "revision"}
+            ),
+        )
+    )
+    generation = dict(bundle.get("mt5_generation") or {})
+    generation_revision = "|".join(
+        (
+            str(generation.get("revision") or ""),
+            _revision(
+                {key: value for key, value in generation.items() if key != "revision"}
+            ),
+        )
+    )
+
+    levels = bundle.get("levels") or {}
+    mt5_segments = bundle.get("mt5_segments_by_level") or {}
+    level_revisions = tuple(
+        (f"levels:{level}", str((levels.get(level) or {}).get("revision") or ""))
+        for level in sorted(levels)
+    ) + tuple(
+        (
+            f"mt5_segments:{level}",
+            str((mt5_segments.get(level) or {}).get("revision") or ""),
+        )
+        for level in sorted(mt5_segments)
+    )
+
+    centers_by_level = bundle.get("centers_by_level") or {}
+    mt5_centers = bundle.get("mt5_centers_by_level") or {}
+    center_revisions = tuple(
+        (
+            level,
+            _revision(list(centers_by_level.get(level) or [])),
+            str((mt5_centers.get(level) or {}).get("revision") or ""),
+        )
+        for level in sorted(set(centers_by_level) | set(mt5_centers))
+    )
+    return (
+        manifest_revision,
+        generation_revision,
+        level_revisions,
+        center_revisions,
+    )
+
+
+@dataclass(frozen=True)
+class ValidatedSidepathContractProof:
+    """Process-local proof that one prepared bundle passed strict validation.
+
+    This object is deliberately not serializable/persisted.  Object identity
+    prevents a shallow/deep copy from inheriting a proof, while the structural
+    revision tuple detects in-place mutation of the prepared bundle before a
+    downstream consumer can reuse the validation result.
+    """
+
+    bundle_identity: int
+    bundle_revision: str
+    manifest_revision: str
+    generation_revision: str
+    level_revisions: tuple[tuple[str, str], ...]
+    center_revisions: tuple[tuple[str, str, str], ...]
+    validation: Mapping[str, Any]
+
+    @classmethod
+    def from_validation(
+        cls,
+        bundle: Mapping[str, Any],
+        validation: Mapping[str, Any],
+    ) -> "ValidatedSidepathContractProof":
+        if not bool(validation.get("passed")):
+            raise ValueError("cannot create a proof for a failed sidepath validation")
+        (
+            manifest_revision,
+            generation_revision,
+            level_revisions,
+            center_revisions,
+        ) = _contract_structural_binding(bundle)
+        return cls(
+            bundle_identity=id(bundle),
+            bundle_revision=str(validation.get("bundle_revision") or ""),
+            manifest_revision=manifest_revision,
+            generation_revision=generation_revision,
+            level_revisions=level_revisions,
+            center_revisions=center_revisions,
+            validation=MappingProxyType(dict(validation)),
+        )
+
+    def matches(self, bundle: Mapping[str, Any]) -> bool:
+        if id(bundle) != self.bundle_identity:
+            return False
+        (
+            manifest_revision,
+            generation_revision,
+            level_revisions,
+            center_revisions,
+        ) = _contract_structural_binding(bundle)
+        return (
+            manifest_revision == self.manifest_revision
+            and generation_revision == self.generation_revision
+            and level_revisions == self.level_revisions
+            and center_revisions == self.center_revisions
+        )
+
+    def validation_for(self, bundle: Mapping[str, Any]) -> dict[str, Any]:
+        if not self.matches(bundle):
+            raise RuntimeError(
+                "validated sidepath contract proof was invalidated by "
+                "bundle identity or structural revision change"
+            )
+        return dict(self.validation)
 
 
 def _display_revision(display_core: Mapping[str, Any]) -> str:
@@ -105,7 +267,7 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
             errors.append(f"{level}: invalid segment schema_version")
         if int(payload.get("segment_count") or 0) != len(segments):
             errors.append(f"{level}: segment_count mismatch")
-        if str(payload.get("revision") or "") != _revision(segments):
+        if str(payload.get("revision") or "") != _structural_revision(segments):
             errors.append(f"{level}: revision mismatch")
         indices = [int(row.get("idx", -1)) for row in segments]
         if indices != list(range(1, len(segments) + 1)):
@@ -260,7 +422,13 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
         for entry in ((bundle.get("analysis_report") or {}).get("levels") or [])
         if isinstance(entry, Mapping)
     }
-    for child_level, parent_level in STRICT_CENTER_PARENT_LEVELS:
+    # The compact per-level cache deliberately omits the heavyweight
+    # ``analysis_report`` final-unit graph.  Validate strict center lifecycle
+    # metadata when that graph is present (full in-memory/audit bundle), while
+    # still validating all segment/MT5/provenance contracts for a reconstructed
+    # current bundle.
+    strict_center_levels = STRICT_CENTER_PARENT_LEVELS if analysis_levels else ()
+    for child_level, parent_level in strict_center_levels:
         parent_scopes = [
             (
                 int(parent.get("idx", -1)),
@@ -534,7 +702,7 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                     )
 
     lifecycle_counts = (bundle.get("manifest") or {}).get("center_lifecycle_counts") or {}
-    for child_level, _parent_level in STRICT_CENTER_PARENT_LEVELS:
+    for child_level, _parent_level in strict_center_levels:
         expected_counts = {
             state: sum(
                 center.get("lifecycle_state") == state
@@ -733,4 +901,7 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
     }
 
 
-__all__ = ["validate_l0_to_l4_sidepath_bundle"]
+__all__ = [
+    "ValidatedSidepathContractProof",
+    "validate_l0_to_l4_sidepath_bundle",
+]

@@ -22,6 +22,26 @@ def test_legacy_bsp_live_module_is_removed() -> None:
     assert importlib.util.find_spec("chan_bsp.live") is None
 
 
+def test_business_revisions_ignore_only_source_display_labels() -> None:
+    from chan_bsp.events import bsp_event_revision
+
+    event = {
+        "event_id": "event-1",
+        "event_time": "2026-01-01 09:00:00",
+        "structure_revision": "sha256:structure-a",
+        "source_final_unit_label": "legacy-label",
+        "source_final_unit_labels": ["legacy-label"],
+    }
+    relabeled = {
+        **event,
+        "source_final_unit_label": "new-display-label",
+        "source_final_unit_labels": ["new-display-label"],
+    }
+    assert bsp_event_revision(event) == bsp_event_revision(relabeled)
+    changed_structure = {**relabeled, "structure_revision": "sha256:structure-b"}
+    assert bsp_event_revision(event) != bsp_event_revision(changed_structure)
+
+
 def test_official_bundle_embeds_current_market_structure_snapshot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -578,7 +598,7 @@ def test_ea_adapter_requires_human_acceptance_and_proven_semantic_mapping():
     # Existing Telegram push collector must consume the new official EA shape
     # and use the stable BSP event ID as its idempotency identity.
     repo_root = ROOT.parents[1]
-    ver5_src = repo_root / "delivery" / "src"
+    ver5_src = next((repo_root / "ver5_delivery_layer").glob("chan.py_ver5_release_*/src"))
     if str(ver5_src) not in sys.path:
         sys.path.insert(0, str(ver5_src))
     from chan_recursive_engine.notify.mt5_signal_push import _item_from_ea_signal

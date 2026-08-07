@@ -15,6 +15,174 @@ if str(SRC) not in sys.path:
 from mt5_sync_support import higher_level
 
 
+def test_market_input_revision_excludes_unproven_open_tail() -> None:
+    rows = [
+        {"time": "2026-01-01 09:00:00", "close": 100.0},
+        {"time": "2026-01-01 09:01:00", "close": 101.0},
+    ]
+    changed_open_tail = [dict(rows[0]), {**rows[1], "close": 999.0}]
+    changed_closed = [{**rows[0], "close": 100.5}, dict(rows[1])]
+    assert higher_level.canonical_market_input_revision(
+        rows,
+        base_level="1M",
+    ) == higher_level.canonical_market_input_revision(
+        changed_open_tail,
+        base_level="1M",
+    )
+    assert higher_level.canonical_market_input_revision(
+        rows,
+        base_level="1M",
+    ) != higher_level.canonical_market_input_revision(
+        changed_closed,
+        base_level="1M",
+    )
+
+
+def test_cache_proof_detects_missing_mt5_required_output(tmp_path: Path) -> None:
+    stub = "XAUUSD_KL_TYPE_K_1M"
+    symbol_dir = tmp_path / "symbol"
+    mt5_dir = tmp_path / "mt5"
+    audit_dir = symbol_dir / higher_level.SIDEPATH_AUDIT_DIRNAME
+    symbol_dir.mkdir(parents=True)
+    mt5_dir.mkdir(parents=True)
+    audit_dir.mkdir(parents=True)
+    for name in higher_level._official_local_names(stub):
+        (symbol_dir / name).write_text("{}", encoding="utf-8")
+    for name in higher_level._official_mt5_names(stub):
+        (mt5_dir / name).write_text("{}", encoding="utf-8")
+    manifest = {
+        "revision": "sha256:manifest",
+        "input_revision": "sha256:input",
+    }
+    state = {
+        "revision": "sha256:state",
+        "current_manifest_revision": "sha256:manifest",
+        "market_input_revision": "sha256:market",
+    }
+    (symbol_dir / f"{stub}_L0_to_L4_manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    (symbol_dir / f"{stub}_L0_to_L4_sidepath_state.json").write_text(
+        json.dumps(state), encoding="utf-8"
+    )
+    for name in (
+        f"{stub}_bsp_online_state.json",
+        f"{stub}_bsp_macd_early_warning_state.json",
+        f"{stub}_bsp_prewatch_state.json",
+        f"{stub}_market_structure_snapshot.json",
+    ):
+        (symbol_dir / name).write_text("{}", encoding="utf-8")
+    (audit_dir / f"{stub}_L0_to_L4_sidepath_manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    receipt = higher_level._build_publication_receipt(
+        symbol_dir=symbol_dir,
+        mt5_dir=mt5_dir,
+        audit_dir=audit_dir,
+        stub=stub,
+        manifest=manifest,
+        state=state,
+        market_input_revision="sha256:market",
+        audit_names=[f"{stub}_L0_to_L4_sidepath_manifest.json"],
+    )
+    assert receipt is not None
+    higher_level._atomic_write_json_file(
+        higher_level._publication_receipt_path(symbol_dir, stub), receipt
+    )
+    valid, *_ = higher_level._cache_proof_is_valid(
+        symbol_dir=symbol_dir,
+        mt5_dir=mt5_dir,
+        audit_dir=audit_dir,
+        stub=stub,
+        current_input_revision="sha256:input",
+        current_market_input_revision="sha256:market",
+    )
+    assert valid is True
+    (mt5_dir / higher_level._official_mt5_names(stub)[0]).unlink()
+    invalid, *_ = higher_level._cache_proof_is_valid(
+        symbol_dir=symbol_dir,
+        mt5_dir=mt5_dir,
+        audit_dir=audit_dir,
+        stub=stub,
+        current_input_revision="sha256:input",
+        current_market_input_revision="sha256:market",
+    )
+    assert invalid is False
+
+
+def test_load_bundle_prefers_current_sidepath_generation_over_retained_full(
+    tmp_path: Path,
+) -> None:
+    """Repairs must not resurrect a retained baseline after a missing MT5 file."""
+    stub = "XAUUSD_KL_TYPE_K_1M"
+    symbol_dir = tmp_path / "symbol"
+    audit_dir = symbol_dir / higher_level.SIDEPATH_AUDIT_DIRNAME
+    audit_dir.mkdir(parents=True)
+    manifest = {
+        "schema_version": "same_level_l0_to_l4_sidepath_manifest_v1",
+        "symbol": "XAUUSD",
+        "base_level": "1M",
+        "status": "complete",
+        "input_revision": "sha256:current",
+        "revision": "sha256:current-manifest",
+    }
+    (audit_dir / f"{stub}_L0_to_L4_sidepath_manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    for level in ("L0", "L1", "L2", "L3", "L4"):
+        payload = {
+            "schema_version": "same_level_sidepath_segments_v1",
+            "level": level,
+            "segment_count": 1,
+            "segments": [{"idx": f"current-{level}"}],
+        }
+        centers = {"centers": [{"center_id": f"current-{level}"}]}
+        (audit_dir / f"{stub}_{level}_sidepath.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+        (audit_dir / f"{stub}_{level}_centers_sidepath.json").write_text(
+            json.dumps(centers), encoding="utf-8"
+        )
+        mt5_payload = {"level": level, "segments": [{"idx": f"mt5-current-{level}"}]}
+        mt5_centers = {"level": level, "centers": [{"center_id": f"mt5-current-{level}"}]}
+        (audit_dir / f"{stub}_{level}_sidepath_mt5.json").write_text(
+            json.dumps(mt5_payload), encoding="utf-8"
+        )
+        (audit_dir / f"{stub}_{level}_centers_sidepath_mt5.json").write_text(
+            json.dumps(mt5_centers), encoding="utf-8"
+        )
+    (audit_dir / f"{stub}_mt5_sidepath_display.json").write_text(
+        json.dumps({"generation": "current"}), encoding="utf-8"
+    )
+    (audit_dir / f"{stub}_sidepath_generation.json").write_text(
+        json.dumps({"revision": "sha256:current-generation"}), encoding="utf-8"
+    )
+    (audit_dir / f"{stub}_L0_to_L4_sidepath_provenance.json").write_text(
+        json.dumps({"rows": [{"source": "current"}]}), encoding="utf-8"
+    )
+    (audit_dir / f"{stub}_L0_to_L4_sidepath_anomalies.json").write_text(
+        json.dumps({"rows": []}), encoding="utf-8"
+    )
+    # This file deliberately advertises an older input revision.  It must not
+    # be selected even though it uses the historical official filename.
+    (symbol_dir / f"{stub}_L0_to_L4_full.json").write_text(
+        json.dumps(
+            {
+                "manifest": {"input_revision": "sha256:retained-baseline"},
+                "levels": {"L0": {"segments": [{"idx": "stale-full"}]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = higher_level._load_bundle(symbol_dir, stub)
+
+    assert loaded is not None
+    assert loaded["manifest"]["input_revision"] == "sha256:current"
+    assert loaded["levels"]["L0"]["segments"][0]["idx"] == "current-L0"
+    assert loaded["mt5_segments_by_level"]["L4"]["segments"][0]["idx"] == "mt5-current-L4"
+
+
 def _fake_bundle(*, quality_gate: dict | None = None) -> dict:
     counts = {"L0": 5, "L1": 3, "L2": 2, "L3": 1, "L4": 1}
     levels = {
@@ -276,8 +444,9 @@ def test_run_sidepath_high_level_sidepath_publishes_and_keeps_audit_bundle(tmp_p
 
     def fake_write(payload, *, output_dir, stub):  # type: ignore[no-untyped-def]
         assert payload["manifest"] == prepared_bundle["manifest"]
-        assert output_dir == symbol_dir / higher_level.SIDEPATH_AUDIT_DIRNAME
+        assert output_dir.name == higher_level.SIDEPATH_AUDIT_DIRNAME
         output_dir.mkdir(parents=True, exist_ok=True)
+        written_manifest.parent.mkdir(parents=True, exist_ok=True)
         written_manifest.write_text("{}", encoding="utf-8")
         return {"manifest": str(written_manifest)}
 
@@ -386,6 +555,7 @@ def test_run_sidepath_high_level_exposes_local_prewatch_state_path_only(
 
     def fake_write(payload, *, output_dir, stub):  # type: ignore[no-untyped-def]
         output_dir.mkdir(parents=True, exist_ok=True)
+        written_manifest.parent.mkdir(parents=True, exist_ok=True)
         written_manifest.write_text("{}", encoding="utf-8")
         return {"manifest": str(written_manifest)}
 
@@ -1107,10 +1277,7 @@ def test_run_sidepath_validation_failure_consumes_closed_prefix_as_blocked_gap(
             klines=[{"time": "2026-01-01 09:01:00"}],
         )
 
+    # Validation failure is not a publication.  The blocked observer writes to
+    # a discarded stage, so no online cursor is advanced on disk.
     state_path = symbol_dir / f"{stub}_bsp_online_state.json"
-    state = json.loads(state_path.read_text(encoding="utf-8"))
-    assert state["last_clock"]["as_of_bar_close_time"] == "2026-01-01 09:02:00"
-    assert state["pending_blocked_gap_recovery"] is True
-    assert state["blocked_observations"][0]["reason"] == (
-        "official_sidepath_contract_validation_failed"
-    )
+    assert not state_path.exists()

@@ -1,8 +1,7 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [string]$TaskName = 'ChanPy_Ver8_CN_Daily_OfficialScan',
-    # Default: repository root (this script lives in scripts/a_share/)
-    [string]$Repository = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path,
+    [string]$TaskName = 'ChanPy_Ver7_CN_Daily_OfficialScan',
+    [string]$Repository = 'D:\trading\chan.py_ver8',
     [string]$Python = '',
     [string]$ProductionLocal = '',
     [string]$RunAsUser = 'SYSTEM',

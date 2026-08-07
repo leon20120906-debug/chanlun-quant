@@ -8,7 +8,6 @@ _SCRIPTS_DIR = _PathForBootstrap(__file__).resolve().parents[1]
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-
 """唯一的 A 股正式每日扫描生产入口。
 
 Windows Task Scheduler 应只调用本文件；子扫描器永不直接发送 Telegram。
@@ -88,7 +87,10 @@ from a_share_scanner.historical_ledger import (  # noqa: E402
 from chan_recursive_engine.notify.telegram import TelegramClient, load_telegram_config  # noqa: E402
 from chan_recursive_engine.a_share.universe import normalize_cn_symbol  # noqa: E402
 from chan_recursive_engine.a_share.cache_health import inspect_cache_health  # noqa: E402
-from a_share.run_daily_recommendation import build_telegram_message  # noqa: E402
+from a_share.run_daily_recommendation import (  # noqa: E402
+    bind_scoped_validation_scope,
+    build_telegram_message,
+)
 
 
 DEFAULT_CONFIG = RUST_CORE_ROOT / "config" / "a_share_daily_scanner.json"
@@ -150,6 +152,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument("--cache-root", type=Path, default=VER5_RELEASE_ROOT / "data" / "a_share" / "kline_cache")
     parser.add_argument("--expected-stock-count", type=int, default=None)
+    parser.add_argument(
+        "--scoped-delivery-validation",
+        action="store_true",
+        help="explicit production delivery validation over a bounded stock slice",
+    )
     parser.add_argument("--expected-cache-inventory", type=Path, default=None)
     parser.add_argument("--telegram-config", type=Path, default=VER5_RELEASE_ROOT / "config" / "telegram.local.json")
     parser.add_argument("--child-script", type=Path, default=DEFAULT_CHILD)
@@ -251,6 +258,37 @@ def _canonical_json(value: Any) -> str:
 def _pending_success_pointer_path(runtime_root: Path, run_id: str) -> Path:
     """Return a per-run pointer that can never overwrite the canonical one."""
     return runtime_root / f"latest_success.{run_id}.pending.json"
+
+
+_SCOPED_VALIDATION_SCOPE_KEYS = (
+    "mode",
+    "offset",
+    "limit",
+    "scan_expected_stock_count",
+    "production_expected_stock_count",
+    "symbols_sha256",
+)
+
+
+def _validate_scoped_child_validation_scope(
+    child: Mapping[str, Any],
+    args: argparse.Namespace,
+) -> None:
+    expected = getattr(args, "validation_scope", None)
+    actual = child.get("validation_scope")
+    if not isinstance(expected, Mapping) or not isinstance(actual, Mapping):
+        raise ArtifactValidationError(
+            "scoped validation_scope is missing from supervisor args or child manifest"
+        )
+    for key in _SCOPED_VALIDATION_SCOPE_KEYS:
+        if key not in expected or key not in actual:
+            raise ArtifactValidationError(
+                f"scoped validation_scope field is missing: {key}"
+            )
+        if actual[key] != expected[key]:
+            raise ArtifactValidationError(
+                f"scoped validation_scope mismatch: {key}"
+            )
 
 
 def _run_order_key(manifest: Mapping[str, Any], pointer: Mapping[str, Any] | None = None) -> tuple[float, float, float, str]:
@@ -1426,6 +1464,26 @@ def _cache_only_preflight(
         ]
         checks["universe_count"] = len(rows) == int(expected)
         checks["universe_unique_legal"] = len(set(symbols)) == len(symbols) and all(bool(value) for value in symbols)
+        if getattr(args, "scoped_delivery_validation", False):
+            try:
+                ordered_rows = sorted(
+                    rows,
+                    key=lambda row: normalize_cn_symbol(
+                        str(row.get("symbol") or row.get("code") or "")
+                        .strip()
+                        .lower()
+                    ),
+                )
+                args.validation_scope = bind_scoped_validation_scope(
+                    getattr(args, "validation_scope", {}) or {},
+                    ordered_rows,
+                    production_expected_stock_count=int(
+                        getattr(args, "production_expected_stock_count", expected)
+                    ),
+                )
+                checks["scoped_validation_scope"] = True
+            except (RuntimeError, TypeError, ValueError):
+                checks["scoped_validation_scope"] = False
         cache_level = str(getattr(args, "cache_base_level", "5M") or "5M").upper()
         health = inspect_cache_health(
             cache_root=args.cache_root,
@@ -1579,6 +1637,9 @@ def _apply_local_overlay(args: argparse.Namespace) -> None:
     args.production_config_loaded = False
     args.telegram_enabled = True
     args.historical_ledger_enabled = False
+    args.scan_expected_stock_count = getattr(args, "expected_stock_count", None)
+    args.production_expected_stock_count = 5018
+    args.validation_scope = None
     args.historical_ledger_path = args.state_root / "historical_ledger.sqlite"
     args.historical_ledger_base_generation = ""
     args.historical_ledger_bootstrap_generation = ""
@@ -1604,6 +1665,10 @@ def _apply_local_overlay(args: argparse.Namespace) -> None:
     # explicitly; omission is essential for isolated CLI/test invocations.
     path = args.production_local
     if path is None:
+        if getattr(args, "scoped_delivery_validation", False):
+            raise RuntimeError(
+                "scoped_delivery_validation requires explicit --production-local"
+            )
         return
     if not path.is_file():
         raise RuntimeError(f"production local config missing: {path}")
@@ -1662,13 +1727,34 @@ def _apply_local_overlay(args: argparse.Namespace) -> None:
         args.telegram_state_path = resolve(telegram["delivery_state"], args.state_root / "telegram_delivery.json")
     args.expected_stock_count = int(payload["expected_stock_count"])
     args.test_mode = bool(payload.get("test_mode", args.test_mode))
-    if args.expected_stock_count != 5018 and not args.test_mode:
-        raise RuntimeError("production expected_stock_count is fixed at 5018; use explicit test_mode for small pools")
+    args.production_expected_stock_count = args.expected_stock_count
+    if (
+        not getattr(args, "scoped_delivery_validation", False)
+        and args.expected_stock_count != 5018
+    ):
+        raise RuntimeError(
+            "production expected_stock_count is fixed at 5018; use explicit scoped delivery validation for small pools"
+        )
+    if (
+        not getattr(args, "scoped_delivery_validation", False)
+        and (
+            int(getattr(args, "offset", 0) or 0) != 0
+            or (
+                args.limit is not None
+                and int(args.limit) != int(args.expected_stock_count)
+            )
+        )
+    ):
+        raise RuntimeError(
+            "production small-pool scans require --scoped-delivery-validation"
+        )
     if args.test_mode and not args.no_send:
         raise RuntimeError("test_mode requires --no-send")
     args.expected_cache_inventory = resolve(payload["expected_cache_inventory"], args.cache_root / "inventory.json") if payload.get("expected_cache_inventory") else None
     args.cache_base_level = str(payload.get("cache_base_level") or "5M").upper()
     args.child_script = resolve(payload["child_entrypoint"], args.child_script)
+    if args.child_script.resolve() != DEFAULT_CHILD.resolve():
+        raise RuntimeError("production child_entrypoint is locked to scripts/a_share/run_daily_recommendation.py")
     ledger = payload.get("historical_ledger")
     if ledger is not None:
         if not isinstance(ledger, Mapping) or not isinstance(ledger.get("enabled"), bool):
@@ -1692,8 +1778,52 @@ def _apply_local_overlay(args: argparse.Namespace) -> None:
             )
         if args.historical_ledger_bootstrap and not args.no_send:
             raise RuntimeError("historical_ledger_bootstrap requires --no-send")
-    if not args.test_mode and not args.historical_ledger_enabled:
-        raise RuntimeError("production historical_ledger.enabled must be true")
+    if getattr(args, "scoped_delivery_validation", False):
+        limit = args.limit
+        offset = int(getattr(args, "offset", 0) or 0)
+        production_expected = int(args.production_expected_stock_count)
+        if args.test_mode or args.historical_ledger_bootstrap:
+            raise RuntimeError(
+                "scoped_delivery_validation disallows test or bootstrap mode"
+            )
+        if args.no_send:
+            raise RuntimeError(
+                "scoped_delivery_validation requires supervisor Telegram delivery"
+            )
+        if not args.telegram_enabled:
+            raise RuntimeError(
+                "scoped_delivery_validation requires telegram.enabled=true"
+            )
+        if production_expected != 5018:
+            raise RuntimeError(
+                "scoped production expected_stock_count is fixed at 5018"
+            )
+        if limit is None or int(limit) <= 0:
+            raise RuntimeError(
+                "scoped_delivery_validation requires a positive --limit"
+            )
+        if offset < 0 or offset + int(limit) > production_expected:
+            raise RuntimeError(
+                "scoped delivery stock slice is outside production bounds"
+            )
+        # Preflight remains bound to the full production pool.  Only the child
+        # scan expectation is narrowed for this delivery validation.
+        args.scan_expected_stock_count = int(limit)
+        args.validation_scope = {
+            "mode": "scoped_delivery_validation",
+            "offset": offset,
+            "limit": int(limit),
+            "scan_expected_stock_count": int(limit),
+            "production_expected_stock_count": production_expected,
+        }
+        # A scoped validation must never construct, recover, or commit a
+        # historical-ledger proposal, even though the production overlay has
+        # one configured for the full-pool run.
+        args.historical_ledger_enabled = False
+    else:
+        args.scan_expected_stock_count = args.expected_stock_count
+        if not args.test_mode and not args.historical_ledger_enabled:
+            raise RuntimeError("production historical_ledger.enabled must be true")
     configured_timeout = payload.get("timeout_seconds")
     if not args.test_mode and configured_timeout not in (None, ""):
         if float(configured_timeout) != float(DEFAULT_TIMEOUT_SECONDS):
@@ -1703,6 +1833,11 @@ def _apply_local_overlay(args: argparse.Namespace) -> None:
         args.timeout_seconds = min(float(configured_timeout), float(DEFAULT_TIMEOUT_SECONDS))
     else:
         args.timeout_seconds = float(DEFAULT_TIMEOUT_SECONDS)
+    if args.child_script.resolve() != DEFAULT_CHILD.resolve():
+        raise RuntimeError(
+            "production child_entrypoint is locked to "
+            f"{DEFAULT_CHILD.resolve()}"
+        )
     args.production_local = path.resolve()
     args.production_config_loaded = True
 
@@ -3207,6 +3342,8 @@ def _terminal_manifest(
         "finished_at": iso_now(),
         "reason": reason,
     }
+    if getattr(args, "validation_scope", None) is not None:
+        payload["validation_scope"] = dict(args.validation_scope)
     if str(status or "").upper() == "TERMINATION_UNCONFIRMED":
         # A resolution is deliberately absent until a later locked audit has
         # verified the original child identity dead.
@@ -3321,7 +3458,11 @@ def run_supervised(args: argparse.Namespace) -> int:
                 # advertising the run through latest_success.json; otherwise
                 # a crash window can expose a canonical report while history
                 # is still PROPOSED.
-                promoted_pending = _promote_succeeded_pending(args.runtime_root)
+                promoted_pending = (
+                    []
+                    if getattr(args, "scoped_delivery_validation", False)
+                    else _promote_succeeded_pending(args.runtime_root)
+                )
                 # Recovery may have advanced the CAS generation.  Resolve it
                 # only now, under the same RunLock that serializes commits.
                 _refresh_historical_ledger_generation(args)
@@ -3415,7 +3556,7 @@ def run_supervised(args: argparse.Namespace) -> int:
                 run_id = f"skip-{trade_date}-{uuid.uuid4().hex[:8]}"
                 run_dir = date_root / run_id
                 store = RunManifestStore(run_dir / "manifest.json", run_id=run_id)
-                store.write({
+                skip_payload = {
                     "schema_version": "a_share_production_run_manifest_v3",
                     "run_id": run_id,
                     "trade_date": trade_date,
@@ -3429,7 +3570,10 @@ def run_supervised(args: argparse.Namespace) -> int:
                     "historical_ledger_recovered_count": len(ledger_recovered),
                     "historical_ledger_abandoned_count": len(ledger_abandoned),
                     "reason": "calendar_closed" if status == "CLOSED" else "calendar_unknown_fail_closed",
-                })
+                }
+                if getattr(args, "validation_scope", None) is not None:
+                    skip_payload["validation_scope"] = dict(args.validation_scope)
+                store.write(skip_payload)
                 print(json.dumps({"ok": status == "CLOSED", "status": "SKIPPED" if status == "CLOSED" else "FAILED", "trade_date": trade_date, "calendar_status": status, "manifest": str(run_dir / "manifest.json")}, ensure_ascii=False))
                 return 0 if status == "CLOSED" else 2
             return _run_open_day(args, trade_date=trade_date, date_root=date_root)
@@ -3484,7 +3628,18 @@ def _run_open_day(args: argparse.Namespace, *, trade_date: str, date_root: Path)
                 fallback_health.setdefault("cache_root", str(getattr(args, "cache_root", "")))
                 fallback_health["failure"] = {"type": type(exc).__name__, "reason": str(exc)}
                 _atomic_json(cache_preflight_path, fallback_health)
-            manifest.start(trade_date=trade_date, run_id=run_id, calendar_status="OPEN", runtime_dir=str(run_dir), started_at=iso_now())
+            manifest.start(
+                trade_date=trade_date,
+                run_id=run_id,
+                calendar_status="OPEN",
+                runtime_dir=str(run_dir),
+                started_at=iso_now(),
+                **(
+                    {"validation_scope": dict(args.validation_scope)}
+                    if getattr(args, "validation_scope", None) is not None
+                    else {}
+                ),
+            )
             manifest.finalize(
                 ok=False,
                 status="FAILED_PREFLIGHT",
@@ -3507,10 +3662,18 @@ def _run_open_day(args: argparse.Namespace, *, trade_date: str, date_root: Path)
             cache_preflight=dict(preflight.get("cache_preflight") or {}),
             runtime_dir=str(run_dir),
             started_at=iso_now(),
+            **(
+                {"validation_scope": dict(args.validation_scope)}
+                if getattr(args, "validation_scope", None) is not None
+                else {}
+            ),
         )
         progress = run_dir / "progress.json"
         stdout_path = run_dir / "child.stdout.log"
         stderr_path = run_dir / "child.stderr.log"
+        scan_expected_stock_count = getattr(args, "scan_expected_stock_count", None)
+        if scan_expected_stock_count is None:
+            scan_expected_stock_count = getattr(args, "expected_stock_count", 0)
         child_argv = [
             sys.executable,
             str(args.child_script),
@@ -3523,14 +3686,22 @@ def _run_open_day(args: argparse.Namespace, *, trade_date: str, date_root: Path)
             "--cache-root", str(args.cache_root),
             "--rust-bin", str(args.rust_bin),
             "--base-level", str(getattr(args, "cache_base_level", "5M") or "5M"),
-            "--expected-stock-count", str(int(getattr(args, "expected_stock_count", 0) or 0)),
+            "--expected-stock-count", str(int(scan_expected_stock_count or 0)),
             "--strict-production-gate",
             "--output-dir", str((args.output_root / trade_date / run_id).resolve()),
             "--no-send",
         ]
+        if getattr(args, "scoped_delivery_validation", False):
+            child_argv += [
+                "--scoped-delivery-validation",
+                "--production-expected-stock-count",
+                str(int(getattr(args, "production_expected_stock_count", 5018))),
+            ]
         if getattr(args, "historical_ledger_bootstrap", False):
             child_argv += ["--historical-ledger-bootstrap"]
-        if getattr(args, "historical_ledger_enabled", False):
+        if getattr(args, "historical_ledger_enabled", False) and not getattr(
+            args, "scoped_delivery_validation", False
+        ):
             child_argv += [
                 "--historical-ledger-enabled",
                 "--historical-ledger-path",
@@ -3651,6 +3822,19 @@ def _run_open_day(args: argparse.Namespace, *, trade_date: str, date_root: Path)
         if child_schema not in {"a_share_production_run_manifest_v3", "a_share_daily_run_manifest_v2"}:
             manifest.finalize(ok=False, status="FAILED", reason="child_manifest_schema_unsupported", child_exit_code=code)
             return 1
+        if getattr(args, "scoped_delivery_validation", False):
+            try:
+                _validate_scoped_child_validation_scope(child, args)
+            except ArtifactValidationError as exc:
+                manifest.finalize(
+                    ok=False,
+                    status="FAILED",
+                    reason="scoped_validation_scope_mismatch",
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                    child_exit_code=code,
+                )
+                return 2
         if child.get("ok") is not True:
             manifest.finalize(ok=False, status="FAILED", reason="child_publish_gate_failed", child_exit_code=code)
             return 1
@@ -3773,6 +3957,14 @@ def _run_open_day(args: argparse.Namespace, *, trade_date: str, date_root: Path)
             historical_ledger=ledger_stage,
         )
         message, message_sha = _message_for_delivery(child, run_dir=run_dir, artifacts=artifacts)
+        if getattr(args, "scoped_delivery_validation", False):
+            scope = dict(getattr(args, "validation_scope", {}) or {})
+            message = (
+                "<b>⚠️ SCOPED DELIVERY VALIDATION "
+                f"({scope.get('limit', '?')}/{scope.get('production_expected_stock_count', '?')})</b>\n"
+                + message
+            )
+            message_sha = hashlib.sha256(message.encode("utf-8")).hexdigest()
         message_lower = message.lower()
         if any(code in message.upper() for code in ("2B", "2S")) and any(
             token in message_lower for token in ("current", "realtime", "real_time", "causal", "online")
@@ -3865,6 +4057,24 @@ def _run_open_day(args: argparse.Namespace, *, trade_date: str, date_root: Path)
             # reconciles the durable delivery state.  Return success to Task
             # Scheduler so its generic RestartOnFailure policy cannot issue a
             # duplicate send; scan failures remain non-zero and retryable.
+            return 0
+        if getattr(args, "scoped_delivery_validation", False):
+            final = manifest.finalize(
+                ok=True,
+                status="SUCCEEDED",
+                child_exit_code=code,
+                child_manifest=str(child_path),
+                artifacts=artifacts,
+                causal_gate=causal_gate,
+                delivery=delivery,
+                validation_scope=dict(getattr(args, "validation_scope", {}) or {}),
+                publish_phase="SCOPED_DELIVERY_VALIDATION",
+                latest_success_skipped=True,
+                historical_ledger_commit_skipped=True,
+                # Explicitly communicate that current 2B/2S are not claimed.
+                current_2b_2s_status="BLOCKED_CAUSAL_CAPABILITY_DISABLED",
+            )
+            print(json.dumps(final, ensure_ascii=False, indent=2))
             return 0
         canonical_pointer_path = args.runtime_root / "latest_success.json"
         pending_pointer_path = _pending_success_pointer_path(args.runtime_root, run_id)

@@ -770,7 +770,12 @@ def test_strict_and_hybrid_replays_have_same_prefix_semantics(tmp_path: Path) ->
 
         pytest.skip("seg_runner.exe is not available")
     fixture = (
-        ROOT / "rust_core" / "test_data" / "sync_test" / "EURUSD_1M_klines.csv"
+        ROOT
+        / "rust_core"
+        / "chan-core-2026-final"
+        / "test_data"
+        / "sync_test"
+        / "EURUSD_1M_klines.csv"
     )
     with fixture.open(encoding="utf-8", newline="") as handle:
         rows = list(csv.DictReader(handle))[-220:]

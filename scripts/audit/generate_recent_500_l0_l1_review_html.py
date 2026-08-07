@@ -27,7 +27,10 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 
-from _paths import RUST_CORE_ROOT as CORE_ROOT, VER5_SRC, REPO_ROOT, add_project_paths  # noqa: E402
+REPO_ROOT = Path(__file__).resolve().parents[1]
+from _paths import RUST_CORE_ROOT as CORE_ROOT, REPO_ROOT, add_project_paths  # noqa: E402
+add_project_paths()
+from _paths import VER5_SRC, REPO_ROOT, add_project_paths  # noqa: E402
 add_project_paths()
 for source in (CORE_ROOT / "src", VER5_SRC, Path(__file__).resolve().parent):
     if str(source) not in sys.path:

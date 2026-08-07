@@ -70,6 +70,34 @@ def source_fingerprint(l0_atoms: Sequence[Mapping[str, Any]]) -> str:
     return "sha256:" + hashlib.sha256(_canonical(rows).encode("utf-8")).hexdigest()
 
 
+_DISPLAY_REVISION_KEYS = frozenset({
+    "source_final_unit_label",
+    "source_final_unit_labels",
+})
+
+
+def business_revision_payload(value: Any) -> Any:
+    """Return the business-semantic revision view of a payload.
+
+    The two ``source_final_unit*`` fields are presentation labels.  They may
+    change when a caller chooses a different display vocabulary while the
+    underlying event/snapshot is unchanged.  Do not strip any revision fields
+    here: revision values are part of the contract and must remain visible to
+    comparators and downstream consumers.
+    """
+    if isinstance(value, Mapping):
+        return {
+            key: business_revision_payload(item)
+            for key, item in value.items()
+            if key not in _DISPLAY_REVISION_KEYS
+        }
+    if isinstance(value, list):
+        return [business_revision_payload(item) for item in value]
+    if isinstance(value, tuple):
+        return [business_revision_payload(item) for item in value]
+    return value
+
+
 def stable_second_class_event_id(
     *,
     symbol: str,
@@ -99,7 +127,15 @@ def bsp_event_revision(event: Mapping[str, Any]) -> str:
         for key, value in dict(event).items()
         if key not in {"event_revision", "delivery", "generated_at"}
     }
+    payload = business_revision_payload(payload)
     return "sha256:" + hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
 
 
-__all__ = ["BSP_RULES_REVISION", "bsp_event_revision", "source_fingerprint", "stable_bsp_event_id", "stable_second_class_event_id"]
+__all__ = [
+    "BSP_RULES_REVISION",
+    "bsp_event_revision",
+    "business_revision_payload",
+    "source_fingerprint",
+    "stable_bsp_event_id",
+    "stable_second_class_event_id",
+]

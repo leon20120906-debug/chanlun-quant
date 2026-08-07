@@ -1,13 +1,22 @@
+from __future__ import annotations
+
+import sys
+from pathlib import Path as _PathForBootstrap
+
+# Ensure scripts/ is on sys.path so ``import _paths`` works from domain subdirs.
+_SCRIPTS_DIR = _PathForBootstrap(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
 """CLI for the Ver7 A-share eight-major-index 1M structure daily report."""
 
-from __future__ import annotations
 
 import argparse
 import json
 import sys
 from pathlib import Path
 
-SCRIPTS_ROOT = Path(__file__).resolve().parents[1]  # scripts/
+SCRIPTS_ROOT = Path(__file__).resolve().parent
 if str(SCRIPTS_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_ROOT))
 

@@ -66,7 +66,13 @@ string ProbeCenterRevision(string templateName)
 {
    string json = "";
    string fileName = ChanResolveFallbackJsonFileName(ChanResolveTemplateFileName(templateName));
-   if(!ChanReadFilePrefix(fileName, 512, json))
+   if(ChanReadFilePrefix(fileName, 512, json))
+   {
+      string revision = ChanGetJsonValue(json, "revision");
+      if(revision != "")
+         return revision;
+   }
+   if(!ChanReadFileText(fileName, json))
       return "";
    return ChanGetJsonValue(json, "revision");
 }

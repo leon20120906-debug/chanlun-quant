@@ -306,7 +306,7 @@ def test_sidepath_contract_accepts_valid_bundle_and_rejects_corrupt_revision() -
     assert "L0: revision mismatch" in report["errors"]
 
 
-def test_sidepath_contract_preserves_zero_based_root_l0_provenance() -> None:
+def test_sidepath_contract_canonicalizes_one_based_root_l0_provenance() -> None:
     segments = json.loads(SOURCE.read_text(encoding="utf-8"))["segments"][:40]
     zero_based = []
     for source_idx, segment in enumerate(segments):
@@ -320,7 +320,7 @@ def test_sidepath_contract_preserves_zero_based_root_l0_provenance() -> None:
     assert report["passed"] is True, report["errors"]
     l0_rows = bundle["levels"]["L0"]["segments"]
     assert [row["source_root_l0_segment_indices"] for row in l0_rows] == [
-        [source_idx] for source_idx in range(len(zero_based))
+        [source_idx] for source_idx in range(1, len(zero_based) + 1)
     ]
 
     l0_by_local_idx = {int(row["idx"]): row for row in l0_rows}

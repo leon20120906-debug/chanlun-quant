@@ -44,6 +44,13 @@ def test_sidepath_center_indicator_supports_all_levels_and_generation_gate() -> 
     assert "RequireGenerationConsistency = true" in source
     assert "PrepareCenterGeneration" in source
     assert "ChanReadFilePrefix(fileName, 512, json)" in source
+    probe_start = source.index("string ProbeCenterRevision")
+    assert source.index('if(revision != "")', probe_start) < source.index(
+        'if(!ChanReadFileText(fileName, json))', probe_start
+    )
+    assert source.index('return ChanGetJsonValue(json, "revision");', probe_start) > source.index(
+        'if(!ChanReadFileText(fileName, json))', probe_start
+    )
     assert "g_lastValidatedGenerationRevision" in source
     assert "generationRevision == g_lastValidatedGenerationRevision" in source
     assert "RequireGenerationConsistency && expectedRevision != \"\"" in source

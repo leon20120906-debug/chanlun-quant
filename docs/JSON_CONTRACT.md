@@ -1,4 +1,4 @@
-﻿# JSON Contract
+# JSON Contract
 
 This document freezes the current JSON outputs for the compatibility refactor. The first refactor pass must preserve existing MT5 and A-share consumers while moving JSON construction into explicit analysis/data/consumer boundaries.
 

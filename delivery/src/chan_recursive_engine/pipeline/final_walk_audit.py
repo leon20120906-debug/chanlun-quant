@@ -111,6 +111,8 @@ def audit_final_same_level_walks(same_level_payload: Mapping[str, Any]) -> dict[
     base_level = str(same_level_payload.get("base_level") or "L0").upper()
     use_visual_segment_endpoints = base_level != "L0"
     segment_by_idx = {int(row["idx"]): row for row in segments if row.get("idx") is not None}
+    min_input_idx = min(segment_by_idx, default=0)
+    max_input_idx = max(segment_by_idx, default=0)
     final_units = [dict(row) for row in same_level_payload.get("final_units") or []]
     final_units.sort(key=lambda row: (int(row["start_seg_idx"]), int(row["end_seg_idx"]), int(row.get("final_unit_id", 0))))
     parents = [
@@ -140,9 +142,44 @@ def audit_final_same_level_walks(same_level_payload: Mapping[str, Any]) -> dict[
     audits: list[dict[str, Any]] = []
     for unit in final_units:
         unit_id = int(unit.get("final_unit_id", -1))
+        unit_type = str(unit.get("unit_type") or "")
+        start_seg_idx = int(unit.get("start_seg_idx", -1))
+        end_seg_idx = int(unit.get("end_seg_idx", -1))
+        if unit_type == "historical_prefix_residual":
+            if (
+                bool(unit.get("historical_prefix_excluded"))
+                and start_seg_idx == min_input_idx
+                and end_seg_idx < max_input_idx
+            ):
+                audits.append(
+                    {
+                        "final_unit_id": unit_id,
+                        "label": str(unit.get("label") or ""),
+                        "source_layer": str(unit.get("source_layer") or ""),
+                        "status": "excluded",
+                        "issue_types": ["historical_prefix_outside_classification_domain"],
+                        "start_seg_idx": start_seg_idx,
+                        "end_seg_idx": end_seg_idx,
+                        "segment_count": int(unit.get("segment_count") or 0),
+                    }
+                )
+                continue
+            audits.append(
+                {
+                    "final_unit_id": unit_id,
+                    "label": str(unit.get("label") or ""),
+                    "source_layer": str(unit.get("source_layer") or ""),
+                    "status": "fail",
+                    "issue_types": ["historical_prefix_residual_outside_physical_prefix"],
+                    "start_seg_idx": start_seg_idx,
+                    "end_seg_idx": end_seg_idx,
+                    "segment_count": int(unit.get("segment_count") or 0),
+                }
+            )
+            continue
         indices = [int(value) for value in unit.get("segment_indices") or [] if int(value) in segment_by_idx]
         rows = [segment_by_idx[value] for value in indices]
-        if str(unit.get("unit_type") or "") != "walk" or not rows:
+        if unit_type != "walk" or not rows:
             audits.append(
                 {
                     "final_unit_id": unit_id,
@@ -220,6 +257,7 @@ def audit_final_same_level_walks(same_level_payload: Mapping[str, Any]) -> dict[
         )
 
     fail_rows = [row for row in audits if row["status"] == "fail"]
+    excluded_rows = [row for row in audits if row["status"] == "excluded"]
     issue_counts: dict[str, int] = {}
     for row in audits:
         for issue in row.get("issue_types") or []:
@@ -235,10 +273,15 @@ def audit_final_same_level_walks(same_level_payload: Mapping[str, Any]) -> dict[
             "net_direction": "walk_direction_must_equal_p1_to_p2_geometric_direction_at_every_length",
         },
         "final_unit_count": int(len(final_units)),
-        "audited_walk_count": int(sum(row["status"] != "pending" for row in audits)),
+        "audited_walk_count": int(sum(row["status"] in {"pass", "fail"} for row in audits)),
         "pass_count": int(sum(row["status"] == "pass" for row in audits)),
         "fail_count": int(len(fail_rows)),
         "pending_count": int(sum(row["status"] == "pending" for row in audits)),
+        "excluded_count": int(len(excluded_rows)),
+        "excluded_ranges": [
+            [int(row.get("start_seg_idx", -1)), int(row.get("end_seg_idx", -1))]
+            for row in excluded_rows
+        ],
         "issue_counts": issue_counts,
         "unit_audits": audits,
         "failed_units": fail_rows,
@@ -263,7 +306,7 @@ def classify_final_walk_issue_severity(
     extrema, both endpoints wrong, structural-center failures, and larger
     middle displacements remain severe.
     """
-    if str(unit_audit.get("status") or "") == "pass":
+    if str(unit_audit.get("status") or "") in {"pass", "excluded"}:
         return "none"
     issues = list(unit_audit.get("issue_types") or [])
     hard_failures = {

@@ -15,6 +15,20 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SOURCE = REPO_ROOT / "artifacts" / "l0_trend_visualization" / "l0_four_center_dedup_containment_midpoint_trends_500.json"
 
 
+def test_incremental_baseline_revision_carries_initial_full_manifest() -> None:
+    initial = {"revision": "sha256:full", "baseline_not_current": False}
+    inc1 = {
+        "revision": "sha256:inc1",
+        "baseline_not_current": True,
+        "audit_lifecycle": {
+            "baseline_not_current": True,
+            "baseline_manifest_revision": "sha256:full",
+        },
+    }
+    assert job_module._baseline_manifest_revision(initial) == "sha256:full"
+    assert job_module._baseline_manifest_revision(inc1) == "sha256:full"
+
+
 def _segments(count: int) -> list[dict]:
     return json.loads(SOURCE.read_text(encoding="utf-8"))["segments"][:count]
 

@@ -5,7 +5,10 @@ from pathlib import Path
 
 import mt5_sync_engine
 from mt5_sync_support import job
-from mt5_sync_support.stitching import normalize_sidepath_root_l0_segments
+from mt5_sync_support.stitching import (
+    canonicalize_sidepath_root_l0_indices,
+    normalize_sidepath_root_l0_segments,
+)
 
 
 def test_normalize_sidepath_root_l0_rebuilds_identity_without_changing_business_fields() -> None:
@@ -37,7 +40,7 @@ def test_normalize_sidepath_root_l0_rebuilds_identity_without_changing_business_
 
     normalized = normalize_sidepath_root_l0_segments(mixed)
 
-    assert [row["idx"] for row in normalized] == [0, 1]
+    assert [row["idx"] for row in normalized] == [1, 2]
     assert [row["name"] for row in normalized] == ["seg1", "seg2"]
     assert normalized[0]["t1"] == "2026-08-05 15:00:00"
     assert normalized[0]["t2"] == "2026-08-05 15:05:00"
@@ -47,6 +50,37 @@ def test_normalize_sidepath_root_l0_rebuilds_identity_without_changing_business_
     assert normalized[0]["dir"] == "UP" and normalized[0]["is_sure"] is False
     assert normalized[1]["direction"] == "down" and normalized[1]["is_sure"] is True
     assert normalized[0]["color"] == "red"
+
+
+def test_canonicalize_root_indices_uses_combined_times_and_preserves_missing() -> None:
+    segments = [
+        {
+            "t1": "2026-08-05 15:00:00",
+            "t2": "2026-08-05 15:05:00",
+            "begin_idx": 99,
+            "end_idx": 100,
+        },
+        {
+            "t1": "2026-08-05 15:05:00",
+            "t2": "2026-08-05 15:10:00",
+            "begin_idx": 101,
+            "end_idx": 102,
+        },
+    ]
+    klines = [
+        {"time": "2026-08-05 15:00:00"},
+        # Duplicate timestamps follow the production merge rule: the last
+        # row wins its canonical bar index.
+        {"time": "2026-08-05 15:00:00"},
+        {"time": "2026-08-05 15:10:00"},
+    ]
+
+    canonical = canonicalize_sidepath_root_l0_indices(segments, klines)
+
+    assert canonical[0]["begin_idx"] == 1
+    assert canonical[0]["end_idx"] == 100  # missing 15:05 remains unchanged
+    assert canonical[1]["begin_idx"] == 101  # missing 15:05 remains unchanged
+    assert canonical[1]["end_idx"] == 2
 
 
 def test_process_symbol_normalizes_stitched_root_before_sidepath(tmp_path: Path, monkeypatch) -> None:
@@ -142,7 +176,9 @@ def test_process_symbol_normalizes_stitched_root_before_sidepath(tmp_path: Path,
     )
 
     assert result["status"] == "ok"
-    assert [row["idx"] for row in captured["segments"]] == [0, 1]
+    assert [row["idx"] for row in captured["segments"]] == [1, 2]
     assert [row["name"] for row in captured["segments"]] == ["seg1", "seg2"]
     assert captured["segments"][0]["t1"] == "2026-01-01 00:00:00"
     assert captured["segments"][1]["t1"] == "2026-01-01 00:01:00"
+    assert captured["segments"][0]["begin_idx"] == 0
+    assert captured["segments"][1]["end_idx"] == 1

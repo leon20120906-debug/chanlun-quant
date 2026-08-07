@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 _LEVEL_TOKEN_MAP = {
     "1M": "KL_TYPE_K_1M",

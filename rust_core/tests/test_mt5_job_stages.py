@@ -77,6 +77,82 @@ def test_resolve_symbol_fetch_plan_adds_cached_prefix_rows_for_incremental(tmp_p
     assert plan["cached_prefix_rows"] == [{"time": "2026-01-01 00:00:00"}]
 
 
+def test_legacy_v1_generation_migrates_once_to_strict_v2_baseline(tmp_path):
+    symbol_dir = tmp_path
+    stub = "EURUSD_KL_TYPE_K_1M"
+    combined = symbol_dir / f"{stub}_combined_klines.json"
+    legacy_rows = [
+        {"time": "2025-12-31 23:57:00", "open": 1, "high": 1, "low": 1, "close": 1},
+        {"time": "2025-12-31 23:58:00", "open": 2, "high": 2, "low": 2, "close": 2},
+        {"time": "2025-12-31 23:59:00", "open": 3, "high": 3, "low": 3, "close": 3},
+    ]
+    combined.write_text(
+        json.dumps({"symbol": "EURUSD", "base_level": "1M", "rows": legacy_rows}),
+        encoding="utf-8",
+    )
+    (symbol_dir / f"{stub}_generation.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "mt5_kline_cache_store_v1",
+                "stub": stub,
+                "generation": 1,
+                "deltas": [],
+                "base_file": combined.name,
+                "row_count": len(legacy_rows),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (symbol_dir / f"{stub}_cache_summary.json").write_text(
+        json.dumps({"symbol": "EURUSD", "base_level": "1M", "total_rows": len(legacy_rows)}),
+        encoding="utf-8",
+    )
+
+    plan = job._resolve_symbol_fetch_plan(
+        symbol="EURUSD",
+        base_level="1M",
+        args={},
+        symbol_dir=symbol_dir,
+        legacy_stub=stub,
+        combined_klines_path=combined,
+        previous_l2_segments=[
+            {"t1": "2026-01-01 00:00:00"},
+            {"t1": "2026-01-01 00:01:00"},
+            {"t1": "2026-01-01 00:02:00"},
+        ],
+        start_dt=datetime(2026, 1, 1),
+        end_dt_exclusive=datetime(2026, 1, 2),
+        rust_bin="unused",
+    )
+    assert plan["mode"] == "incremental"
+    assert plan["_legacy_generation_migration"] is True
+    assert [row["time"] for row in plan["_raw_cached_prefix_rows"]] == [
+        row["time"] for row in legacy_rows
+    ]
+
+    job._write_kline_cache_and_filter_analysis_rows(
+        symbol="EURUSD",
+        base_level="1M",
+        legacy_stub=stub,
+        symbol_dir=symbol_dir,
+        combined_klines_path=combined,
+        rust_bin="unused",
+        incremental_plan=plan,
+        all_chunk_rows=[
+            [
+                {"time": "2026-01-01 00:00:00", "open": 4, "high": 4, "low": 4, "close": 4},
+                {"time": "2026-01-01 00:01:00", "open": 5, "high": 5, "low": 5, "close": 5},
+                {"time": "2026-01-01 00:02:00", "open": 6, "high": 6, "low": 6, "close": 6},
+            ]
+        ],
+    )
+    generation = job.load_generation(symbol_dir, stub)
+    assert generation is not None
+    assert generation["schema_version"] == "mt5_kline_cache_store_v2"
+    assert generation["row_count"] == 6
+    assert plan["_logical_snapshot"].metrics["snapshot_load_mode"] == "full_strict_migration"
+
+
 def test_stitch_display_payloads_reports_incremental_continuity_gap():
     previous = {
         "L0": [_seg("2026-01-01 00:00:00", 1, "2026-01-01 00:01:00", 2)],

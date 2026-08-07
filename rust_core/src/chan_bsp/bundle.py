@@ -7,7 +7,7 @@ from copy import deepcopy
 from datetime import datetime
 from typing import Any, Mapping, Sequence
 
-from .events import BSP_RULES_REVISION, bsp_event_revision
+from .events import BSP_RULES_REVISION, bsp_event_revision, business_revision_payload
 from .execution_policy import current_execution_policy, ea_export_authorized
 from .first_class import detect_first_class_events
 from .market_structure_snapshot import build_current_l1_structure_snapshot
@@ -219,10 +219,14 @@ def build_official_bsp_event_bundle(
     contract_validation: Mapping[str, Any] | None = None,
     first_class_anchor_ledger: Sequence[Mapping[str, Any]] | None = None,
     macd_rows: Sequence[Mapping[str, Any]] | None = None,
+    bundle_revision: str | None = None,
 ) -> dict[str, Any]:
     """Analyze the committed official snapshot without falling back to legacy BSP."""
     input_validation = dict(contract_validation or {})
-    current_bundle_revision = _canonical_revision(bundle)
+    # A compact signal view may intentionally omit heavyweight audit graphs.
+    # Its caller supplies the already validated full-bundle revision so the
+    # contract identity remains exactly the same as the full event path.
+    current_bundle_revision = str(bundle_revision or _canonical_revision(bundle))
     if (
         input_validation.get("passed") is not True
         or str(input_validation.get("bundle_revision") or "") != current_bundle_revision
@@ -246,7 +250,9 @@ def build_official_bsp_event_bundle(
     if not all_l0_roots or len(all_l0_roots) != len(set(all_l0_roots)):
         return {"schema_version": "chan_bsp_events_v1", "trade_system": _trade_system_contract(), "status": "unavailable", "reason": "invalid_l0_root_snapshot", "events": [], "triggered_events": []}
     cutoff = max(all_l0_roots)
-    snapshot_revision = _canonical_revision({"levels": levels, "centers_by_level": centers_by_level})
+    snapshot_revision = _canonical_revision(
+        business_revision_payload({"levels": levels, "centers_by_level": centers_by_level})
+    )
     manifest = dict(bundle.get("manifest") or {})
     generation = dict(bundle.get("mt5_generation") or {})
     manifest_revision = str(manifest.get("revision") or _canonical_revision(manifest))
@@ -256,7 +262,15 @@ def build_official_bsp_event_bundle(
         level: str(dict(payload).get("revision") or _canonical_revision(payload))
         for level, payload in levels.items() if isinstance(payload, Mapping)
     }
-    kline_rows = [dict(row) for row in klines if isinstance(row, Mapping)]
+    # ``KlinePrefixView`` is a read-only full-history view used by the
+    # production signal path.  Preserve row mappings there; the public API
+    # still normalizes arbitrary sequences for compatibility.
+    from .macd_input import KlinePrefixView
+
+    if isinstance(klines, KlinePrefixView):
+        kline_rows: Sequence[Mapping[str, Any]] = klines
+    else:
+        kline_rows = [dict(row) for row in klines if isinstance(row, Mapping)]
     latest_market_time, latest_market_dt = _market_time(kline_rows)
     metrics_by_level: dict[str, Mapping[int, Mapping[str, Any]]] = {}
     shared_macd_rows: Sequence[Mapping[str, Any]] = ()

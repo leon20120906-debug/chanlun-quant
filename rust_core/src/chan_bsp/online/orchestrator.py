@@ -77,6 +77,20 @@ class OnlineBspOrchestrator:
             payload.setdefault("pending_blocked_gap_recovery", False)
             payload.setdefault("market_structure_snapshot", {})
             payload.setdefault("last_reconciliation_clock", {})
+            # ``snapshot()`` intentionally exports only ``open_setups`` and
+            # removes the internal mapping.  Rehydrate that public list when
+            # loading a state written by the previous cycle; otherwise the
+            # next append crashes in ``snapshot`` with ``KeyError: setups``.
+            if not isinstance(payload.get("setups"), Mapping):
+                payload["setups"] = {
+                    str(
+                        setup.get("setup_id")
+                        or setup.get("event_id")
+                        or f"setup-{position}"
+                    ): dict(setup)
+                    for position, setup in enumerate(payload.get("open_setups") or [])
+                    if isinstance(setup, Mapping)
+                }
             return payload
         return {
             "schema_version": "chan_bsp_online_state_v1",
@@ -1012,7 +1026,7 @@ class OnlineBspOrchestrator:
         payload = deepcopy(self._state)
         payload["open_setups"] = [
             setup
-            for setup in payload["setups"].values()
+            for setup in (payload.get("setups") or {}).values()
             if str(setup.get("state") or "") not in TERMINAL_STATES
         ]
         payload.pop("setups", None)

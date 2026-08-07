@@ -18,6 +18,7 @@ current seg_runner Rust L0 -> official same-level L0-L4 -> official chan_bsp.
 
 
 import argparse
+import hashlib
 import html
 import json
 import os
@@ -61,6 +62,7 @@ from chan_recursive_engine.a_share.universe import (  # noqa: E402
     dump_universe_csv,
     fetch_tdx_sh_sz_universe,
     load_universe_csv,
+    normalize_cn_symbol,
 )
 from chan_recursive_engine.notify.telegram import (  # noqa: E402
     TelegramClient,
@@ -171,6 +173,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rust-bin", type=Path, default=None, help="override the Rust binary path")
     parser.add_argument("--base-level", default=None)
     parser.add_argument("--expected-stock-count", type=int, default=None)
+    parser.add_argument(
+        "--scoped-delivery-validation",
+        action="store_true",
+        help="explicit production delivery validation over a bounded stock slice",
+    )
+    parser.add_argument(
+        "--production-expected-stock-count",
+        type=int,
+        default=None,
+        help="full production universe count required by scoped delivery validation",
+    )
     parser.add_argument("--strict-production-gate", action="store_true")
     parser.add_argument(
         "--test-mode",
@@ -185,6 +198,26 @@ def _read_config(path: str | Path) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError(f"config must be a JSON object: {path}")
     return dict(payload)
+
+
+def _reject_scoped_historical_ledger_config(config: Mapping[str, Any]) -> None:
+    ledger = config.get("historical_ledger")
+    if not isinstance(ledger, Mapping):
+        return
+    forbidden: list[str] = []
+    enabled = ledger.get("enabled")
+    if not isinstance(enabled, bool) or enabled is not False:
+        forbidden.append("historical_ledger.enabled")
+    for key in ("path", "base_generation", "rules_fingerprint"):
+        value = ledger.get(key)
+        nonempty = bool(value.strip()) if isinstance(value, str) else value not in (None, [], {})
+        if nonempty:
+            forbidden.append(f"historical_ledger.{key}")
+    if forbidden:
+        raise RuntimeError(
+            "scoped_delivery_validation rejects historical_ledger config: "
+            + ", ".join(forbidden)
+        )
 
 
 def _resolve_path(
@@ -321,6 +354,54 @@ def _slice_stocks(
     if limit is not None:
         sliced = sliced[: max(0, int(limit))]
     return sliced
+
+
+def _stock_symbol(stock: Any) -> str:
+    if isinstance(stock, Mapping):
+        raw = stock.get("symbol") or stock.get("code")
+    else:
+        raw = getattr(stock, "symbol", "")
+    return normalize_cn_symbol(raw)
+
+
+def _scoped_symbols_sha256(symbols: Sequence[str]) -> str:
+    payload = json.dumps(
+        list(symbols),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def bind_scoped_validation_scope(
+    validation_scope: Mapping[str, Any],
+    stocks: Sequence[Any],
+    *,
+    production_expected_stock_count: int,
+) -> dict[str, Any]:
+    """Bind a scoped run to the complete ordered universe and its slice."""
+    scope = dict(validation_scope)
+    expected = int(production_expected_stock_count)
+    symbols = [_stock_symbol(stock) for stock in stocks]
+    unique_count = len(set(symbols))
+    if (
+        len(symbols) != expected
+        or unique_count != expected
+        or any(not symbol for symbol in symbols)
+    ):
+        raise RuntimeError(
+            "scoped full universe count/unique mismatch: "
+            f"count={len(symbols)} unique={unique_count} expected={expected}"
+        )
+    offset = int(scope.get("offset", 0))
+    limit = int(scope.get("limit", 0))
+    if offset < 0 or limit <= 0 or offset + limit > expected:
+        raise RuntimeError("scoped validation slice is outside full universe bounds")
+    slice_symbols = symbols[offset : offset + limit]
+    if len(slice_symbols) != limit:
+        raise RuntimeError("scoped validation slice is incomplete")
+    scope["symbols_sha256"] = _scoped_symbols_sha256(slice_symbols)
+    return scope
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -703,6 +784,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     production_mode = bool(str(args.run_id or "").strip() or args.runtime_dir is not None)
     runtime_dir = (Path(args.runtime_dir) if args.runtime_dir is not None else None)
+    scoped_validation = bool(args.scoped_delivery_validation)
+    validation_scope: dict[str, Any] | None = None
     if args.test_mode and not args.no_send:
         print(json.dumps({"ok": False, "reason": "test_mode_requires_no_send"}, ensure_ascii=False))
         return 2
@@ -712,7 +795,42 @@ def main(argv: list[str] | None = None) -> int:
     if args.test_mode and args.expected_stock_count in (None, 5018):
         print(json.dumps({"ok": False, "reason": "test_mode_requires_explicit_small_expected_stock_count"}, ensure_ascii=False))
         return 2
-    if production_mode and args.expected_stock_count not in (None, 5018) and not args.test_mode:
+    if scoped_validation:
+        expected = args.expected_stock_count
+        limit = args.limit
+        production_expected = args.production_expected_stock_count
+        if not production_mode:
+            print(json.dumps({"ok": False, "reason": "scoped_delivery_validation_requires_production_mode"}, ensure_ascii=False))
+            return 2
+        if not args.no_send:
+            print(json.dumps({"ok": False, "reason": "scoped_delivery_validation_requires_no_send"}, ensure_ascii=False))
+            return 2
+        if args.test_mode or args.historical_ledger_bootstrap:
+            print(json.dumps({"ok": False, "reason": "scoped_delivery_validation_disallows_test_or_bootstrap"}, ensure_ascii=False))
+            return 2
+        if production_expected != 5018:
+            print(json.dumps({"ok": False, "reason": "scoped_production_expected_stock_count_fixed_at_5018"}, ensure_ascii=False))
+            return 2
+        if args.historical_ledger_enabled or args.historical_ledger_path is not None:
+            print(json.dumps({"ok": False, "reason": "scoped_delivery_validation_disallows_historical_ledger"}, ensure_ascii=False))
+            return 2
+        if limit is None or int(limit) <= 0:
+            print(json.dumps({"ok": False, "reason": "scoped_delivery_validation_requires_positive_limit"}, ensure_ascii=False))
+            return 2
+        if expected is None or int(expected) in (0, 5018) or int(expected) != int(limit):
+            print(json.dumps({"ok": False, "reason": "scoped_expected_stock_count_must_equal_limit"}, ensure_ascii=False))
+            return 2
+        if int(args.offset) < 0 or int(args.offset) + int(limit) > int(production_expected):
+            print(json.dumps({"ok": False, "reason": "scoped_stock_slice_out_of_production_bounds"}, ensure_ascii=False))
+            return 2
+        validation_scope = {
+            "mode": "scoped_delivery_validation",
+            "offset": int(args.offset),
+            "limit": int(limit),
+            "scan_expected_stock_count": int(expected),
+            "production_expected_stock_count": int(production_expected),
+        }
+    elif production_mode and args.expected_stock_count not in (None, 5018):
         print(json.dumps({"ok": False, "reason": "production_expected_stock_count_fixed_at_5018"}, ensure_ascii=False))
         return 2
     if production_mode:
@@ -741,6 +859,8 @@ def main(argv: list[str] | None = None) -> int:
             config["expected_stock_count"] = int(args.expected_stock_count)
         if args.strict_production_gate:
             config["strict_production_gate"] = True
+        if validation_scope is not None:
+            config["validation_scope"] = dict(validation_scope)
         if production_mode:
             config["output_dir"] = str(
                 (args.output_dir if args.output_dir is not None else runtime_dir / "reports").resolve()
@@ -765,6 +885,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.historical_ledger_rules_fingerprint:
                 ledger_override["rules_fingerprint"] = str(args.historical_ledger_rules_fingerprint)
             config["historical_ledger"] = ledger_override
+        if scoped_validation:
+            _reject_scoped_historical_ledger_config(config)
         # The daily entry point is a historical snapshot path.  An injected
         # first-class/causal anchor ledger would turn that snapshot into an
         # unverified current 2B/2S claim, so reject it in every mode rather
@@ -794,6 +916,13 @@ def main(argv: list[str] | None = None) -> int:
             args.universe_csv,
             refresh=bool(args.refresh_universe),
         )
+        if validation_scope is not None:
+            validation_scope = bind_scoped_validation_scope(
+                validation_scope,
+                stocks,
+                production_expected_stock_count=int(production_expected),
+            )
+            config["validation_scope"] = dict(validation_scope)
         stocks = _slice_stocks(
             stocks,
             offset=args.offset,
@@ -830,6 +959,8 @@ def main(argv: list[str] | None = None) -> int:
             for key, value in result.items()
             if key not in {"candidates", "results"}
         }
+        if validation_scope is not None:
+            run_summary["validation_scope"] = dict(validation_scope)
         if result.get("publishable") is not True:
             blocked_path = _write_json(
                 log_dir / "blocked_scan_diagnostics.json",
@@ -903,6 +1034,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
         report_scan = dict(result)
+        if validation_scope is not None:
+            report_scan["validation_scope"] = dict(validation_scope)
         if ledger_payload is not None:
             report_scan["candidates"] = _merge_historical_candidates(
                 result,
@@ -953,6 +1086,11 @@ def main(argv: list[str] | None = None) -> int:
                     "current_rust_l0_official_same_level_official_chan_bsp"
                 ),
                 "no_auto_trading": True,
+                **(
+                    {"validation_scope": dict(validation_scope)}
+                    if validation_scope is not None
+                    else {}
+                ),
             },
         )
         message = build_telegram_message(
@@ -977,6 +1115,53 @@ def main(argv: list[str] | None = None) -> int:
             if production_mode
             else files
         )
+        manifest_config = {
+            "base_level": config.get("base_level"),
+            "cache_root": config.get("cache_root"),
+            "output_dir": config.get("output_dir"),
+            "rust_bin": config.get("rust_bin"),
+            "max_workers": config.get("max_workers"),
+            "top_n": config.get("top_n"),
+            "watch_n": config.get("watch_n"),
+            "refresh": config.get("refresh"),
+            "refresh_overlap_days": config.get(
+                "refresh_overlap_days"
+            ),
+            "require_trade_date_match": config.get(
+                "require_trade_date_match"
+            ),
+            "require_session_close": config.get(
+                "require_session_close"
+            ),
+            "session_close_min_time": config.get(
+                "session_close_min_time"
+            ),
+            "bar_time_semantics": config.get(
+                "bar_time_semantics"
+            ),
+            "min_success_ratio": config.get(
+                "min_success_ratio"
+            ),
+            "max_failure_count": config.get(
+                "max_failure_count"
+            ),
+            "expected_stock_count": config.get("expected_stock_count"),
+            "strict_production_gate": config.get("strict_production_gate"),
+            "max_deterministic_failure_ratio": config.get("max_deterministic_failure_ratio"),
+            "max_transient_failure_ratio": config.get("max_transient_failure_ratio"),
+            # Persist the final message-shaping setting so the supervisor
+            # can rebuild the exact semantic projection after a crash.
+            "telegram": {
+                "max_items_per_bucket": _as_int(
+                    dict(config.get("telegram") or {}).get(
+                        "max_items_per_bucket"
+                    ),
+                    20,
+                ),
+            },
+        }
+        if validation_scope is not None:
+            manifest_config["validation_scope"] = dict(validation_scope)
         manifest = {
             "schema_version": "a_share_production_run_manifest_v3" if production_mode else "a_share_daily_run_manifest_v2",
             "run_id": str(args.run_id or ""),
@@ -989,55 +1174,13 @@ def main(argv: list[str] | None = None) -> int:
             "official_engine": result.get("official_engine"),
             "bsp_rules_revision": result.get("bsp_rules_revision"),
             "coverage": result.get("coverage"),
-            "config": {
-                "base_level": config.get("base_level"),
-                "cache_root": config.get("cache_root"),
-                "output_dir": config.get("output_dir"),
-                "rust_bin": config.get("rust_bin"),
-                "max_workers": config.get("max_workers"),
-                "top_n": config.get("top_n"),
-                "watch_n": config.get("watch_n"),
-                "refresh": config.get("refresh"),
-                "refresh_overlap_days": config.get(
-                    "refresh_overlap_days"
-                ),
-                "require_trade_date_match": config.get(
-                    "require_trade_date_match"
-                ),
-                "require_session_close": config.get(
-                    "require_session_close"
-                ),
-                "session_close_min_time": config.get(
-                    "session_close_min_time"
-                ),
-                "bar_time_semantics": config.get(
-                    "bar_time_semantics"
-                ),
-                "min_success_ratio": config.get(
-                    "min_success_ratio"
-                ),
-                "max_failure_count": config.get(
-                    "max_failure_count"
-                ),
-                "expected_stock_count": config.get("expected_stock_count"),
-                "strict_production_gate": config.get("strict_production_gate"),
-                "max_deterministic_failure_ratio": config.get("max_deterministic_failure_ratio"),
-                "max_transient_failure_ratio": config.get("max_transient_failure_ratio"),
-                # Persist the final message-shaping setting so the supervisor
-                # can rebuild the exact semantic projection after a crash.
-                "telegram": {
-                    "max_items_per_bucket": _as_int(
-                        dict(config.get("telegram") or {}).get(
-                            "max_items_per_bucket"
-                        ),
-                        20,
-                    ),
-                },
-            },
+            "config": manifest_config,
             "summary": run_summary,
             "files": manifest_files,
             "telegram": {"sent": False, "reason": "no_send"},
         }
+        if validation_scope is not None:
+            manifest["validation_scope"] = dict(validation_scope)
         if ledger_payload is not None:
             proposal_target = (
                 runtime_dir if production_mode and runtime_dir is not None else log_dir
@@ -1085,6 +1228,8 @@ def main(argv: list[str] | None = None) -> int:
             "reason": str(exc),
             "traceback": traceback.format_exc(),
         }
+        if validation_scope is not None:
+            failure["validation_scope"] = dict(validation_scope)
         if production_mode and isinstance(scan_result, Mapping):
             coverage_gate = scan_result.get("coverage_gate")
             if isinstance(coverage_gate, Mapping):

@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 """Fail-closed causal observer boundary for current 2B/2S.
 

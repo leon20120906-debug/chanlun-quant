@@ -15,10 +15,24 @@ from time import perf_counter
 
 from .l0_movement_classifier import classify_l0_same_level_walks
 from .final_walk_repair import repair_final_same_level_walks
+from .final_walk_audit import audit_final_same_level_walks
 
 
 MIN_RECURSIVE_LEVEL = 1
 MAX_RECURSIVE_LEVEL = 4
+# Guard expansion is a proof aid, not a historical replay loop.  If a few
+# complete confirmed predecessors cannot reproduce the persisted seam, the
+# level's full repair fallback is cheaper and safer than walking to the left
+# one unit at a time (the EUR append exposed that pathological path).
+MAX_CONFIRMED_GUARD_ATTEMPTS = 3
+
+_RECURSIVE_RULES = {
+    "classifier": "reuse_classify_l0_same_level_walks_then_final_fallback_repair_at_every_level",
+    "projection": "every_confirmed_same_level_walk_including_ggdd_single_segment_turn_projects_to_one_atomic_segment_at_next_level",
+    "provenance": "each higher-level segment retains source_level_local_indices_and_source_root_l0_segment_indices",
+    "boundary_pending": "unconfirmed boundary fragments stop_projection_and_never_become_higher_level_segments",
+    "no_reverse_mutation": "higher_level_results_do_not_modify_lower_level_final_units",
+}
 
 
 def _direction_token(direction: str) -> str:
@@ -41,11 +55,27 @@ def _root_l0_indices(segment: Mapping[str, Any]) -> list[int]:
 def canonicalize_root_l0_segments(source_segments: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Create level-local, contiguous L0 atoms while retaining input metadata."""
     rows: list[dict[str, Any]] = []
+    raw_indices = [
+        int(source.get("idx"))
+        for source in source_segments
+        if isinstance(source, Mapping) and source.get("idx") is not None
+    ]
+    # Production MT5 normalization and the compact state both use the same
+    # one-based root identity.  Raw Rust fixtures are historically zero-based;
+    # translate that input once at the boundary instead of letting a zero root
+    # leak into dependency closure/provenance.
+    source_index_offset = 1 if raw_indices and min(raw_indices) == 0 else 0
     for local_idx, source in enumerate(source_segments, start=1):
         row = dict(source)
-        source_idx = int(row.get("idx", local_idx))
+        source_idx = int(row.get("idx", local_idx)) + source_index_offset
         row["idx"] = int(local_idx)
-        row.setdefault("name", f"L0.{local_idx - 1}")
+        # Root identity is a publication contract, not inherited display
+        # metadata.  Incremental stitching may carry a tail-local bridge name
+        # such as ``seg541.540``; retaining it makes the same market rows hash
+        # differently from a cold/full run and leaks local coordinates into
+        # downstream signal joins.  Rebuild the canonical one-based name at
+        # this boundary for every run.
+        row["name"] = f"seg{local_idx}"
         row["source_level"] = "L0_input"
         row["source_level_local_indices"] = [int(source_idx)]
         row["source_root_l0_segment_indices"] = [int(source_idx)]
@@ -72,11 +102,27 @@ def project_confirmed_walks_to_next_level(
     same-level walks and therefore cannot become higher-level segments.
     """
     by_idx = {int(row["idx"]): dict(row) for row in input_segments if row.get("idx") is not None}
-    projected: list[dict[str, Any]] = []
-    walks = [
+    min_input_idx = min(by_idx, default=0)
+    max_input_idx = max(by_idx, default=0)
+    all_walks = [
         dict(row)
         for row in level_payload.get("final_units") or []
         if str(row.get("unit_type") or "") == "walk"
+    ]
+    middle_projection_hard_gap = [
+        row
+        for row in all_walks
+        if bool(row.get("recursive_projection_blocked"))
+        and int(row.get("start_seg_idx", -1)) > min_input_idx
+        and int(row.get("end_seg_idx", -1)) < max_input_idx
+    ]
+    if middle_projection_hard_gap:
+        return []
+    projected: list[dict[str, Any]] = []
+    walks = [
+        row
+        for row in all_walks
+        if not bool(row.get("recursive_projection_blocked"))
     ]
     walks.sort(key=lambda row: (int(row["start_seg_idx"]), int(row["end_seg_idx"]), int(row.get("final_unit_id", 0))))
 
@@ -143,11 +189,25 @@ def _validate_recursive_level(
 ) -> dict[str, Any]:
     units = [dict(row) for row in level_payload.get("final_units") or []]
     units.sort(key=lambda row: (int(row["start_seg_idx"]), int(row["end_seg_idx"])))
+    by_idx = {int(row["idx"]): row for row in input_segments if row.get("idx") is not None}
+    min_input_idx = min(by_idx, default=0)
+    max_input_idx = max(by_idx, default=0)
     walks = [row for row in units if str(row.get("unit_type") or "") == "walk"]
+    historical_prefix_excluded = [
+        row
+        for row in units
+        if (
+            str(row.get("unit_type") or "") == "historical_prefix_residual"
+            and bool(row.get("historical_prefix_excluded"))
+            and int(row.get("start_seg_idx", -1)) == min_input_idx
+            and int(row.get("end_seg_idx", -1)) < max_input_idx
+        )
+    ]
     residuals = [
         row
         for row in units
         if str(row.get("unit_type") or "") not in {"walk", "boundary_pending"}
+        and row not in historical_prefix_excluded
     ]
     pending_positions = [
         pos for pos, row in enumerate(units) if str(row.get("unit_type") or "") == "boundary_pending"
@@ -179,6 +239,14 @@ def _validate_recursive_level(
         left != right for left, right in zip(projected_directions, projected_directions[1:])
     )
     by_idx = {int(row["idx"]): row for row in input_segments if row.get("idx") is not None}
+    hard_gap_rows = [
+        row
+        for row in walks
+        if bool(row.get("recursive_projection_blocked"))
+        and int(row.get("start_seg_idx", -1)) > min_input_idx
+        and int(row.get("end_seg_idx", -1)) < max_input_idx
+    ]
+    hard_gap_ids = [int(row.get("final_unit_id", -1)) for row in hard_gap_rows]
     coverage_counts: dict[int, int] = {}
     for unit in units:
         for value in unit.get("segment_indices") or []:
@@ -191,20 +259,30 @@ def _validate_recursive_level(
     duplicate_indices = sorted(idx for idx, count in coverage_counts.items() if count > 1)
     exact_input_coverage = not missing_indices and not unknown_indices and not duplicate_indices
     nonprojectable_ids: list[int] = []
-    for walk in walks:
-        indices = [int(value) for value in walk.get("segment_indices") or [] if int(value) in by_idx]
-        if not indices:
-            nonprojectable_ids.append(int(walk.get("final_unit_id", -1)))
-            continue
-        first, last = by_idx[indices[0]], by_idx[indices[-1]]
-        geometry = "up" if float(last["p2"]) >= float(first["p1"]) else "down"
-        if str(walk.get("direction") or "") != geometry:
-            nonprojectable_ids.append(int(walk.get("final_unit_id", -1)))
-    max_input_idx = max(by_idx, default=0)
+    if hard_gap_ids:
+        nonprojectable_ids = [int(row.get("final_unit_id", -1)) for row in walks]
+    else:
+        for walk in walks:
+            if bool(walk.get("recursive_projection_blocked")):
+                nonprojectable_ids.append(int(walk.get("final_unit_id", -1)))
+                continue
+            indices = [int(value) for value in walk.get("segment_indices") or [] if int(value) in by_idx]
+            if not indices:
+                nonprojectable_ids.append(int(walk.get("final_unit_id", -1)))
+                continue
+            first, last = by_idx[indices[0]], by_idx[indices[-1]]
+            geometry = "up" if float(last["p2"]) >= float(first["p1"]) else "down"
+            if str(walk.get("direction") or "") != geometry:
+                nonprojectable_ids.append(int(walk.get("final_unit_id", -1)))
     nonprojectable_rows = [row for row in walks if int(row.get("final_unit_id", -1)) in nonprojectable_ids]
-    only_edge_nonprojectable = all(
-        int(row.get("start_seg_idx", -1)) == 1 or int(row.get("end_seg_idx", -1)) == max_input_idx
-        for row in nonprojectable_rows
+    only_edge_nonprojectable = (
+        False
+        if hard_gap_ids
+        else all(
+            int(row.get("start_seg_idx", -1)) == min_input_idx
+            or int(row.get("end_seg_idx", -1)) == max_input_idx
+            for row in nonprojectable_rows
+        )
     )
     return {
         "no_internal_residual": not residuals,
@@ -226,7 +304,19 @@ def _validate_recursive_level(
         "skipped_nonprojectable_walk_count": len(nonprojectable_ids),
         "nonprojectable_walk_ids": nonprojectable_ids,
         "only_edge_nonprojectable_walks": only_edge_nonprojectable,
+        "recursive_projection_hard_gap_count": len(hard_gap_ids),
+        "recursive_projection_hard_gap_ids": hard_gap_ids,
         "boundary_pending_count": int(len(pending_positions)),
+        "historical_prefix_excluded_count": int(len(historical_prefix_excluded)),
+        "historical_prefix_excluded_ranges": [
+            [int(row.get("start_seg_idx", -1)), int(row.get("end_seg_idx", -1))]
+            for row in historical_prefix_excluded
+        ],
+        "excluded_count": int(len(historical_prefix_excluded)),
+        "excluded_ranges": [
+            [int(row.get("start_seg_idx", -1)), int(row.get("end_seg_idx", -1))]
+            for row in historical_prefix_excluded
+        ],
         "final_residual_count": int(len(residuals)),
         "allowed_single_segment_turn_count": int(
             sum(
@@ -238,6 +328,35 @@ def _validate_recursive_level(
         "illegal_unit_ids": illegal_counts,
         "same_direction_adjacent_pairs": same_direction,
     }
+
+
+def _mark_recursive_projection_blocked(
+    unit: Mapping[str, Any],
+    *,
+    reason: str,
+    issue_types: Sequence[str] = (),
+    side: str = "middle",
+) -> bool:
+    """Keep a historical walk locally while preventing recursive promotion."""
+    row = dict(unit)
+    if str(row.get("unit_type") or "") != "walk":
+        return False
+    if bool(row.get("recursive_projection_blocked")):
+        return False
+    normalized_issues = list(dict.fromkeys(str(item) for item in issue_types if str(item)))
+    row.update(
+        {
+            "recursive_projection_blocked": True,
+            "recursive_projection_block_reason": str(reason),
+            "recursive_projection_block_side": str(side),
+            "is_sure": False,
+        }
+    )
+    if normalized_issues:
+        row["recursive_projection_block_issue_types"] = normalized_issues
+    unit.clear()  # type: ignore[attr-defined]
+    unit.update(row)  # type: ignore[attr-defined]
+    return True
 
 
 def _demote_edge_direction_mismatches_to_pending(
@@ -268,14 +387,22 @@ def _demote_edge_direction_mismatches_to_pending(
         geometry = "up" if float(last["p2"]) >= float(first["p1"]) else "down"
         is_edge = int(row.get("start_seg_idx", -1)) == 1 or int(row.get("end_seg_idx", -1)) == max_idx
         if is_edge and str(row.get("direction") or "") != geometry:
-            row.update(
-                {
-                    "unit_type": "boundary_pending",
-                    "source_layer": "recursive_edge_direction_pending",
-                    "boundary_pending_reason": "declared_direction_disagrees_with_endpoint_geometry",
-                    "geometric_direction": geometry,
-                }
-            )
+            if int(row.get("end_seg_idx", -1)) == max_idx:
+                row.update(
+                    {
+                        "unit_type": "boundary_pending",
+                        "source_layer": "recursive_edge_direction_pending",
+                        "boundary_pending_reason": "declared_direction_disagrees_with_endpoint_geometry",
+                        "geometric_direction": geometry,
+                    }
+                )
+            else:
+                _mark_recursive_projection_blocked(
+                    row,
+                    reason="non_suffix_edge_direction_mismatch",
+                    issue_types=("net_direction_mismatch",),
+                    side="prefix" if int(row.get("start_seg_idx", -1)) == 1 else "sequence_edge",
+                )
         normalized.append(row)
     return normalized
 
@@ -288,16 +415,17 @@ def _normalize_boundary_units_after_fallback(
 ) -> list[dict[str, Any]]:
     """Quarantine unconfirmed edge walks before recursive projection.
 
-    The fallback solver is allowed to repair the interior, but an unresolved
-    prefix/suffix is still an unfinished input boundary.  Promoting that
-    boundary to the next level creates an edge singleton that the recursive
-    contract explicitly rejects.  Normalize only the physical edge failures
-    and the first/last *confirmed* walk when it is a controlled singleton;
-    middle singleton turns remain confirmed and retain their provenance.
+    The fallback solver is allowed to repair the interior, but only an
+    unresolved physical suffix is unfinished input.  Promoting that suffix to
+    the next level creates an edge singleton that the recursive contract
+    explicitly rejects.  Historical prefix endpoint-only failures remain
+    walks and may project; other non-suffix failures remain visible locally
+    but are marked projection-blocked.  Middle singleton turns retain their
+    provenance unless they are exposed as a non-suffix edge singleton.
 
-    No coverage or provenance field is removed from a demoted unit.  The row
-    remains in ``final_units`` as ``boundary_pending`` so the level validator
-    can account for every source atom while projection ignores it.
+    No coverage or provenance field is removed from a demoted or blocked unit.
+    Only a physical suffix becomes ``boundary_pending``; blocked historical
+    walks remain in ``final_units`` while projection ignores them.
     """
     normalized = [dict(row) for row in units]
     if not normalized:
@@ -306,19 +434,43 @@ def _normalize_boundary_units_after_fallback(
         (int(row.get("idx")) for row in input_segments if row.get("idx") is not None),
         default=0,
     )
+    min_input_idx = min(
+        (int(row.get("idx")) for row in input_segments if row.get("idx") is not None),
+        default=0,
+    )
     audit_rows = [
         dict(row)
         for row in (dict(audit or {}).get("unit_audits") or [])
         if isinstance(row, Mapping)
     ]
-    failed_edge_ids = {
+    for row in normalized:
+        if str(row.get("unit_type") or "") != "boundary_pending":
+            continue
+        start = int(row.get("start_seg_idx", -1))
+        end = int(row.get("end_seg_idx", -1))
+        if start != min_input_idx or end >= max_input_idx:
+            continue
+        original_reason = str(row.get("boundary_pending_reason") or "")
+        original_side = str(row.get("boundary_pending_side") or "")
+        original_source_layer = str(row.get("source_layer") or "")
+        row.update(
+            {
+                "unit_type": "historical_prefix_residual",
+                "historical_prefix_excluded": True,
+                "historical_prefix_original_boundary_pending_reason": original_reason,
+                "historical_prefix_original_boundary_pending_side": original_side,
+                "historical_prefix_original_source_layer": original_source_layer,
+                "source_layer": "historical_prefix_residual",
+            }
+        )
+        row.pop("boundary_pending_side", None)
+        row.pop("boundary_pending_reason", None)
+        row.pop("boundary_pending_original_unit_type", None)
+    failed_suffix_ids = {
         int(row.get("final_unit_id", -1))
         for row in audit_rows
         if str(row.get("status") or "") == "fail"
-        and (
-            int(row.get("start_seg_idx", -1)) == 1
-            or int(row.get("end_seg_idx", -1)) == max_input_idx
-        )
+        and int(row.get("end_seg_idx", -1)) == max_input_idx
     }
     def _demote(unit: Mapping[str, Any], reasons: Sequence[str]) -> bool:
         """Demote one confirmed edge walk without touching provenance."""
@@ -327,17 +479,14 @@ def _normalize_boundary_units_after_fallback(
             return False
         start = int(row.get("start_seg_idx", -1))
         end = int(row.get("end_seg_idx", -1))
-        if start == 1 and end == max_input_idx:
-            side = "both"
-        elif start == 1:
-            side = "prefix"
-        elif end == max_input_idx:
-            side = "suffix"
-        else:
-            # This is an exposed sequence edge after a previous physical edge
-            # was demoted.  It is deliberately retained as pending rather
-            # than moving a boundary or demoting middle singleton turns.
-            side = "sequence_edge"
+        if end != max_input_idx:
+            return _mark_recursive_projection_blocked(
+                unit,
+                reason="non_suffix_sequence_edge_singleton",
+                issue_types=("single_segment_turn",),
+                side="prefix" if start == 1 else "sequence_edge",
+            )
+        side = "both" if start == 1 else "suffix"
         row.update(
             {
                 "unit_type": "boundary_pending",
@@ -378,8 +527,47 @@ def _normalize_boundary_units_after_fallback(
     # L1 seg0 [6]) to leak into the next recursive level.
     for row in normalized:
         unit_id = int(row.get("final_unit_id", -1))
-        if unit_id in failed_edge_ids and str(row.get("unit_type") or "") == "walk":
+        if unit_id in failed_suffix_ids and str(row.get("unit_type") or "") == "walk":
             _demote(row, ("fallback_audit_edge_failure",))
+
+    # A failed historical walk is still useful for the current level.  Only a
+    # physical suffix is unfinished input; prefix and middle failures stay
+    # visible locally but are explicitly barred from recursive promotion.
+    for audit_row in audit_rows:
+        if str(audit_row.get("status") or "") != "fail":
+            continue
+        unit_id = int(audit_row.get("final_unit_id", -1))
+        row = next(
+            (
+                item
+                for item in normalized
+                if int(item.get("final_unit_id", -1)) == unit_id
+                and str(item.get("unit_type") or "") == "walk"
+            ),
+            None,
+        )
+        if row is None:
+            continue
+        start = int(row.get("start_seg_idx", -1))
+        end = int(row.get("end_seg_idx", -1))
+        issue_types = [str(item) for item in audit_row.get("issue_types") or []]
+        if end == max_input_idx:
+            continue
+        if start == 1 and set(issue_types) == {"endpoint_not_at_required_extremes"}:
+            row.update(
+                {
+                    "left_boundary_clipped": True,
+                    "left_boundary_clipped_reason": "historical_prefix_endpoint_only_failure",
+                    "left_boundary_clipped_issue_types": issue_types,
+                }
+            )
+            continue
+        _mark_recursive_projection_blocked(
+            row,
+            reason="non_suffix_audit_failure",
+            issue_types=issue_types or ("audit_failure",),
+            side="prefix" if start == 1 else "middle",
+        )
 
     # Preserve the established edge-singleton rule for the edge that was
     # already visible in the original fallback result.  This intentionally
@@ -394,7 +582,7 @@ def _normalize_boundary_units_after_fallback(
 
     # Phase 2: after every physical edge failure has been normalized, recompute
     # the first and last *currently confirmed* walk.  If either is a declared
-    # single-segment exception, demote it and repeat.  This converges because
+    # single-segment exception, demote or block it and repeat.  This converges because
     # each pass only changes a walk to pending; middle singleton turns are
     # never examined and therefore keep their coverage/provenance.
     while True:
@@ -402,6 +590,7 @@ def _normalize_boundary_units_after_fallback(
             pos
             for pos, row in enumerate(normalized)
             if str(row.get("unit_type") or "") == "walk"
+            and not bool(row.get("recursive_projection_blocked"))
         ]
         singleton_edge_positions: set[int] = set()
         if walk_positions:
@@ -498,6 +687,346 @@ def _classify_recursive_level(
     }
 
 
+def _classify_l0_global_tail_entry(
+    current_segments: Sequence[Mapping[str, Any]],
+    *,
+    symbol: str,
+    level_name: str,
+    guard_root_start: int,
+    global_payload: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build an L0 suffix from a global classifier frontier.
+
+    L0 center/stage1 discovery is stateful: classifying only raw rows after a
+    seam can create a new local center family even when the persisted prefix is
+    unchanged.  Run the inexpensive global discovery once, then retain only
+    the complete tail units for local fallback repair/projection.  This keeps
+    the published prefix stitched while preserving the classifier's global
+    temporal context.
+    """
+    level_started = perf_counter()
+    if global_payload is None:
+        classifier_started = perf_counter()
+        global_payload = classify_l0_same_level_walks(
+            current_segments,
+            symbol=symbol,
+            base_level=level_name,
+        )
+        classifier_ms = (perf_counter() - classifier_started) * 1000.0
+    else:
+        classifier_ms = 0.0
+
+    # ``guard_root_start`` is a root-L0 coordinate.  Use it only to locate the
+    # affected rows; all classifier boundaries below are local to this level.
+    source_rows = [
+        dict(row)
+        for row in current_segments
+        if _row_overlaps_root(row, int(guard_root_start))
+    ]
+    if not source_rows:
+        source_rows = [dict(row) for row in current_segments]
+    first_local_idx = min(
+        (
+            int(row["idx"])
+            for row in source_rows
+            if row.get("idx") is not None
+        ),
+        default=1,
+    )
+    # The helper receives a complete unit boundary.  If the caller supplied a
+    # root inside a global unit, move to that unit's actual start rather than
+    # manufacturing a partial coverage row.
+    global_units = [
+        dict(row)
+        for row in global_payload.get("final_units") or []
+        if isinstance(row, Mapping)
+    ]
+    first_unit = next(
+        (
+            row for row in global_units
+            if int(row.get("end_seg_idx", -1)) >= int(first_local_idx)
+        ),
+        None,
+    )
+    if first_unit is not None:
+        first_local_idx = int(first_unit.get("start_seg_idx", first_local_idx))
+        source_rows = [
+            dict(row)
+            for row in current_segments
+            if row.get("idx") is not None and int(row["idx"]) >= first_local_idx
+        ]
+    if not source_rows:
+        source_rows = [dict(row) for row in current_segments]
+        first_local_idx = min(
+            (
+                int(row["idx"])
+                for row in source_rows
+                if row.get("idx") is not None
+            ),
+            default=1,
+        )
+
+    tail_input = _reindex_rows(source_rows)
+    local_offset = int(first_local_idx) - 1
+    tail_units_source = [
+        row for row in global_units
+        if int(row.get("end_seg_idx", -1)) >= int(first_local_idx)
+    ]
+    tail_units = _reindex_units(
+        tail_units_source,
+        segment_offset=-local_offset,
+        unit_offset=0,
+    )
+    tail_payload: dict[str, Any] = {
+        "base_level": str(level_name),
+        "segments": tail_input,
+        "final_units": tail_units,
+    }
+    repair_started = perf_counter()
+    fallback = repair_final_same_level_walks(tail_payload)
+    repair_ms = (perf_counter() - repair_started) * 1000.0
+    payload = dict(global_payload)
+    payload["segments"] = tail_input
+    payload["classifier_segments"] = [
+        dict(row) for row in (global_payload.get("segments") or [])
+        if isinstance(row, Mapping)
+    ]
+    payload["classifier_final_units"] = [
+        dict(row) for row in (global_payload.get("final_units") or [])
+        if isinstance(row, Mapping)
+    ]
+    payload["pre_fallback_final_units"] = [dict(row) for row in tail_units]
+    payload["final_units"] = _demote_edge_direction_mismatches_to_pending(
+        fallback.get("final_units") or [],
+        input_segments=tail_input,
+    )
+    payload["final_units"] = _normalize_boundary_units_after_fallback(
+        payload["final_units"],
+        audit=fallback.get("audit"),
+        input_segments=tail_input,
+    )
+    payload["fallback_repair"] = {
+        key: fallback[key]
+        for key in ("schema_version", "rules", "before_audit", "after_audit", "repairs")
+    }
+    next_level_name = f"L{int(str(level_name).lstrip('L') or 0) + 1}"
+    projection_started = perf_counter()
+    next_segments = project_confirmed_walks_to_next_level(
+        level_payload=payload,
+        input_segments=tail_input,
+        input_level=level_name,
+        output_level=next_level_name,
+    )
+    projection_ms = (perf_counter() - projection_started) * 1000.0
+    return {
+        "level": level_name,
+        "next_level": next_level_name,
+        "input_segment_count": len(tail_input),
+        "output_segment_count": len(next_segments),
+        "validation": _validate_recursive_level(
+            level_payload=payload,
+            input_segments=tail_input,
+            next_segments=next_segments,
+        ),
+        "payload": payload,
+        "next_segments": next_segments,
+        "timings_ms": {
+            "classifier": round(classifier_ms, 3),
+            "fallback_repair": round(repair_ms, 3),
+            "projection": round(projection_ms, 3),
+            "total": round((perf_counter() - level_started) * 1000.0, 3),
+        },
+    }
+
+
+def _stable_unit_geometry_signature(
+    row: Mapping[str, Any],
+    *,
+    root_range: tuple[int, int] | None = None,
+) -> tuple[Any, ...]:
+    """Return the persisted structural identity of one final unit.
+
+    The classifier's global (pre-fallback) partition is allowed to carry
+    different labels/source diagnostics.  Those are not seam evidence.  Root
+    coverage, direction, unit kind, segment cardinality and endpoint geometry
+    are the evidence that a frozen prefix is still the same partition.
+    """
+    root_range = root_range or _segment_root_range(row) or (None, None)
+    segment_indices = tuple(
+        int(value)
+        for value in (row.get("segment_indices") or [])
+        if value is not None
+    )
+    def number(*keys: str) -> Any:
+        for key in keys:
+            if row.get(key) is not None:
+                return row.get(key)
+        return None
+    return (
+        root_range,
+        segment_indices,
+        str(row.get("unit_type") or ""),
+        str(row.get("direction") or ""),
+        int(row.get("segment_count") or len(segment_indices) or 0),
+        number("start_price", "p1"),
+        number("end_price", "p2"),
+        number("high"),
+        number("low"),
+    )
+
+
+def _compare_global_base_stable_prefix(
+    old_entry: Mapping[str, Any],
+    global_payload: Mapping[str, Any],
+    *,
+    seam_root_start: int,
+) -> tuple[bool, dict[str, Any]]:
+    """Compare the global base partition with the persisted frozen prefix.
+
+    This is deliberately stricter than the one-unit guard check.  If the
+    classifier has repartitioned *any* unit wholly before the live seam, a
+    suffix-only fallback repair is not proof-safe: endpoint repair can move
+    the boundary again.  The caller then repairs this compact level in full,
+    while keeping the lower-level input and all other symbols incremental.
+    """
+    old_payload = old_entry.get("payload") or {}
+    persisted_base_units = old_payload.get("pre_fallback_final_units")
+    if not isinstance(persisted_base_units, list):
+        # Backward-compatible read of states written before the base frontier
+        # was persisted.  New states always take the pre-fallback partition.
+        persisted_base_units = old_payload.get("final_units") or []
+    old_units = [
+        dict(row)
+        for row in persisted_base_units
+        if isinstance(row, Mapping)
+    ]
+    base_units = [
+        dict(row)
+        for row in global_payload.get("final_units") or []
+        if isinstance(row, Mapping)
+    ]
+    base_segments = {
+        int(row["idx"]): row
+        for row in global_payload.get("segments") or []
+        if isinstance(row, Mapping) and row.get("idx") is not None
+    }
+    def unit_root_range(unit: Mapping[str, Any]) -> tuple[int, int] | None:
+        existing = _segment_root_range(unit)
+        if existing is not None:
+            return existing
+        roots: list[int] = []
+        for value in unit.get("segment_indices") or []:
+            try:
+                segment = base_segments.get(int(value))
+            except (TypeError, ValueError):
+                segment = None
+            if segment is not None:
+                roots.extend(_root_l0_indices(segment))
+        if roots:
+            return min(roots), max(roots)
+        start, end = unit.get("start_seg_idx"), unit.get("end_seg_idx")
+        try:
+            if start is not None and end is not None:
+                return int(start), int(end)
+        except (TypeError, ValueError):
+            pass
+        return None
+    def before_seam(unit: Mapping[str, Any]) -> bool:
+        span = unit_root_range(unit)
+        return span is not None and int(span[1]) < int(seam_root_start)
+    old_frozen = [row for row in old_units if before_seam(row)]
+    base_frozen = [row for row in base_units if before_seam(row)]
+    if len(old_frozen) != len(base_frozen):
+        return False, {
+            "reason": "unit_count_changed",
+            "old_unit_count": len(old_frozen),
+            "base_unit_count": len(base_frozen),
+        }
+    for position, (old_row, base_row) in enumerate(zip(old_frozen, base_frozen)):
+        old_span = _segment_root_range(old_row)
+        base_span = unit_root_range(base_row)
+        old_sig = _stable_unit_geometry_signature(old_row, root_range=old_span)
+        base_sig = _stable_unit_geometry_signature(base_row, root_range=base_span)
+        if old_sig == base_sig:
+            continue
+        return False, {
+            "reason": "unit_geometry_changed",
+            "unit_position": int(position),
+            "old_range": list(old_span) if old_span else None,
+            "base_range": list(base_span) if base_span else None,
+            "old_signature": list(old_sig),
+            "base_signature": list(base_sig),
+        }
+    return True, {
+        "reason": "stable_prefix_equal",
+        "unit_count": len(old_frozen),
+    }
+
+
+def _classify_global_full_repair_entry(
+    current_segments: Sequence[Mapping[str, Any]],
+    *,
+    symbol: str,
+    level_name: str,
+    global_payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Repair one compact level globally after its frozen base changed.
+
+    This is a level-local safety valve, not a symbol/input full fallback.  A
+    global classifier pass preserves the complete historical context; only
+    the fallback partition repair is widened to the whole compact level.
+    """
+    level_started = perf_counter()
+    payload = dict(global_payload)
+    base_units = [dict(row) for row in global_payload.get("final_units") or []]
+    payload["classifier_final_units"] = [dict(row) for row in base_units]
+    payload["pre_fallback_final_units"] = base_units
+    repair_started = perf_counter()
+    fallback = repair_final_same_level_walks(global_payload)
+    repair_ms = (perf_counter() - repair_started) * 1000.0
+    payload["final_units"] = _demote_edge_direction_mismatches_to_pending(
+        fallback.get("final_units") or [],
+        input_segments=current_segments,
+    )
+    payload["final_units"] = _normalize_boundary_units_after_fallback(
+        payload["final_units"],
+        audit=fallback.get("audit"),
+        input_segments=current_segments,
+    )
+    payload["fallback_repair"] = {
+        key: fallback[key]
+        for key in ("schema_version", "rules", "before_audit", "after_audit", "repairs")
+    }
+    next_level_name = f"L{int(str(level_name).lstrip('L') or 0) + 1}"
+    projection_started = perf_counter()
+    next_segments = project_confirmed_walks_to_next_level(
+        level_payload=payload,
+        input_segments=current_segments,
+        input_level=level_name,
+        output_level=next_level_name,
+    )
+    projection_ms = (perf_counter() - projection_started) * 1000.0
+    return {
+        "level": level_name,
+        "next_level": next_level_name,
+        "input_segment_count": int(len(current_segments)),
+        "output_segment_count": len(next_segments),
+        "validation": _validate_recursive_level(
+            level_payload=payload,
+            input_segments=current_segments,
+            next_segments=next_segments,
+        ),
+        "payload": payload,
+        "next_segments": next_segments,
+        "timings_ms": {
+            "classifier": 0.0,
+            "fallback_repair": round(repair_ms, 3),
+            "projection": round(projection_ms, 3),
+            "total": round((perf_counter() - level_started) * 1000.0, 3),
+        },
+    }
+
+
 def classify_same_level_recursive(
     l0_segments: Sequence[Mapping[str, Any]],
     *,
@@ -537,13 +1066,7 @@ def classify_same_level_recursive(
         "schema_version": "same_level_recursive_l0_to_l4_v2",
         "symbol": str(symbol),
         "requested_max_level": int(target_level),
-        "rules": {
-            "classifier": "reuse_classify_l0_same_level_walks_then_final_fallback_repair_at_every_level",
-            "projection": "every_confirmed_same_level_walk_including_ggdd_single_segment_turn_projects_to_one_atomic_segment_at_next_level",
-            "provenance": "each higher-level segment retains source_level_local_indices_and_source_root_l0_segment_indices",
-            "boundary_pending": "unconfirmed boundary fragments stop_projection_and_never_become_higher_level_segments",
-            "no_reverse_mutation": "higher_level_results_do_not_modify_lower_level_final_units",
-        },
+        "rules": dict(_RECURSIVE_RULES),
         "levels": levels,
         "highest_materialized_level": f"L{len(levels)}" if levels and levels[-1]["output_segment_count"] else levels[-1]["level"] if levels else "L0",
     }
@@ -566,7 +1089,9 @@ def classify_l0_to_l4(
 # Authoritative full/incremental entry point
 # ---------------------------------------------------------------------------
 
-_STATE_SCHEMA_VERSION = "same_level_sidepath_state_v2"
+_STATE_SCHEMA_VERSION = "same_level_sidepath_state_v4"
+_ROOT_INDEX_BASE = 1
+_STATE_EPHEMERAL_BINDING_KEYS = frozenset({"current_manifest_revision"})
 
 
 def _canonical_json(value: Any) -> str:
@@ -585,7 +1110,120 @@ def _segment_root_range(row: Mapping[str, Any]) -> tuple[int, int] | None:
 
 
 def _state_input_prefix_revisions(rows: Sequence[Mapping[str, Any]]) -> list[str]:
-    return [_revision(dict(row)) for row in rows]
+    # Root rows from Rust and the stitched sidepath may carry different
+    # derived source fields.  Canonicalize the complete sequence first so
+    # one-based idx/name/source provenance are regenerated identically, then
+    # hash the full canonical row (including geometry and lifecycle flags).
+    canonical_rows = canonicalize_root_l0_segments(rows)
+    return [
+        _revision(
+            {
+                **dict(row),
+                "idx": index,
+                "name": f"seg{index}",
+            }
+        )
+        for index, row in enumerate(canonical_rows, start=1)
+    ]
+
+
+def canonical_input_revision(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Hash canonical root identities for state/manifest binding."""
+    return _revision(_state_input_prefix_revisions(rows))
+
+
+def bind_market_input_revision(
+    state: Mapping[str, Any],
+    market_input_revision: str,
+) -> dict[str, Any]:
+    """Bind the causal closed-Kline revision to a compact state."""
+    bound = dict(state)
+    bound["market_input_revision"] = str(market_input_revision or "")
+    core = {
+        key: value
+        for key, value in bound.items()
+        if key != "revision" and key not in _STATE_EPHEMERAL_BINDING_KEYS
+    }
+    bound["revision"] = _revision(core)
+    return bound
+
+
+def _terminal_input_lifecycle_change_is_append_safe(
+    state: Mapping[str, Any],
+    rows: Sequence[Mapping[str, Any]],
+    previous_count: int,
+) -> bool:
+    """Allow only the live root atom's confirmation flag to change on append.
+
+    MT5/Rust can promote the last closed L0 atom from ``is_sure=False`` to
+    ``True`` once the next bars arrive.  That is expected frontier lifecycle,
+    not a mutation of a frozen prefix.  Every other terminal-field change (and
+    any change before the terminal atom) remains a safe full-fallback signal.
+    """
+    if previous_count <= 0 or len(rows) < previous_count:
+        return False
+    levels = state.get("levels") or {}
+    l0_state = levels.get("L0") if isinstance(levels, Mapping) else None
+    previous_rows = l0_state.get("segments") if isinstance(l0_state, Mapping) else None
+    if not isinstance(previous_rows, list) or len(previous_rows) < previous_count:
+        return False
+    # The fetch seam is deliberately wider than the terminal Rust atom (the
+    # last few L2 units are replayed with warm-up).  A real append can
+    # therefore replace confirmed L0 rows inside the persisted dependency
+    # closure.  Only the prefix *before* that closure is immutable; comparing
+    # the whole previous prefix would incorrectly turn every legitimate tail
+    # replay into a full fallback.  This is the state-v4 invariant: closure
+    # mutations are allowed, closure-prefix mutations are not.
+    dependency = _dependency_closure(state, len(rows))
+    closure_start = int((dependency or {}).get("root_start") or 0)
+    if closure_start < _ROOT_INDEX_BASE or closure_start > previous_count:
+        closure_start = previous_count
+    immutable_count = max(0, closure_start - _ROOT_INDEX_BASE)
+    if current_prefix := _state_input_prefix_revisions(rows[:immutable_count]):
+        previous_immutable = _state_input_prefix_revisions(previous_rows[:immutable_count])
+        if current_prefix != previous_immutable:
+            return False
+    elif immutable_count:
+        return False
+
+    # A Rust L0 pass can leave more than one unconfirmed edge atom in the
+    # persisted window.  When no dependency closure is available, retain the
+    # conservative lifecycle-only check for that terminal suffix.  With a
+    # closure, all rows in the closure are explicitly replayable and need no
+    # byte-level equality check here; the incremental seam/coverage checks
+    # below remain the proof boundary.
+    # A closure rooted at the first atom means no immutable prefix was
+    # proven.  Keep the conservative lifecycle-only path in that case rather
+    # than accepting an arbitrary historical mutation as an append.
+    if dependency and closure_start > _ROOT_INDEX_BASE and closure_start < previous_count:
+        return True
+    live_start = previous_count
+    while live_start > 0 and previous_rows[live_start - 1].get("is_sure") is False:
+        live_start -= 1
+    if live_start == previous_count:
+        live_start = previous_count - 1
+        allowed_keys = {"is_sure"}
+    else:
+        allowed_keys = None
+    for position in range(live_start, previous_count):
+        previous_row = dict(previous_rows[position])
+        current_row = dict(rows[position])
+        # Root identity must not jump while lifecycle/geometry is repaired.
+        if previous_row.get("idx") != current_row.get("idx"):
+            return False
+        previous_roots = previous_row.get("source_root_l0_segment_indices") or [previous_row.get("idx")]
+        current_roots = current_row.get("source_root_l0_segment_indices") or [current_row.get("idx")]
+        if list(previous_roots) != list(current_roots):
+            return False
+        if allowed_keys is not None:
+            differences = {
+                key
+                for key in set(previous_row) | set(current_row)
+                if previous_row.get(key) != current_row.get(key)
+            }
+            if differences - allowed_keys:
+                return False
+    return True
 
 
 def _dependency_ranges_from_state(state: Mapping[str, Any], input_count: int) -> list[list[int]]:
@@ -608,7 +1246,7 @@ def _dependency_ranges_from_state(state: Mapping[str, Any], input_count: int) ->
             start, end = int(value[0]), int(value[1])
         except (TypeError, ValueError):
             return
-        if start <= 0 or end < start:
+        if start < _ROOT_INDEX_BASE or end < start:
             return
         ranges.append([start, end])
 
@@ -631,7 +1269,11 @@ def _dependency_ranges_from_state(state: Mapping[str, Any], input_count: int) ->
             before = len(ranges)
             add_range(value)
             if terminal_start is not None and len(ranges) > before:
-                if ranges[-1][1] < terminal_start:
+                # A repair immediately abutting the terminal unit can be
+                # recomposed with the first appended atom.  Retain that
+                # one-edge predecessor instead of freezing it as historical;
+                # older repairs remain outside the live closure.
+                if ranges[-1][1] < terminal_start - 1:
                     ranges.pop()
 
         # Only the tail units are mutable on an append.  Their provenance can
@@ -702,7 +1344,46 @@ def _dependency_closure(state: Mapping[str, Any], input_count: int) -> dict[str,
     l0_state["levels"] = {"L0": (state.get("levels") or {}).get("L0")}
     root_ranges = _dependency_ranges_from_state(l0_state, input_count)
     ranges = root_ranges or all_ranges
-    start = min(row[0] for row in ranges)
+    level_root_starts: dict[str, int] = {}
+    level_ranges: dict[str, list[list[int]]] = {}
+    for level_name, raw_level in (state.get("levels") or {}).items():
+        if not isinstance(raw_level, Mapping):
+            continue
+        scoped = _dependency_ranges_from_state(
+            {"levels": {str(level_name): raw_level}},
+            input_count,
+        )
+        if scoped:
+            level_ranges[str(level_name)] = scoped
+            level_root_starts[str(level_name)] = min(row[0] for row in scoped)
+    # A lower-level projection is also the input atom that can move the next
+    # recursive level.  Propagate only one adjacent level of that dependency
+    # downwards: L0 must cover the live L1 frontier, L1 must cover L2, etc.
+    # Iterate from low to high so a distant L2/L3 closure cannot cascade back
+    # through multiple levels and accidentally turn an append into a root-1
+    # replay.  Higher levels that cannot prove a local seam are handled by the
+    # per-level full fallback in ``_classify_incremental_report``.
+    ordered_levels = sorted(
+        level_root_starts,
+        key=lambda value: int(str(value).lstrip("L") or 0),
+    )
+    for level_name in ordered_levels:
+        level_number = int(str(level_name).lstrip("L") or 0)
+        child_name = f"L{level_number + 1}"
+        child_root = level_root_starts.get(child_name)
+        if child_root is None:
+            continue
+        level_root_starts[level_name] = min(
+            int(level_root_starts[level_name]),
+            int(child_root),
+        )
+    # A higher-level repair seam can reach farther left than the terminal L0
+    # atom.  Once each compact level has its own closure, the root replay
+    # boundary is the minimum of *all* propagated starts; considering only
+    # L0 would reject a valid warm-up replacement before the terminal atom.
+    start_candidates = [int(row[0]) for row in ranges]
+    start_candidates.extend(int(value) for value in level_root_starts.values())
+    start = min(start_candidates) if start_candidates else _ROOT_INDEX_BASE
     end = max(row[1] for row in ranges)
     # The persisted terminal unit already carries the classifier's complete
     # seam state.  Do not add a fixed predecessor index/count here: if the
@@ -711,6 +1392,8 @@ def _dependency_closure(state: Mapping[str, Any], input_count: int) -> dict[str,
     recompute_start = start
     return {
         "ranges": all_ranges,
+        "level_ranges": level_ranges,
+        "level_root_starts": level_root_starts,
         "root_start": recompute_start,
         "root_end": max(end, input_count),
         "stable_prefix_root_end": recompute_start - 1,
@@ -752,6 +1435,17 @@ def _state_level_from_entry(
         for row in payload.get("final_units") or []
         if isinstance(row, Mapping)
     ]
+    classifier_final_units = [
+        enrich_unit(row)
+        for row in payload.get("classifier_final_units") or []
+        if isinstance(row, Mapping)
+    ]
+    pre_fallback_source = classifier_final_units or payload.get("pre_fallback_final_units") or []
+    pre_fallback_units = [
+        enrich_unit(row)
+        for row in pre_fallback_source
+        if isinstance(row, Mapping)
+    ]
     # Append-only input can only move the rightmost unresolved unit.  A
     # boundary-pending/gap unit at the *left* edge is already outside the
     # mutable frontier; treating every historical pending atom as dynamic
@@ -780,6 +1474,7 @@ def _state_level_from_entry(
                 "source_root_l0_segment_indices": list(_root_l0_indices(row)),
                 "dynamic": bool(position == len(next_segments) - 1),
             })
+    classifier_source = payload.get("classifier_segments") or payload.get("segments") or []
     return {
         "level": str(entry.get("level") or ""),
         "next_level": str(entry.get("next_level") or ""),
@@ -787,8 +1482,10 @@ def _state_level_from_entry(
         "output_segment_count": int(entry.get("output_segment_count") or len(entry.get("next_segments") or [])),
         "segments": segments,
         "classifier_segments": [
-            dict(row) for row in payload.get("segments") or [] if isinstance(row, Mapping)
+            dict(row) for row in classifier_source if isinstance(row, Mapping)
         ],
+        "classifier_final_units": classifier_final_units,
+        "pre_fallback_final_units": pre_fallback_units,
         "final_units": units,
         "boundary_pending": pending,
         "residual": residual,
@@ -830,10 +1527,11 @@ def _build_next_state(
         levels[str(entry.get("level") or "")] = level_state
     core: dict[str, Any] = {
         "schema_version": _STATE_SCHEMA_VERSION,
+        "root_index_base": _ROOT_INDEX_BASE,
         "symbol": str(symbol),
         "base_level": str(base_level),
         "algorithm_revision": str(algorithm_revision),
-        "input_revision": _revision([dict(row) for row in rows]),
+        "input_revision": canonical_input_revision(rows),
         "input_segment_count": len(rows),
         "input_prefix_revisions": _state_input_prefix_revisions(rows),
         "highest_materialized_level": report.get("highest_materialized_level"),
@@ -856,6 +1554,12 @@ def validate_same_level_state(
         return {"valid": False, "reason": "state_missing"}
     if str(state.get("schema_version") or "") != _STATE_SCHEMA_VERSION:
         return {"valid": False, "reason": "state_schema_mismatch"}
+    try:
+        root_index_base = int(state.get("root_index_base") or 0)
+    except (TypeError, ValueError):
+        return {"valid": False, "reason": "state_root_index_base_mismatch"}
+    if root_index_base != _ROOT_INDEX_BASE:
+        return {"valid": False, "reason": "state_root_index_base_mismatch"}
     if symbol and str(state.get("symbol") or "") != str(symbol):
         return {"valid": False, "reason": "state_symbol_mismatch"}
     if base_level and str(state.get("base_level") or "") != str(base_level):
@@ -863,14 +1567,33 @@ def validate_same_level_state(
     if algorithm_revision and str(state.get("algorithm_revision") or "") != str(algorithm_revision):
         return {"valid": False, "reason": "state_algorithm_revision_mismatch"}
     revision = state.get("revision")
-    core = {key: value for key, value in state.items() if key != "revision"}
+    # The manifest binding is a publication/commit marker.  It is deliberately
+    # excluded from the compact classifier revision so the manifest revision
+    # can be recorded after the recursive state has already been hashed
+    # without creating a circular state<->manifest revision dependency.
+    core = {
+        key: value
+        for key, value in state.items()
+        if key != "revision" and key not in _STATE_EPHEMERAL_BINDING_KEYS
+    }
     if str(revision or "") != _revision(core):
         return {"valid": False, "reason": "state_revision_mismatch"}
     previous_prefix = list(state.get("input_prefix_revisions") or [])
     if len(previous_prefix) != int(state.get("input_segment_count") or 0):
         return {"valid": False, "reason": "state_input_prefix_length_mismatch"}
     current_prefix = _state_input_prefix_revisions(rows)
-    if len(current_prefix) < len(previous_prefix) or current_prefix[: len(previous_prefix)] != previous_prefix:
+    previous_count = len(previous_prefix)
+    prefix_matches = current_prefix[:previous_count] == previous_prefix
+    if not prefix_matches and previous_count and len(current_prefix) > previous_count:
+        # The rightmost persisted root atom is a live lifecycle frontier.  It
+        # may acquire confirmation when the append supplies its successor;
+        # do not relax identity checks for any earlier atom or field.
+        prefix_matches = _terminal_input_lifecycle_change_is_append_safe(
+            state,
+            rows,
+            previous_count,
+        )
+    if len(current_prefix) < previous_count or not prefix_matches:
         return {"valid": False, "reason": "input_not_append_only"}
     return {
         "valid": True,
@@ -888,6 +1611,162 @@ def _row_overlaps_root(row: Mapping[str, Any], root_start: int) -> bool:
     return bool(roots and max(roots) >= root_start)
 
 
+def _expand_root_start_to_live_seam(
+    old_entry: Mapping[str, Any],
+    root_start: int,
+) -> int:
+    """Expand a candidate seam to complete predecessor units when needed.
+
+    A dependency range can begin in the middle of a persisted final unit.  A
+    replay that starts there can leave an uncovered prefix or create two
+    same-direction walks at the seam.  Walk backward through the actual
+    persisted unit family (never a fixed bar count) while the predecessor has
+    the same direction as the first mutable unit; this is the smallest seam
+    that preserves the classifier's alternating invariant.
+    """
+    candidate = int(root_start)
+    units = [
+        row for row in (old_entry.get("payload") or {}).get("final_units") or []
+        if isinstance(row, Mapping)
+    ]
+    if not units:
+        return candidate
+    indexed: list[tuple[int, Mapping[str, Any], tuple[int, int]]] = []
+    for position, unit in enumerate(units):
+        root_range = _segment_root_range(unit)
+        if root_range is not None:
+            indexed.append((position, unit, root_range))
+    if not indexed:
+        return candidate
+    # Find the first complete persisted unit touched by the candidate.
+    first = next((item for item in indexed if item[2][1] >= candidate), None)
+    if first is None:
+        return candidate
+    position, first_unit, first_range = first
+    if first_range[0] < candidate:
+        candidate = first_range[0]
+    current_direction = str(first_unit.get("direction") or "")
+    while position > 0:
+        previous = next((item for item in reversed(indexed) if item[0] < position), None)
+        if previous is None:
+            break
+        previous_position, previous_unit, previous_range = previous
+        previous_direction = str(previous_unit.get("direction") or "")
+        if not current_direction or previous_direction != current_direction:
+            break
+        candidate = min(candidate, previous_range[0])
+        position = previous_position
+    return candidate
+
+
+def _is_confirmed_guard_unit(unit: Mapping[str, Any]) -> bool:
+    """Return whether a persisted unit is safe to use as a left guard.
+
+    A guard is classifier context only.  It must therefore be a complete,
+    projected walk rather than a pending/residual edge or a dynamic terminal
+    unit whose partition is still allowed to move on append.
+    """
+    if str(unit.get("unit_type") or "") != "walk":
+        return False
+    if bool(unit.get("dynamic")):
+        return False
+    indices = unit.get("segment_indices") or []
+    return bool(indices) and unit.get("start_seg_idx") is not None and unit.get("end_seg_idx") is not None
+
+
+def _confirmed_guard_candidates(
+    old_entry: Mapping[str, Any],
+    root_start: int,
+) -> list[tuple[int, Mapping[str, Any]]]:
+    """Return confirmed units immediately to the left of a live seam.
+
+    The list is ordered nearest-first.  Moving through this list is a
+    dependency-derived expansion: it consumes whole persisted final units and
+    never a fixed number of bars or atoms.
+    """
+    units = [
+        row
+        for row in (old_entry.get("payload") or {}).get("final_units") or []
+        if isinstance(row, Mapping)
+    ]
+    indexed: list[tuple[int, Mapping[str, Any], tuple[int, int]]] = []
+    for position, unit in enumerate(units):
+        root_range = _segment_root_range(unit)
+        if root_range is None:
+            continue
+        indexed.append((position, unit, root_range))
+    if not indexed:
+        return []
+    # The live seam is expanded to a complete unit before this helper is
+    # called.  Find the first unit touched by it, then walk only backward.
+    first = next((item for item in indexed if item[2][1] >= int(root_start)), None)
+    if first is None:
+        return []
+    position = first[0]
+    candidates: list[tuple[int, Mapping[str, Any]]] = []
+    for previous in reversed([item for item in indexed if item[0] < position]):
+        _, unit, root_range = previous
+        # A guard must be the complete predecessor of the seam.  If a pending
+        # or uncovered range sits between it and the seam, there is no
+        # confirmed boundary to anchor a suffix classifier.
+        if not candidates and root_range[1] != int(root_start) - 1:
+            return []
+        if not _is_confirmed_guard_unit(unit):
+            if not candidates:
+                return []
+            continue
+        candidates.append((int(root_range[0]), unit))
+    return candidates
+
+
+def _projection_geometry_signature(row: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Signature for a projected guard atom, excluding label-only metadata."""
+    root_range = _segment_root_range(row) or (None, None)
+    return (
+        root_range,
+        row.get("p1"),
+        row.get("p2"),
+        row.get("high"),
+        row.get("low"),
+        str(row.get("direction") or ""),
+        str(row.get("dir") or ""),
+        int(row.get("segment_count") or 0),
+    )
+
+
+def _guard_projection_matches(
+    old_entry: Mapping[str, Any],
+    tail_entry: Mapping[str, Any],
+    *,
+    guard_root_start: int,
+    seam_root_start: int,
+) -> bool:
+    """Check that the recomputed guard projects exactly like the old prefix.
+
+    The guard row itself is never published from the tail.  This check only
+    proves that the classifier entered the suffix with the same confirmed
+    direction and projected geometry; labels/source-layer diagnostics are not
+    part of the seam proof.
+    """
+    old_output = [
+        row for row in old_entry.get("next_segments") or [] if isinstance(row, Mapping)
+    ]
+    tail_output = [
+        row for row in tail_entry.get("next_segments") or [] if isinstance(row, Mapping)
+    ]
+    old_guard = [
+        row for row in old_output
+        if (_segment_root_range(row) or (0, 0)) == (int(guard_root_start), int(seam_root_start) - 1)
+    ]
+    tail_guard = [
+        row for row in tail_output
+        if (_segment_root_range(row) or (0, 0)) == (int(guard_root_start), int(seam_root_start) - 1)
+    ]
+    if len(old_guard) != 1 or len(tail_guard) != 1:
+        return False
+    return _projection_geometry_signature(old_guard[0]) == _projection_geometry_signature(tail_guard[0])
+
+
 def _reindex_rows(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -901,7 +1780,13 @@ def _reindex_rows(
         row = dict(source)
         idx = local_idx + int(local_offset)
         row["idx"] = idx
-        if "name" in row:
+        if str(row.get("source_level") or "") == "L0_input":
+            # Root L0 names are global publication identities.  The generic
+            # reindexer is also used for tail-local seams; its historical
+            # ``segN.prev`` form leaked local coordinates into the stitched
+            # state and diverged from a cold/full run.
+            row["name"] = f"seg{idx}"
+        elif "name" in row:
             row["name"] = f"{str(row.get('name') or 'L').split('.')[0]}.{idx - 1}"
         if source_offset:
             for key in ("source_level_local_indices", "segment_indices"):
@@ -936,20 +1821,121 @@ def _reindex_units(
     return output
 
 
+def _remap_projected_unit_ids(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    selected_units: Sequence[Mapping[str, Any]],
+    prefix_unit_count: int,
+) -> list[dict[str, Any]]:
+    """Map tail-local projected unit ids onto the stitched unit sequence.
+
+    A tail classifier may include confirmed guard units before the selected
+    mutable suffix.  Adding ``prefix_unit_count`` to the raw local id counts
+    those dropped guards twice (the XAU production mismatch).  Build the map
+    from the actual selected-unit order instead.
+    """
+    unit_id_map: dict[int, int] = {}
+    for position, unit in enumerate(selected_units):
+        source_id = unit.get("final_unit_id")
+        if source_id is None:
+            continue
+        try:
+            unit_id_map[int(source_id)] = int(prefix_unit_count) + position
+        except (TypeError, ValueError):
+            continue
+    output: list[dict[str, Any]] = []
+    for raw in rows:
+        row = dict(raw)
+        if row.get("source_final_unit_id") is not None:
+            try:
+                mapped = unit_id_map.get(int(row["source_final_unit_id"]))
+            except (TypeError, ValueError):
+                mapped = None
+            if mapped is not None:
+                row["source_final_unit_id"] = mapped
+        output.append(row)
+    return output
+
+
+def _refresh_stitched_fallback_audit(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Re-audit the complete stitched level, not only the recomputed suffix."""
+    result = dict(payload)
+    fallback = dict(result.get("fallback_repair") or {})
+    try:
+        fallback["after_audit"] = audit_final_same_level_walks(result)
+    except Exception as exc:
+        # The structural validator remains authoritative; preserve the exact
+        # failure as an explicit audit status instead of inheriting stale tail
+        # counts from the suffix classifier.
+        fallback["after_audit"] = {
+            "pass_count": 0,
+            "fail_count": 1,
+            "pending_count": 0,
+            "issue_counts": {"stitched_audit_exception": 1},
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    result["fallback_repair"] = fallback
+    return result
+
+
 def _report_from_state(state: Mapping[str, Any]) -> dict[str, Any]:
     levels: list[dict[str, Any]] = []
     for level_name in sorted((state.get("levels") or {}).keys(), key=lambda value: int(str(value).lstrip("L") or 0)):
         raw = state["levels"][level_name]
+        # Keep the exact classifier payload as the base (delivery metadata and
+        # numeric fields must remain byte/structure-compatible with a cold
+        # replay), then graft only the persisted root provenance onto each
+        # level-local row.  Using provenance rows wholesale would alter the
+        # classifier's input shape; using raw rows alone would make higher
+        # levels look root-local and lose the live seam.
+        raw_segments = [
+            dict(row)
+            for row in (raw.get("classifier_segments") or raw.get("segments") or [])
+            if isinstance(row, Mapping)
+        ]
+        provenance_by_idx = {
+            int(row["idx"]): row
+            for row in (raw.get("segments") or [])
+            if isinstance(row, Mapping) and row.get("idx") is not None
+        }
+        state_segments: list[dict[str, Any]] = []
+        for row in raw_segments:
+            merged = dict(row)
+            try:
+                provenance = provenance_by_idx.get(int(row.get("idx")))
+            except (TypeError, ValueError):
+                provenance = None
+            if provenance is not None:
+                for key in (
+                    "source_root_l0_segment_indices",
+                    "source_l0_segment_indices",
+                    "source_level_local_indices",
+                ):
+                    if not merged.get(key) and provenance.get(key):
+                        merged[key] = list(provenance[key])
+            state_segments.append(merged)
         payload = {
             "schema_version": "same_level_state_payload_v1",
             "base_level": str(level_name),
             "segments": [
                 dict(row)
-                for row in (raw.get("classifier_segments") or raw.get("segments") or [])
+                for row in state_segments
             ],
+            "classifier_final_units": [
+                dict(row)
+                for row in raw.get("classifier_final_units") or []
+                if isinstance(row, Mapping)
+            ] if raw.get("classifier_final_units") else None,
+            "pre_fallback_final_units": [
+                dict(row)
+                for row in raw.get("pre_fallback_final_units") or []
+                if isinstance(row, Mapping)
+            ] if "pre_fallback_final_units" in raw else None,
             "final_units": [dict(row) for row in raw.get("final_units") or []],
             "fallback_repair": dict(raw.get("fallback_repair") or {}),
         }
+        if not raw.get("classifier_final_units"):
+            payload.pop("classifier_final_units", None)
         next_segments = [dict(row) for row in raw.get("next_segments") or []]
         levels.append(
             {
@@ -1004,6 +1990,7 @@ def _stitch_level_entry(
     root_start: int,
     level_name: str,
     tail_input_with_provenance: Sequence[Mapping[str, Any]],
+    global_classifier_segments: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Merge one dependency-closed classifier result with its stable prefix."""
     old_payload = dict(old_entry.get("payload") or {})
@@ -1054,19 +2041,29 @@ def _stitch_level_entry(
     prefix_output = [row for row in old_output if prefix_survives(row)]
     tail_output_selected = [row for row in tail_output if overlaps(row)]
     prefix_units = [row for row in old_units if prefix_survives(row)]
+    # ``tail_input`` may contain the confirmed guard rows before the first
+    # selected mutable unit.  The classifier's local segment indices still
+    # include that context, while the stitched payload intentionally drops it
+    # because the persisted prefix already owns the guard.  Offset projected
+    # indices by the number of dropped context rows, not by the full prefix
+    # length, or the first mutable walk will be shifted across the seam.
+    first_selected_tail_idx = min(selected_tail_indices, default=1)
+    tail_context_prefix_count = max(0, int(first_selected_tail_idx) - 1)
+    tail_segment_offset = max(0, len(prefix_input) - tail_context_prefix_count)
 
     input_rows = _reindex_rows(prefix_input) + _reindex_rows(
         tail_input_selected,
         local_offset=len(prefix_input),
+        source_offset=tail_segment_offset,
     )
     output_rows = _reindex_rows(prefix_output) + _reindex_rows(
         tail_output_selected,
         local_offset=len(prefix_output),
-        source_offset=len(prefix_input),
+        source_offset=tail_segment_offset,
     )
     units = _reindex_units(prefix_units) + _reindex_units(
         selected_tail_units,
-        segment_offset=len(prefix_input),
+        segment_offset=tail_segment_offset,
         unit_offset=len(prefix_units),
     )
     for unit in units:
@@ -1085,16 +2082,17 @@ def _stitch_level_entry(
         if unit.get("final_unit_id") is not None
     }
     tail_unit_offset = len(prefix_units)
+    remapped_tail_rows = _remap_projected_unit_ids(
+        output_rows[len(prefix_output):],
+        selected_units=selected_tail_units,
+        prefix_unit_count=tail_unit_offset,
+    )
+    output_rows[len(prefix_output):] = remapped_tail_rows
     for row in output_rows[len(prefix_output):]:
-        local_id = row.get("source_final_unit_id")
-        if local_id is None:
+        global_id = row.get("source_final_unit_id")
+        if global_id is None:
             continue
-        try:
-            global_id = int(local_id) + tail_unit_offset
-        except (TypeError, ValueError):
-            continue
-        row["source_final_unit_id"] = global_id
-        unit = unit_by_id.get(global_id)
+        unit = unit_by_id.get(int(global_id))
         if unit is not None and unit.get("label") is not None:
             row["source_final_unit_label"] = unit.get("label")
     # A persisted boundary-pending unit can span the old seam while the tail
@@ -1139,8 +2137,24 @@ def _stitch_level_entry(
         return None
     payload = dict(tail_payload)
     payload["segments"] = input_rows
+    if global_classifier_segments is not None:
+        # Keep the complete current classifier frontier alongside the stitched
+        # payload.  State/audit consumers need enriched center metadata from
+        # this global pass; ``segments`` remains the stitched identity/provenance
+        # view used for seam validation.
+        payload["classifier_segments"] = [
+            dict(row) for row in global_classifier_segments
+            if isinstance(row, Mapping)
+        ]
+    if tail_payload.get("classifier_final_units"):
+        payload["classifier_final_units"] = [
+            dict(row)
+            for row in tail_payload.get("classifier_final_units") or []
+            if isinstance(row, Mapping)
+        ]
     payload["final_units"] = units
     payload["fallback_repair"] = dict(tail_payload.get("fallback_repair") or {})
+    payload = _refresh_stitched_fallback_audit(payload)
     validation = _validate_recursive_level(
         level_payload=payload,
         input_segments=input_rows,
@@ -1151,6 +2165,10 @@ def _stitch_level_entry(
         "no_internal_pending_gap",
         "confirmed_plus_pending_exactly_covers_input",
         "no_same_direction_adjacent_walk",
+        "no_internal_residual",
+        "no_even_confirmed_unit",
+        "l1_projection_sequence_valid",
+        "only_edge_nonprojectable_walks",
         "projected_count_matches_final_walks",
         "projected_direction_matches_source_walk",
     )
@@ -1226,6 +2244,11 @@ def _stitch_incremental_report(
             segment_offset=len(prefix_input),
             unit_offset=len(prefix_units),
         )
+        output_rows[len(prefix_output):] = _remap_projected_unit_ids(
+            output_rows[len(prefix_output):],
+            selected_units=tail_units_selected,
+            prefix_unit_count=len(prefix_units),
+        )
         if level == "L0":
             input_rows = canonicalize_root_l0_segments(rows)
         if not input_rows and (old_input or tail_input):
@@ -1234,6 +2257,7 @@ def _stitch_incremental_report(
         payload["segments"] = input_rows
         payload["final_units"] = units
         payload["fallback_repair"] = dict(tail_payload.get("fallback_repair") or {})
+        payload = _refresh_stitched_fallback_audit(payload)
         validation = _validate_recursive_level(
             level_payload=payload,
             input_segments=input_rows,
@@ -1274,12 +2298,107 @@ def _stitch_incremental_report(
     }
 
 
+def _level_full_fallback_reason(
+    old_entry: Mapping[str, Any],
+    current_input: Sequence[Mapping[str, Any]],
+    *,
+    level_root_start: int,
+) -> str | None:
+    """Return a reason when a higher-level tail seam is not locally provable.
+
+    A recursive level may contain repair metadata whose source range is far
+    behind the live root frontier.  That metadata is not evidence that L0
+    must be replayed, but it *is* evidence that this compact higher-level
+    input cannot be safely stitched from a tail alone: a newly projected L0
+    atom can change the historical partition.  Reclassify only this level
+    from its already-updated lower-level input and let subsequent levels
+    consume that result.
+    """
+    payload = old_entry.get("payload") or {}
+    if not isinstance(payload, Mapping):
+        return None
+    by_idx = {
+        int(row["idx"]): row
+        for row in current_input
+        if isinstance(row, Mapping) and row.get("idx") is not None
+    }
+
+    def root_span(raw_range: Any) -> tuple[int, int] | None:
+        if not isinstance(raw_range, (list, tuple)) or len(raw_range) < 2:
+            return None
+        try:
+            start, end = int(raw_range[0]), int(raw_range[1])
+        except (TypeError, ValueError):
+            return None
+        if start <= 0 or end < start:
+            return None
+        rows = [by_idx[idx] for idx in range(start, end + 1) if idx in by_idx]
+        roots: list[int] = []
+        for row in rows:
+            roots.extend(_root_l0_indices(row))
+        if not roots:
+            return None
+        return min(roots), max(roots)
+
+    def repair_ranges(repair: Mapping[str, Any]) -> list[Any]:
+        ranges: list[Any] = []
+        for key in (
+            "replacement_range",
+            "fallback_structural_outer_range",
+            "source_range",
+        ):
+            if repair.get(key) is not None:
+                ranges.append(repair.get(key))
+        for key in ("replacement_ranges", "source_ranges"):
+            value = repair.get(key)
+            if isinstance(value, (list, tuple)):
+                ranges.extend(value)
+        return ranges
+
+    fallback = payload.get("fallback_repair") or {}
+    repairs = fallback.get("repairs") if isinstance(fallback, Mapping) else None
+    for repair in repairs or []:
+        if not isinstance(repair, Mapping):
+            continue
+        for raw_range in repair_ranges(repair):
+            span = root_span(raw_range)
+            if span is None:
+                # A range that cannot be mapped to this level's compact
+                # input is not safely stitchable.  Ignore clearly stale
+                # ranges beyond the current input; otherwise fail closed.
+                if isinstance(raw_range, (list, tuple)) and len(raw_range) >= 2:
+                    try:
+                        start, end = int(raw_range[0]), int(raw_range[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if start <= len(by_idx) and end >= start:
+                        return "nonlocal_repair_dependency"
+                continue
+            # A repair crossing or preceding the live seam can absorb an
+            # appended atom.  Recompute this compact level in full instead
+            # of pretending that a tail stitch is equivalent.
+            if span[0] < int(level_root_start):
+                return "nonlocal_repair_dependency"
+
+    for unit in payload.get("final_units") or []:
+        if not isinstance(unit, Mapping):
+            continue
+        if str(unit.get("unit_type") or "") not in {"boundary_pending", "residual"}:
+            continue
+        span = _segment_root_range(unit)
+        if span is None or span[0] < int(level_root_start):
+            return "nonlocal_pending_dependency"
+    return None
+
+
 def _classify_incremental_report(
     previous_state: Mapping[str, Any],
     rows: Sequence[Mapping[str, Any]],
     *,
     symbol: str,
     root_start: int,
+    level_root_starts: Mapping[str, int] | None = None,
+    level_metrics: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Recompute each recursive level from its own dependency-closed tail.
 
@@ -1296,8 +2415,12 @@ def _classify_incremental_report(
     }
     current_input: list[dict[str, Any]] = canonicalize_root_l0_segments(rows)
     stitched_levels: list[dict[str, Any]] = []
+    global_l0_payload: dict[str, Any] | None = None
     for level_number in range(MAX_RECURSIVE_LEVEL):
         level_name = f"L{level_number}"
+        level_root_start = int(
+            (level_root_starts or {}).get(level_name, root_start)
+        )
         if not current_input:
             break
         old_entry = previous_levels.get(level_name)
@@ -1310,28 +2433,105 @@ def _classify_incremental_report(
                 symbol=symbol,
                 level_name=level_name,
             )
+            if level_metrics is not None:
+                level_metrics.append({
+                    "level": level_name,
+                    "root_start": level_root_start,
+                    "input_count": len(current_input),
+                    "recomputed_input_count": len(current_input),
+                    "stable_prefix_input_count": 0,
+                    "mode": "new_level",
+                })
         else:
+            expanded_root_start = level_root_start
+            expanded_root_start = _expand_root_start_to_live_seam(
+                old_entry,
+                expanded_root_start,
+            )
+            if expanded_root_start < level_root_start:
+                level_root_start = expanded_root_start
             mutable_positions = [
                 position
                 for position, row in enumerate(current_input)
-                if _row_overlaps_root(row, root_start)
+                if _row_overlaps_root(row, level_root_start)
             ]
             broad_pending = any(
                 str(unit.get("unit_type") or "") in {"boundary_pending", "residual"}
-                and (_segment_root_range(unit) or (10**18, 10**18))[0] < root_start
+                and bool(unit.get("dynamic"))
+                and (_segment_root_range(unit) or (10**18, 10**18))[0] < level_root_start
                 for unit in (old_entry.get("payload") or {}).get("final_units") or []
                 if isinstance(unit, Mapping)
             )
+            level_fallback_reason = None
+            if level_number > 0:
+                level_fallback_reason = _level_full_fallback_reason(
+                    old_entry,
+                    current_input,
+                    level_root_start=level_root_start,
+                )
             if broad_pending:
+                level_fallback_reason = "nonlocal_pending_dependency"
+            # Build the complete classifier frontier once for this compact
+            # level.  Tail repair is allowed only when every frozen unit before
+            # the seam is geometrically identical to the persisted state.
+            # Otherwise repair the level globally; do not discard the input or
+            # force unrelated symbols through a root/full replay.
+            global_level_payload: dict[str, Any] | None = None
+            base_prefix_diagnostics: dict[str, Any] | None = None
+            if mutable_positions:
+                if level_number == 0:
+                    if global_l0_payload is None:
+                        global_l0_payload = classify_l0_same_level_walks(
+                            current_input,
+                            symbol=symbol,
+                            base_level=level_name,
+                        )
+                    global_level_payload = global_l0_payload
+                else:
+                    global_level_payload = classify_l0_same_level_walks(
+                        current_input,
+                        symbol=symbol,
+                        base_level=level_name,
+                    )
+                base_prefix_equal, base_prefix_diagnostics = _compare_global_base_stable_prefix(
+                    old_entry,
+                    global_level_payload,
+                    seam_root_start=level_root_start,
+                )
+                if not base_prefix_equal and level_fallback_reason is None:
+                    level_fallback_reason = "base_prefix_geometry_changed"
+            if level_fallback_reason:
                 # The input at this level is already a compact projection of
-                # L0.  Reclassifying that small level is still incremental in
+                # L0.  Reclassifying only this level is still incremental in
                 # root complexity and avoids fabricating a pending seam from
-                # an aggregate that spans the stable prefix.
-                entry = _classify_recursive_level(
+                # an aggregate that spans the stable prefix.  The lower level
+                # remains stitched and the fresh output becomes the input for
+                # the next recursive level.
+                if global_level_payload is None:
+                    global_level_payload = classify_l0_same_level_walks(
+                        current_input,
+                        symbol=symbol,
+                        base_level=level_name,
+                    )
+                entry = _classify_global_full_repair_entry(
                     current_input,
                     symbol=symbol,
                     level_name=level_name,
+                    global_payload=global_level_payload,
                 )
+                if level_metrics is not None:
+                    metric = {
+                        "level": level_name,
+                        "root_start": level_root_start,
+                        "input_count": len(current_input),
+                        "recomputed_input_count": len(current_input),
+                        "stable_prefix_input_count": 0,
+                        "mode": "level_full_repair_fallback",
+                        "reason": level_fallback_reason,
+                    }
+                    if base_prefix_diagnostics is not None:
+                        metric["base_prefix"] = base_prefix_diagnostics
+                    level_metrics.append(metric)
                 stitched_levels.append(entry)
                 current_input = [dict(row) for row in entry.get("next_segments") or []]
                 continue
@@ -1341,23 +2541,169 @@ def _classify_incremental_report(
                 entry["next_segments"] = [
                     dict(row) for row in old_entry.get("next_segments") or []
                 ]
+                if level_metrics is not None:
+                    level_metrics.append({
+                        "level": level_name,
+                        "root_start": level_root_start,
+                        "input_count": len(current_input),
+                        "recomputed_input_count": 0,
+                        "stable_prefix_input_count": len(current_input),
+                        "mode": "stable",
+                    })
             else:
                 tail_begin = max(0, min(mutable_positions))
-                # Classifier indices are level-local.  Preserve recursive
-                # root provenance while renumbering the dependency slice so
-                # projected units can be offset exactly once at the seam.
-                tail_input = _reindex_rows(current_input[tail_begin:])
-                tail_entry = _classify_recursive_level(
-                    tail_input,
-                    symbol=symbol,
-                    level_name=level_name,
+                # A suffix classifier needs one confirmed predecessor to
+                # establish its alternating direction and terminal state.  Do
+                # not use a fixed warm-up count: if that whole-unit guard does
+                # not project identically to the persisted stable output, move
+                # one complete confirmed unit/family further left and retry.
+                seam_root_start = int(level_root_start)
+                guard_candidates = _confirmed_guard_candidates(
+                    old_entry,
+                    seam_root_start,
                 )
+                tail_entry: dict[str, Any] | None = None
+                tail_input: list[dict[str, Any]] = []
+                guard_root_start: int | None = None
+                guard_attempts = 0
+                for candidate_root_start, _guard_unit in guard_candidates:
+                    candidate_positions = [
+                        position
+                        for position, row in enumerate(current_input)
+                        if _row_overlaps_root(row, candidate_root_start)
+                    ]
+                    if not candidate_positions:
+                        continue
+                    guard_attempts += 1
+                    candidate_tail_begin = max(0, min(candidate_positions))
+                    # Classifier indices are level-local.  Preserve recursive
+                    # root provenance while renumbering the dependency slice
+                    # so projected units can be offset exactly once at seam.
+                    candidate_tail_entry = _classify_l0_global_tail_entry(
+                        current_input,
+                        symbol=symbol,
+                        level_name=level_name,
+                        guard_root_start=candidate_root_start,
+                        global_payload=global_level_payload,
+                    )
+                    candidate_tail_input = [
+                        dict(row)
+                        for row in (candidate_tail_entry.get("payload") or {}).get("segments") or []
+                    ]
+                    if not _guard_projection_matches(
+                        old_entry,
+                        candidate_tail_entry,
+                        guard_root_start=candidate_root_start,
+                        seam_root_start=seam_root_start,
+                    ):
+                        if guard_attempts >= MAX_CONFIRMED_GUARD_ATTEMPTS:
+                            break
+                        continue
+                    tail_begin = candidate_tail_begin
+                    tail_input = candidate_tail_input
+                    tail_entry = candidate_tail_entry
+                    guard_root_start = int(candidate_root_start)
+                    break
+                if tail_entry is None and not guard_candidates:
+                    # There is no stable prefix at this level (the seam is at
+                    # the physical first input atom).  Preserve the historical
+                    # initial-window behavior: classify that compact input as
+                    # a level-local full slice, but do not call it a seam
+                    # failure when nothing could have served as a guard.
+                    first_root = min(
+                        (min(_root_indices(row)) for row in current_input if _root_indices(row)),
+                        default=1,
+                    )
+                    if seam_root_start <= int(first_root):
+                        tail_entry = _classify_l0_global_tail_entry(
+                            current_input,
+                            symbol=symbol,
+                            level_name=level_name,
+                            guard_root_start=first_root,
+                            global_payload=global_level_payload,
+                        )
+                        candidate_tail_input = [
+                            dict(row)
+                            for row in (tail_entry.get("payload") or {}).get("segments") or []
+                        ]
+                        tail_input = candidate_tail_input
+                if tail_entry is None and not old_entry.get("next_segments"):
+                    # A terminal materialized level can have no projected
+                    # output yet (for example L3 while L4 has not formed).
+                    # There is then no published atom against which a guard
+                    # projection could be compared; classify the compact
+                    # mutable suffix using the pre-guard path and let the
+                    # level validator enforce coverage/direction.
+                    # No projected guard exists at this terminal level.  A
+                    # full repair of the compact current input is the only
+                    # proof-safe path; a local classifier would lose the
+                    # global frontier just established above.
+                    if global_level_payload is None:
+                        global_level_payload = classify_l0_same_level_walks(
+                            current_input,
+                            symbol=symbol,
+                            base_level=level_name,
+                        )
+                    tail_entry = _classify_global_full_repair_entry(
+                        current_input,
+                        symbol=symbol,
+                        level_name=level_name,
+                        global_payload=global_level_payload,
+                    )
+                    tail_input = [dict(row) for row in current_input]
+                    if level_metrics is not None:
+                        level_metrics.append({
+                            "level": level_name,
+                            "root_start": level_root_start,
+                            "input_count": len(current_input),
+                            "recomputed_input_count": len(current_input),
+                            "stable_prefix_input_count": 0,
+                            "mode": "level_full_repair_fallback",
+                            "reason": "terminal_level_without_guard",
+                        })
+                    stitched_levels.append(tail_entry)
+                    current_input = [dict(row) for row in tail_entry.get("next_segments") or []]
+                    continue
+                if tail_entry is None:
+                    # No confirmed seam can be proven from this level's
+                    # persisted state.  A higher recursive level can be
+                    # safely rebuilt from the already compact lower-level
+                    # input; do not discard the whole append update.  L0 has
+                    # no cheaper authoritative input, so the caller performs
+                    # its explicit full fallback rather than publishing a
+                    # guessed tail.
+                    if global_level_payload is None:
+                        global_level_payload = classify_l0_same_level_walks(
+                            current_input,
+                            symbol=symbol,
+                            base_level=level_name,
+                        )
+                    entry = _classify_global_full_repair_entry(
+                        current_input,
+                        symbol=symbol,
+                        level_name=level_name,
+                        global_payload=global_level_payload,
+                    )
+                    if level_metrics is not None:
+                        level_metrics.append({
+                            "level": level_name,
+                            "root_start": level_root_start,
+                            "input_count": len(current_input),
+                            "recomputed_input_count": len(current_input),
+                            "stable_prefix_input_count": 0,
+                            "mode": "level_full_repair_fallback",
+                            "reason": "confirmed_guard_projection_mismatch",
+                            "guard_attempts": guard_attempts,
+                        })
+                    stitched_levels.append(entry)
+                    current_input = [dict(row) for row in entry.get("next_segments") or []]
+                    continue
                 if (
                     not tail_entry.get("next_segments")
                     and old_entry.get("next_segments")
                     and any(
                         str(unit.get("unit_type") or "") == "walk"
-                        and (_segment_root_range(unit) or (0, 0))[1] >= root_start
+                        and (_segment_root_range(unit) or (0, 0))[1] >= level_root_start
                         for unit in (old_entry.get("payload") or {}).get("final_units") or []
                         if isinstance(unit, Mapping)
                     )
@@ -1365,24 +2711,65 @@ def _classify_incremental_report(
                     # A terminal walk collapsing to a fresh pending tail is
                     # exactly the case where the prior partition boundary may
                     # absorb the append.  Without a persisted solver frontier
-                    # the seam is not provable; force a safe full replay.
-                    return None
+                    # repair this compact level globally rather than forcing
+                    # a root/input full replay.
+                    if global_level_payload is None:
+                        global_level_payload = classify_l0_same_level_walks(
+                            current_input,
+                            symbol=symbol,
+                            base_level=level_name,
+                        )
+                    entry = _classify_global_full_repair_entry(
+                        current_input,
+                        symbol=symbol,
+                        level_name=level_name,
+                        global_payload=global_level_payload,
+                    )
+                    if level_metrics is not None:
+                        level_metrics.append({
+                            "level": level_name,
+                            "root_start": level_root_start,
+                            "input_count": len(current_input),
+                            "recomputed_input_count": len(current_input),
+                            "stable_prefix_input_count": 0,
+                            "mode": "level_full_repair_fallback",
+                            "reason": "terminal_walk_absorbed_append",
+                        })
+                    stitched_levels.append(entry)
+                    current_input = [dict(row) for row in entry.get("next_segments") or []]
+                    continue
                 entry = _stitch_level_entry(
                     old_entry,
                     tail_entry,
-                    root_start=root_start,
+                    root_start=level_root_start,
                     level_name=level_name,
                     tail_input_with_provenance=tail_input,
+                    global_classifier_segments=(
+                        (global_level_payload or {}).get("segments")
+                        if isinstance(global_level_payload, Mapping)
+                        else None
+                    ),
                 )
                 if entry is None:
                     return None
+                if level_metrics is not None:
+                    level_metrics.append({
+                        "level": level_name,
+                        "root_start": level_root_start,
+                        "input_count": len(current_input),
+                        "recomputed_input_count": len(current_input) - tail_begin,
+                        "stable_prefix_input_count": tail_begin,
+                        "mode": "tail_stitch",
+                        "guard_root_start": guard_root_start,
+                        "guard_attempts": guard_attempts,
+                    })
                 prefix_rows = [
                     row for row in entry.get("next_segments") or []
-                    if _root_indices(row) and max(_root_indices(row)) < root_start
+                    if _root_indices(row) and max(_root_indices(row)) < level_root_start
                 ]
                 tail_rows = [
                     row for row in entry.get("next_segments") or []
-                    if _root_indices(row) and max(_root_indices(row)) >= root_start
+                    if _root_indices(row) and max(_root_indices(row)) >= level_root_start
                 ]
                 if prefix_rows and tail_rows:
                     if str(prefix_rows[-1].get("direction") or "") == str(tail_rows[0].get("direction") or ""):
@@ -1402,6 +2789,110 @@ def _classify_incremental_report(
             else stitched_levels[-1].get("level")
         ),
     }
+
+
+def _strip_internal_state_provenance(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Remove seam-only provenance grafts from the externally returned report.
+
+    Persisted state keeps a provenance-rich ``segments`` copy so the next
+    append can locate each level's root seam.  The public recursive report,
+    however, must retain the exact classifier payload shape produced by a
+    cold replay; those internal source-index fields are already present on
+    projected ``next_segments`` where consumers expect them.
+
+    The L0 authoritative state also enriches final units with seam-only
+    fields (``dynamic``, ``root_range`` and source-unit/root grafts).  Those
+    fields are required by the append closure, but are not part of the public
+    classifier payload.  Strip them from the public copy only; callers must
+    build/persist the next state from the enriched report before invoking
+    this projection.
+    """
+    output = dict(report)
+    levels: list[dict[str, Any]] = []
+    internal_keys = {
+        "source_root_l0_segment_indices",
+        "source_l0_segment_indices",
+        "source_level_local_indices",
+    }
+    for entry in report.get("levels") or []:
+        if not isinstance(entry, Mapping):
+            continue
+        cloned = dict(entry)
+        payload = dict(entry.get("payload") or {})
+        if str(entry.get("level") or "") == "L0" and payload.get("classifier_segments"):
+            # Incremental stitching keeps a compact seam/provenance view in
+            # ``segments`` and the complete classifier frontier privately.
+            # Publish the latter for L0 so the public classifier payload has
+            # the same deterministic metadata as a cold replay; formal root
+            # provenance remains in the bundle's compact/provenance outputs.
+            payload["segments"] = [
+                dict(row)
+                for row in payload.get("classifier_segments") or []
+                if isinstance(row, Mapping)
+            ]
+        payload["segments"] = [
+            {
+                key: value
+                for key, value in dict(row).items()
+                if key not in internal_keys
+            }
+            for row in payload.get("segments") or []
+            if isinstance(row, Mapping)
+        ]
+        # These fields are state seam metadata, not classifier business
+        # structure.  Keep the stripping scoped to L0 final-unit payloads:
+        # higher-level rows may carry legitimate root provenance that belongs
+        # in the public recursive report/provenance artifacts.
+        if str(entry.get("level") or "") == "L0":
+            unit_internal_keys = {
+                "dynamic",
+                "root_range",
+                "source_root_l0_segment_indices",
+                "source_final_unit_ids",
+                "source_final_unit_labels",
+                "fallback_structural_family_ids",
+                "fallback_structural_outer_range",
+            }
+            for field in ("final_units", "pre_fallback_final_units"):
+                if field not in payload:
+                    continue
+                payload[field] = [
+                    {
+                        key: value
+                        for key, value in dict(row).items()
+                        if key not in unit_internal_keys
+                    }
+                    for row in payload.get(field) or []
+                    if isinstance(row, Mapping)
+                ]
+            classifier_units = payload.get("classifier_final_units") or []
+            if classifier_units:
+                # The global classifier frontier was already computed for the
+                # seam guard.  Publish that complete, cold-equivalent
+                # pre-fallback partition instead of the local tail slice;
+                # this does not invoke another repair/classifier pass.
+                payload["pre_fallback_final_units"] = [
+                    {
+                        key: value
+                        for key, value in dict(row).items()
+                        if key not in unit_internal_keys
+                    }
+                    for row in classifier_units
+                    if isinstance(row, Mapping)
+                ]
+        # ``classifier_final_units`` is a private global-frontier aid.  It is
+        # consumed above for the L0 pre-fallback projection and never belongs
+        # in the public report at any recursive level.
+        payload.pop("classifier_final_units", None)
+        cloned["payload"] = payload
+        levels.append(cloned)
+    output["levels"] = levels
+    # Incremental stitching is intentionally represented as a level list, but
+    # the public report contract also carries the static rule declaration used
+    # by a cold replay.  Add it to the projection without changing private
+    # state or invoking any classifier work.
+    output.setdefault("rules", dict(_RECURSIVE_RULES))
+    return output
 
 
 def classify_same_level_authoritative(
@@ -1430,68 +2921,148 @@ def classify_same_level_authoritative(
         and state_validation.get("valid")
         and state_validation.get("append_only")
     )
+    if (
+        not force_full
+        and previous_state
+        and state_validation.get("valid")
+        and not state_validation.get("append_only")
+    ):
+        # The current input is exactly the state-bound prefix.  Reuse the
+        # persisted current report; never reinterpret an old full audit as a
+        # current bundle and never spend a periodic tick on a full replay.
+        return {
+            "report": _strip_internal_state_provenance(_report_from_state(previous_state)),
+            "update_mode": "stable_noop",
+            "requires_full_audit": False,
+            "diagnostics": {
+                "reason": "stable_noop_same_input",
+                "state_validation": state_validation,
+                "global_frontier_input_count": 0,
+                "tail_repair_input_count": 0,
+            },
+            "next_state": dict(previous_state),
+        }
     if not can_increment:
         report = classify_same_level_recursive(rows, symbol=symbol, max_level=MAX_RECURSIVE_LEVEL)
         reason = "forced_full" if force_full else str(state_validation.get("reason") or "initial_full")
         update_mode = "forced_full_recompute" if force_full else ("fallback_full" if previous_state else "full_recompute")
         diagnostics.update({"reason": reason, "state_validation": state_validation})
         dependency = None
+        next_state = _build_next_state(
+            report,
+            rows,
+            symbol=symbol,
+            base_level=base_level,
+            algorithm_revision=algorithm_revision,
+            dependency=dependency,
+        )
         return {
-            "report": report,
+            "report": _strip_internal_state_provenance(report),
             "update_mode": update_mode,
             "requires_full_audit": True,
             "diagnostics": diagnostics,
-            "next_state": _build_next_state(
-                report,
-                rows,
-                symbol=symbol,
-                base_level=base_level,
-                algorithm_revision=algorithm_revision,
-                dependency=dependency,
-            ),
+            "next_state": next_state,
         }
 
     dependency = _dependency_closure(previous_state, len(rows))
     if dependency is None or int(dependency.get("root_start") or 0) > len(rows):
         diagnostics.update({"reason": "dependency_closure_uncertain", "state_validation": state_validation})
         report = classify_same_level_recursive(rows, symbol=symbol, max_level=MAX_RECURSIVE_LEVEL)
+        next_state = _build_next_state(
+            report,
+            rows,
+            symbol=symbol,
+            base_level=base_level,
+            algorithm_revision=algorithm_revision,
+            dependency=None,
+        )
         return {
-            "report": report,
+            "report": _strip_internal_state_provenance(report),
             "update_mode": "fallback_full",
             "requires_full_audit": True,
             "diagnostics": diagnostics,
-            "next_state": _build_next_state(report, rows, symbol=symbol, base_level=base_level, algorithm_revision=algorithm_revision, dependency=None),
+            "next_state": next_state,
         }
 
     root_start = int(dependency["root_start"])
+    level_metrics: list[dict[str, Any]] = []
     stitched = _classify_incremental_report(
         previous_state,
         rows,
         symbol=symbol,
         root_start=root_start,
+        level_root_starts=dependency.get("level_root_starts") or {},
+        level_metrics=level_metrics,
     )
     if stitched is None:
         diagnostics.update({"reason": "incremental_seam_uncertain", "root_recompute_range": [root_start, len(rows)], "state_validation": state_validation})
         report = classify_same_level_recursive(rows, symbol=symbol, max_level=MAX_RECURSIVE_LEVEL)
+        next_state = _build_next_state(
+            report,
+            rows,
+            symbol=symbol,
+            base_level=base_level,
+            algorithm_revision=algorithm_revision,
+            dependency=dependency,
+        )
         return {
-            "report": report,
+            "report": _strip_internal_state_provenance(report),
             "update_mode": "fallback_full",
             "requires_full_audit": True,
             "diagnostics": diagnostics,
-            "next_state": _build_next_state(report, rows, symbol=symbol, base_level=base_level, algorithm_revision=algorithm_revision, dependency=dependency),
+            "next_state": next_state,
         }
+    # A level may widen its seam to an actual persisted repair boundary during
+    # stitching (for example an endpoint repartition immediately preceding the
+    # terminal unit).  Publish that effective seam, not the pre-classification
+    # candidate, so diagnostics and the next compact state describe the work
+    # that was really recomputed.
+    effective_level_roots = {
+        str(metric.get("level") or ""): int(metric["root_start"])
+        for metric in level_metrics
+        if metric.get("root_start") is not None
+    }
+    effective_root_start = int(effective_level_roots.get("L0", root_start))
+    dependency = dict(dependency)
+    persisted_level_roots = dict(dependency.get("level_root_starts") or {})
+    persisted_level_roots.update(effective_level_roots)
+    dependency["level_root_starts"] = persisted_level_roots
+    dependency["root_start"] = effective_root_start
+    dependency["stable_prefix_root_end"] = effective_root_start - 1
+    dependency["root_end"] = max(int(dependency.get("root_end") or 0), len(rows))
+    dependency_ranges = [list(value) for value in dependency.get("ranges") or []]
+    effective_range = [effective_root_start, len(rows)]
+    if effective_range not in dependency_ranges:
+        dependency_ranges.append(effective_range)
+    dependency["ranges"] = dependency_ranges
+    root_start = effective_root_start
     diagnostics.update({
         "state_validation": state_validation,
         "dependency_closure": dependency,
         "root_recompute_range": [root_start, len(rows)],
         "recomputed_root_segment_count": len(rows[root_start - 1 :]),
+        "levels": level_metrics,
+        "global_frontier_input_count": len(rows),
+        "tail_repair_input_count": sum(
+            int(metric.get("recomputed_input_count") or 0)
+            for metric in level_metrics
+            if str(metric.get("mode") or "") == "tail_stitch"
+        ),
     })
+    next_state = _build_next_state(
+        stitched,
+        rows,
+        symbol=symbol,
+        base_level=base_level,
+        algorithm_revision=algorithm_revision,
+        dependency=dependency,
+    )
     return {
-        "report": stitched,
+        "report": _strip_internal_state_provenance(stitched),
         "update_mode": "incremental",
         "requires_full_audit": False,
         "diagnostics": diagnostics,
-        "next_state": _build_next_state(stitched, rows, symbol=symbol, base_level=base_level, algorithm_revision=algorithm_revision, dependency=dependency),
+        "next_state": next_state,
     }
 
 
@@ -1510,5 +3081,7 @@ __all__ = [
     "classify_l0_to_l4_authoritative",
     "authoritative_same_level_outcome",
     "validate_same_level_state",
+    "canonical_input_revision",
+    "bind_market_input_revision",
     "project_confirmed_walks_to_next_level",
 ]

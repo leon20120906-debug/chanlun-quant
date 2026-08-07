@@ -19,7 +19,7 @@ from mt5_sync_support.closed_bars import (
     parse_kline_open_time,
 )
 
-from .events import source_fingerprint
+from .events import business_revision_payload, source_fingerprint
 
 
 SCHEMA_VERSION = "chan_market_structure_snapshot_v1"
@@ -100,14 +100,15 @@ def _latest_closed_bar(
     *,
     base_level: str,
 ) -> tuple[dict[str, Any] | None, str]:
-    normalized = [
-        dict(row)
-        for row in rows
-        if isinstance(row, Mapping)
-    ]
-    if not normalized:
+    if not rows:
         return None, "no_proven_closed_kline"
-    latest = normalized[-1]
+    # The caller supplies a sorted, proven-closed prefix; only its endpoint is
+    # needed for the market snapshot.  Do not duplicate every historical bar
+    # merely to select the latest one.
+    latest_raw = rows[-1]
+    if not isinstance(latest_raw, Mapping):
+        return None, "invalid_latest_proven_closed_kline"
+    latest = dict(latest_raw)
     try:
         opened = parse_kline_open_time(
             latest.get("time")
@@ -603,7 +604,9 @@ def _finalize(payload: dict[str, Any]) -> dict[str, Any]:
     if isinstance(revision_as_of, dict):
         revision_as_of.pop("manifest_revision", None)
         revision_as_of.pop("generation_revision", None)
-    payload["snapshot_revision"] = _canonical_revision(revision_payload)
+    payload["snapshot_revision"] = _canonical_revision(
+        business_revision_payload(revision_payload)
+    )
     return payload
 
 

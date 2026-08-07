@@ -20,7 +20,7 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from _paths import REPO_ROOT, add_project_paths
 
@@ -383,7 +383,12 @@ def main() -> None:
                 )
                 official_published_count = 0
                 if args.publish_mode == "official":
-                    bundle = result.get("bundle") or _load_sidepath_bundle(job_output_dir, stub)
+                    bundle = result.get("bundle")
+                    if not isinstance(bundle, Mapping):
+                        raise RuntimeError(
+                            "authoritative official publish requires a current "
+                            "manifest-bound bundle; refusing stale full-audit fallback"
+                        )
                     official_published_count = _publish_official_bundle(
                         bundle=bundle,
                         symbol=symbol,

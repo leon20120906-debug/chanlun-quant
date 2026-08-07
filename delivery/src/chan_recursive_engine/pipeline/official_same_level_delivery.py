@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .same_level_sidepath_contracts import (
+    ValidatedSidepathContractProof,
     _manifest_revision,
     validate_l0_to_l4_sidepath_bundle,
 )
@@ -67,7 +68,11 @@ def _cleanup_dir(path: Path) -> None:
 
 def prepare_official_same_level_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
     """Bind the canonical official-engine identity before downstream consumers run."""
-    prepared = copy.deepcopy(dict(bundle))
+    # The bundle's level/provenance payload can be tens of MiB for XAUUSD.
+    # Only the manifest and generation envelopes are changed here; a shallow
+    # top-level copy avoids a second full-memory deepcopy while preserving the
+    # caller's nested structures.
+    prepared = dict(bundle)
     manifest = dict(prepared.get("manifest") or {})
     manifest["official_engine"] = OFFICIAL_ENGINE
     manifest["revision"] = _manifest_revision(
@@ -90,6 +95,7 @@ def _build_local_payloads(
     bundle: Mapping[str, Any],
     *,
     stub: str,
+    write_full: bool = True,
     signal_payloads: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, tuple[str, Any]], tuple[str, ...]]:
     payloads: dict[str, tuple[str, Any]] = {}
@@ -99,15 +105,21 @@ def _build_local_payloads(
     for level in LEVELS:
         payload = mt5_segments[level]
         center_payload = mt5_centers[level]
-        for key, filename, value in (
+        level_payloads = [
             (level, f"{stub}_{level}.json", payload),
-            (f"{level}_full", f"{stub}_{level}_full.json", payload),
             (f"{level}_centers", f"{stub}_{level}_centers.json", center_payload),
-        ):
+        ]
+        if write_full:
+            level_payloads.insert(
+                1,
+                (f"{level}_full", f"{stub}_{level}_full.json", payload),
+            )
+        for key, filename, value in level_payloads:
             payloads[key] = (filename, value)
             order.append(key)
     payloads["combined"] = (f"{stub}_combined.json", mt5_segments["L1"])
-    payloads["combined_full"] = (f"{stub}_combined_full.json", mt5_segments["L1"])
+    if write_full:
+        payloads["combined_full"] = (f"{stub}_combined_full.json", mt5_segments["L1"])
     payloads["mt5_display"] = (f"{stub}_mt5_display.json", bundle["mt5_combined_display"])
     payloads["generation"] = (f"{stub}_generation.json", bundle["mt5_generation"])
     for key, value in _resolve_signal_payloads(signal_payloads).items():
@@ -127,8 +139,9 @@ def _build_local_payloads(
             "rows": list(bundle.get("anomalies") or []),
         },
     )
-    payloads["full"] = (f"{stub}_L0_to_L4_full.json", bundle)
-    order.extend(("combined", "combined_full", "mt5_display", "bsp_events", "provenance", "anomalies", "full", "manifest", "generation"))
+    if write_full:
+        payloads["full"] = (f"{stub}_L0_to_L4_full.json", bundle)
+    order.extend(("combined", *( ["combined_full"] if write_full else [] ), "mt5_display", "bsp_events", "provenance", "anomalies", *( ["full"] if write_full else [] ), "manifest", "generation"))
     return payloads, tuple(order)
 
 
@@ -171,17 +184,27 @@ def _begin_publish_transaction(
     _cleanup_dir(stage_dir)
     _cleanup_dir(rollback_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
+    staged_file_hashes: dict[str, dict[str, Any]] = {}
     for key in order:
         filename, value = payloads[key]
         staged = stage_dir / filename
         staged.parent.mkdir(parents=True, exist_ok=True)
-        staged.write_bytes(_json_bytes(value))
+        # Serialize once.  The same bytes are atomically published below and
+        # can therefore provide the receipt digest without rereading a large
+        # staged JSON file after commit.
+        encoded = _json_bytes(value)
+        staged.write_bytes(encoded)
+        staged_file_hashes[str(filename)] = {
+            "sha256": "sha256:" + hashlib.sha256(encoded).hexdigest(),
+            "size": len(encoded),
+        }
     return {
         "root": root,
         "stage_dir": stage_dir,
         "rollback_dir": rollback_dir,
         "payloads": dict(payloads),
         "order": tuple(order),
+        "staged_file_hashes": staged_file_hashes,
         "committed": [],
         "published_paths": {},
     }
@@ -202,6 +225,32 @@ def _rollback_publish_transaction(transaction: Mapping[str, Any]) -> None:
 def _finalize_publish_transaction(transaction: Mapping[str, Any]) -> None:
     _cleanup_dir(Path(transaction["stage_dir"]))
     _cleanup_dir(Path(transaction["rollback_dir"]))
+
+
+def _rollback_publication_journal(journal: Mapping[str, Any] | None) -> None:
+    """Restore committed official files in reverse transaction order."""
+    if not isinstance(journal, Mapping):
+        return
+    try:
+        for transaction in reversed(list(journal.get("transactions") or [])):
+            if isinstance(transaction, Mapping):
+                _rollback_publish_transaction(transaction)
+    finally:
+        journal_dir = str(journal.get("journal_dir") or "").strip()
+        if journal_dir:
+            _cleanup_dir(Path(journal_dir))
+
+
+def _finalize_publication_journal(journal: Mapping[str, Any] | None) -> None:
+    """Discard same-volume rollback names after the outer commit succeeds."""
+    if not isinstance(journal, Mapping):
+        return
+    for transaction in list(journal.get("transactions") or []):
+        if isinstance(transaction, Mapping):
+            _finalize_publish_transaction(transaction)
+    journal_dir = str(journal.get("journal_dir") or "").strip()
+    if journal_dir:
+        _cleanup_dir(Path(journal_dir))
 
 
 def _commit_publish_transaction(transaction: dict[str, Any]) -> dict[str, str]:
@@ -244,7 +293,10 @@ def publish_official_same_level_bundle(
     output_dir: Path,
     mt5_dir: Path | None,
     stub: str,
+    write_full: bool = True,
+    defer_cleanup: bool = False,
     signal_payloads: Mapping[str, Any] | None = None,
+    contract_proof: ValidatedSidepathContractProof | None = None,
 ) -> dict[str, Any]:
     """Publish a validated sidepath bundle under the canonical official filenames.
 
@@ -252,8 +304,29 @@ def publish_official_same_level_bundle(
     intentionally disconnected until the new official BSP system is accepted.
     """
 
-    prepared_bundle = prepare_official_same_level_bundle(bundle)
-    validation = validate_l0_to_l4_sidepath_bundle(prepared_bundle)
+    if (
+        contract_proof is not None
+        and contract_proof.matches(bundle)
+        and str((bundle.get("manifest") or {}).get("official_engine") or "")
+        == OFFICIAL_ENGINE
+    ):
+        # ``run_sidepath_high_level`` already prepared this exact object.  Do
+        # not create a shallow copy here: object identity is part of the
+        # process-local proof contract.
+        prepared_bundle = bundle
+        validation = contract_proof.validation_for(prepared_bundle)
+    else:
+        prepared_bundle = prepare_official_same_level_bundle(bundle)
+        validation = validate_l0_to_l4_sidepath_bundle(prepared_bundle)
+        if contract_proof is not None:
+            # A stale proof must never silently become permission to publish.
+            # We performed one full validation for diagnostics, then reject the
+            # object/revision mismatch instead of accepting a new unbound
+            # validation result.
+            raise RuntimeError(
+                "validated sidepath contract proof was invalidated before "
+                "official publication"
+            )
     errors = list(validation.get("errors") or [])
     if str((prepared_bundle.get("manifest") or {}).get("official_engine") or "") != OFFICIAL_ENGINE:
         errors.append(f"manifest official_engine must equal {OFFICIAL_ENGINE}")
@@ -275,6 +348,7 @@ def publish_official_same_level_bundle(
     local_payloads, local_order = _build_local_payloads(
         prepared_bundle,
         stub=stub,
+        write_full=bool(write_full),
         signal_payloads=resolved_signals,
     )
     mt5_payloads, mt5_order = _build_mt5_payloads(
@@ -313,8 +387,12 @@ def publish_official_same_level_bundle(
             mt5_published_paths = {key: published_paths[key] for key in mt5_order}
         else:
             mt5_published_paths = {}
-        for transaction in committed:
-            _finalize_publish_transaction(transaction)
+        publication_journal = {
+            "transactions": tuple(committed),
+            "journal_dir": "",
+        }
+        if not defer_cleanup:
+            _finalize_publication_journal(publication_journal)
         return {
             "status": "published",
             "official_engine": OFFICIAL_ENGINE,
@@ -323,6 +401,19 @@ def publish_official_same_level_bundle(
             "generation_revision": prepared_bundle["mt5_generation"]["revision"],
             "published_paths": published_paths,
             "mt5_published_paths": mt5_published_paths,
+            "staged_file_hashes": {
+                "local": dict(local_tx.get("staged_file_hashes") or {}),
+                "mt5": (
+                    dict(mt5_tx.get("staged_file_hashes") or {})
+                    if mt5_tx is not None
+                    else dict(local_tx.get("staged_file_hashes") or {})
+                ),
+            },
+            **(
+                {"publication_journal": publication_journal}
+                if defer_cleanup
+                else {}
+            ),
             "signal_payloads": resolved_signals,
         }
     except Exception:
@@ -334,4 +425,9 @@ def publish_official_same_level_bundle(
         raise
 
 
-__all__ = ["prepare_official_same_level_bundle", "publish_official_same_level_bundle"]
+__all__ = [
+    "_finalize_publication_journal",
+    "_rollback_publication_journal",
+    "prepare_official_same_level_bundle",
+    "publish_official_same_level_bundle",
+]

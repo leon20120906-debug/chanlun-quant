@@ -9,7 +9,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
-DELIVERY_SRC = ROOT.parents[1] / "delivery" / "src"
+DELIVERY_SRC = (
+    ROOT.parents[1]
+    / "ver5_delivery_layer"
+    / "delivery"
+    / "src"
+)
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 

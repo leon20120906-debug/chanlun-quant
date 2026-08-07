@@ -197,6 +197,46 @@ def test_publish_official_same_level_bundle_writes_complete_canonical_outputs(tm
     assert validate_l0_to_l4_sidepath_bundle(full_bundle)["passed"] is True
 
 
+def test_publish_official_same_level_incremental_retains_full_baseline(tmp_path: Path) -> None:
+    output_dir = tmp_path / "official_output"
+    mt5_dir = tmp_path / "mt5_files"
+    stub = "XAUUSD_1M"
+
+    first = publish_official_same_level_bundle(
+        _bundle(40),
+        output_dir=output_dir,
+        mt5_dir=mt5_dir,
+        stub=stub,
+    )
+    full_paths = [
+        Path(first["published_paths"][f"{level}_full"])
+        for level in LEVELS
+    ] + [
+        Path(first["published_paths"]["combined_full"]),
+        Path(first["published_paths"]["full"]),
+    ]
+    baseline = {
+        path.name: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in full_paths
+    }
+
+    second = publish_official_same_level_bundle(
+        _bundle(42),
+        output_dir=output_dir,
+        mt5_dir=mt5_dir,
+        stub=stub,
+        write_full=False,
+    )
+
+    assert not {
+        f"{level}_full" for level in LEVELS
+    }.intersection(second["published_paths"])
+    assert "combined_full" not in second["published_paths"]
+    assert "full" not in second["published_paths"]
+    for path in full_paths:
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == baseline[path.name]
+
+
 def test_publish_official_same_level_bundle_keeps_official_bsp_events_local_only(tmp_path: Path) -> None:
     output_dir = tmp_path / "official_output"
     mt5_dir = tmp_path / "mt5_files"

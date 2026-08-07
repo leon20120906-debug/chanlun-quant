@@ -9,6 +9,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from mt5_sync_engine import build_symbol_level_stub, load_config, run_cycle, resolve_mt5_files_dir
+from mt5_sync_support.runtime_lock import Mt5RuntimeLock
 from validate_mt5_json_contracts import validate as validate_mt5_json_contracts
 from chan_recursive_engine.mt5_sync.signal_push import apply_signal_push_to_cycle_manifest
 
@@ -18,7 +19,22 @@ AUTHORITATIVE_HIGHER_LEVEL_ENGINE_BY_MODE = {
     "shadow": "legacy",
     "sidepath": "sidepath_same_level",
 }
-MONOTONIC_GRID_SECONDS = 15 * 60
+DEFAULT_REST_BETWEEN_CYCLES_SECONDS = 30 * 60
+
+
+def _normalize_rest_between_cycles_seconds(value: object) -> int:
+    """Return a strictly positive integer cycle-rest interval."""
+    if isinstance(value, bool):
+        raise ValueError("rest_between_cycles_seconds must be a positive integer")
+    if isinstance(value, int):
+        seconds = value
+    elif isinstance(value, str) and value.strip().isdigit():
+        seconds = int(value.strip())
+    else:
+        raise ValueError("rest_between_cycles_seconds must be a positive integer")
+    if seconds <= 0:
+        raise ValueError("rest_between_cycles_seconds must be a positive integer")
+    return seconds
 
 
 # ============================================================
@@ -65,39 +81,34 @@ def _authoritative_higher_level_engine(higher_level_engine: str) -> str:
     return AUTHORITATIVE_HIGHER_LEVEL_ENGINE_BY_MODE[engine]
 
 
-def _run_periodic_grid(
+def _run_periodically(
     run_once,
     *,
-    clock=time.monotonic,
-    sleeper=time.sleep,
-    grid_seconds: int = MONOTONIC_GRID_SECONDS,
+    rest_seconds: int = DEFAULT_REST_BETWEEN_CYCLES_SECONDS,
+    sleeper=None,
+    now_fn=None,
     start_cycle: int = 1,
     max_cycles: int | None = None,
 ) -> None:
-    """Run synchronously on a fixed monotonic grid without overlap.
-
-    The first call is scheduled at the next grid slot.  If a cycle overruns
-    one or more slots, those slots are skipped rather than replayed in a
-    burst; the next cycle remains aligned to the same monotonic lattice.
-    """
-    grid = float(grid_seconds)
-    if grid <= 0:
-        raise ValueError("grid_seconds must be positive")
-    now = float(clock())
-    next_slot = (int(now // grid) + 1) * grid
+    """Run one cycle immediately, then sleep a fixed interval after completion."""
+    rest = _normalize_rest_between_cycles_seconds(rest_seconds)
+    sleep = time.sleep if sleeper is None else sleeper
+    now = datetime.now if now_fn is None else now_fn
     cycle = int(start_cycle)
     completed = 0
     while max_cycles is None or completed < int(max_cycles):
-        delay = max(0.0, next_slot - float(clock()))
-        sleeper(delay)
-        cycle += 1
         run_once(cycle)
         completed += 1
-        next_slot += grid
-        current = float(clock())
-        if current >= next_slot:
-            missed = int((current - next_slot) // grid) + 1
-            next_slot += missed * grid
+        if max_cycles is not None and completed >= int(max_cycles):
+            break
+        next_dt = now() + timedelta(seconds=rest)
+        print(
+            f"等待 {_format_duration_text(rest)} 后开始下一轮 | "
+            f"预计下轮时间 {next_dt.strftime('%Y-%m-%d %H:%M:%S')}",
+            flush=True,
+        )
+        sleep(rest)
+        cycle += 1
 
 
 # ============================================================
@@ -135,11 +146,26 @@ def main():
         msg = f"mt5_files_dir: {mt5_dir}"
     print(msg, flush=True)
 
-    max_workers = cfg.get("max_workers", 3)
-    rest_seconds = cfg.get("rest_between_cycles_seconds", 60)
+    max_workers = min(3, max(1, int(cfg.get("max_workers", 3) or 3)))
+    rest_seconds = _normalize_rest_between_cycles_seconds(
+        cfg.get("rest_between_cycles_seconds", DEFAULT_REST_BETWEEN_CYCLES_SECONDS)
+    )
     rust_timeout_seconds = cfg.get("rust_timeout_seconds", 300)
     job_timeout_seconds = cfg.get("job_timeout_seconds", 0)
+    broker_enabled = bool(cfg.get("mt5_broker_enabled", True))
+    # The periodic runner is the production entry point.  A disabled broker
+    # would silently route every analysis worker back to the legacy direct
+    # MetaTrader5 import path, which is precisely the multi-process hang this
+    # supervisor is meant to prevent.  Keep any direct-fetch seam explicit to
+    # lower-level tests only; production config fails closed instead.
+    if not broker_enabled:
+        raise RuntimeError(
+            "production MT5 sync requires mt5_broker_enabled=true; "
+            "legacy direct fetch is disabled"
+        )
     fetch_chunk_timeout = cfg.get("fetch_chunk_timeout_seconds", 120)
+    stage_read_timeout = float(cfg.get("stage_read_timeout_seconds", 120) or 120)
+    final_job_wall_timeout = float(cfg.get("final_job_wall_timeout_seconds", 1800) or 1800)
     auxiliary_enabled = bool(cfg.get("auxiliary_enabled", False))
     center_recent_l2_count = int(cfg.get("center_recent_l2_count", 10) or 10)
     mt5_display_enabled = bool(cfg.get("mt5_display_enabled", True))
@@ -167,7 +193,7 @@ def main():
         print(f"[{now_text}] 开始第 {cycle_index} 轮 MT5 同步", flush=True)
         print(
             f"配置: {len(symbols)} 个品种 | 周期 {', '.join(str(b) for b in base_levels)} | "
-            f"间隔 {_format_duration_text(rest_seconds)} | worker={max_workers}",
+            f"完成后休眠 {_format_duration_text(rest_seconds)} | worker={max_workers}",
             flush=True,
         )
         print(
@@ -277,6 +303,9 @@ def main():
             mt5_display_center_recent_count=mt5_display_center_recent_count,
             mt5_display_bsp_recent_count=mt5_display_bsp_recent_count,
             higher_level_engine=higher_level_engine,
+            broker_enabled=broker_enabled,
+            stage_read_timeout_seconds=stage_read_timeout,
+            final_job_wall_timeout_seconds=final_job_wall_timeout,
         )
         elapsed = time.monotonic() - t0
         manifest["wall_clock_seconds"] = round(elapsed, 1)
@@ -337,30 +366,37 @@ def main():
             json.dump(manifest, f, indent=2, ensure_ascii=False)
 
         _print_summary(manifest, elapsed, cycle_index)
+        configuration_failure_count = int(manifest.get("configuration_failure_count") or 0)
+        if configuration_failure_count > 0:
+            print(
+                f"CONFIGURATION_FAILURES: {configuration_failure_count}; cycle marked failed",
+                flush=True,
+            )
+            raise RuntimeError(
+                f"cycle configuration validation failed for {configuration_failure_count} job(s)"
+            )
         if higher_level_engine == "sidepath" and int(manifest.get("failed") or 0) > 0:
             raise RuntimeError("authoritative sidepath failed for one or more symbol jobs; legacy fallback is forbidden")
 
-        if not args.run_once:
-            next_dt = datetime.now() + timedelta(seconds=max(0, int(rest_seconds)))
-            print(
-                f"等待 {_format_duration_text(int(rest_seconds))} 后开始下一轮 | "
-                f"预计下轮时间 {next_dt.strftime('%Y-%m-%d %H:%M:%S')}",
-                flush=True,
-            )
-            print("按 Ctrl+C 可停止常驻同步。", flush=True)
         print(f"{'=' * 88}\n", flush=True)
         return manifest
 
-    if args.run_once:
-        _run(1)
+    runtime_lock = Mt5RuntimeLock(mt5_dir)
+    if not runtime_lock.acquire():
+        print(f"MT5 runtime lock unavailable: {mt5_dir}", flush=True)
         return
+    try:
+        if args.run_once:
+            _run(1)
+            return
 
-    _run(1)
-    _run_periodic_grid(
-        lambda cycle_index: _run(cycle_index),
-        grid_seconds=MONOTONIC_GRID_SECONDS,
-        start_cycle=1,
-    )
+        _run_periodically(
+            lambda cycle_index: _run(cycle_index),
+            rest_seconds=rest_seconds,
+            start_cycle=1,
+        )
+    finally:
+        runtime_lock.release()
 
 
 if __name__ == "__main__":

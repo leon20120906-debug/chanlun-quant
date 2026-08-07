@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 """Restart-safe primitives for the supervised A-share production run.
 

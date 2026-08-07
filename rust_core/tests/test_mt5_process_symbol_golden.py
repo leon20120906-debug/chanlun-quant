@@ -100,6 +100,17 @@ def test_process_symbol_full_mode_golden_outputs_without_mt5_or_rust(tmp_path, m
         "auxiliary_status": "disabled",
         "auxiliary_failures": {},
         "continuity": {"L0": [], "L1": [], "L2": []},
+        "cache_snapshot_metrics": {
+            "strict_validation": True,
+            "loaded_rows": 3,
+            "snapshot_load_mode": "full_strict",
+            "parse_rows": 3,
+            "overlap_rows": 0,
+            "legacy_generation_migration": False,
+            "full_dict_copy_count": 0,
+            "logical_row_objects_reused": 3,
+            "first_changed_ordinal": None,
+        },
     }
 
     stub = "EURUSD_KL_TYPE_K_1M"

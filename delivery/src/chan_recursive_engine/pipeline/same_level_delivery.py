@@ -13,6 +13,7 @@ from .same_level_recursive import (
     canonicalize_root_l0_segments,
     classify_l0_to_l4,
     classify_same_level_authoritative,
+    _strip_internal_state_provenance,
 )
 from .final_walk_audit import audit_final_same_level_walks, classify_final_walk_issue_severity
 from .l0_movement_classifier import rescan_l0_centers_within_preliminary_trends
@@ -34,6 +35,17 @@ _MANIFEST_NON_SEMANTIC_KEYS = frozenset(
         "update_mode",
         "append_only_detected",
         "contract_validation",
+        "diagnostics",
+        "audit_lifecycle",
+        "baseline_not_current",
+        "requires_full_audit",
+        "state_revision",
+        "input_revision",
+        "input_segment_count",
+        "authoritative",
+        "runtime",
+        "incremental_diagnostics",
+        "market_input_revision",
     }
 )
 
@@ -44,6 +56,22 @@ def _canonical_json(value: Any) -> str:
 
 def _revision(value: Any) -> str:
     return "sha256:" + hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def _structural_revision(value: Any) -> str:
+    """Hash structure while excluding the derived display-only unit label."""
+    def strip_label(item: Any) -> Any:
+        if isinstance(item, Mapping):
+            return {
+                key: strip_label(child)
+                for key, child in item.items()
+                if key not in {"source_final_unit_label", "label"}
+            }
+        if isinstance(item, list):
+            return [strip_label(child) for child in item]
+        return item
+
+    return _revision(strip_label(value))
 
 
 def _manifest_revision(manifest_core: Mapping[str, Any]) -> str:
@@ -58,12 +86,33 @@ def _manifest_revision(manifest_core: Mapping[str, Any]) -> str:
         {
             key: value
             for key, value in dict(level_run).items()
-            if key != "timings_ms"
+            if key not in {"timings_ms", "fallback_before"}
         }
         for level_run in (manifest_core.get("level_runs") or [])
         if isinstance(level_run, Mapping)
     ]
-    return _revision(revision_core)
+    return _structural_revision(revision_core)
+
+
+def audit_lifecycle_metadata(
+    *,
+    update_mode: str,
+    requires_full_audit: bool,
+    current_input_revision: str,
+    state_revision: str = "",
+    baseline_manifest_revision: str = "",
+) -> dict[str, Any]:
+    """Shared lifecycle marker for production and batch audit manifests."""
+    incremental = not bool(requires_full_audit)
+    return {
+        "update_mode": str(update_mode or "full_recompute"),
+        "requires_full_audit": bool(requires_full_audit),
+        "baseline_not_current": bool(incremental),
+        "baseline_manifest_revision": str(baseline_manifest_revision or ""),
+        "current_input_revision": str(current_input_revision or ""),
+        "state_revision": str(state_revision or ""),
+        "audit_generation": "current" if bool(requires_full_audit) else "baseline_only",
+    }
 
 
 def _display_revision(display_core: Mapping[str, Any]) -> str:
@@ -100,7 +149,7 @@ def _compact_segment(row: Mapping[str, Any]) -> dict[str, Any]:
     return {
         key: row.get(key)
         for key in (
-            "idx", "name", "t1", "t2", "p1", "p2", "high", "low", "dir", "direction", "is_sure",
+            "idx", "name", "begin_idx", "end_idx", "t1", "t2", "p1", "p2", "high", "low", "dir", "direction", "is_sure",
             "source_level", "source_level_local_indices", "source_root_l0_segment_indices",
             "source_final_unit_id", "source_final_unit_label", "source_layer", "segment_count",
             "source_is_ggdd_single_segment_turn", "ggdd_single_segment_turn", "rule",
@@ -174,6 +223,47 @@ def _mt5_segment_payload(rows: Sequence[Mapping[str, Any]], *, color: str, gener
         "segment_count": len(segments),
         "segments": segments,
     }
+
+
+_AUDIT_SEGMENT_FIELDS = (
+    "idx",
+    "name",
+    "begin_idx",
+    "end_idx",
+    "t1",
+    "t2",
+    "p1",
+    "p2",
+    "high",
+    "low",
+    "dir",
+    "direction",
+    "is_sure",
+    "source_level",
+    "source_level_local_indices",
+    "source_root_l0_segment_indices",
+    "source_final_unit_id",
+    "source_final_unit_label",
+    "source_layer",
+    "segment_count",
+    "source_is_ggdd_single_segment_turn",
+)
+
+
+def _canonical_audit_segments(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Project final-unit audit input onto stable geometry/provenance fields."""
+    projected: list[dict[str, Any]] = []
+    for position, raw in enumerate(rows, start=1):
+        row = {
+            key: raw[key]
+            for key in _AUDIT_SEGMENT_FIELDS
+            if key in raw
+        }
+        idx = int(row.get("idx") or position)
+        row["idx"] = idx
+        row["name"] = f"seg{idx}"
+        projected.append(row)
+    return projected
 
 
 def _mt5_center_payload(
@@ -602,6 +692,13 @@ def build_l0_to_l4_delivery(
     }
     for row in level_segments["L0"]:
         canonical = canonical_l0_by_local_idx[int(row["idx"])]
+        # Keep the canonical root identity fields in the published L0 copy.
+        # The classifier payload intentionally omits display-only ``name``;
+        # dropping it here makes a later append's stitched prefix hash differ
+        # from the state-bound input even when every market field is equal.
+        for field in ("name", "begin_idx", "end_idx"):
+            if field in canonical:
+                row[field] = canonical[field]
         row["source_level"] = "L0_input"
         row["source_level_local_indices"] = list(canonical["source_level_local_indices"])
         row["source_root_l0_segment_indices"] = list(canonical["source_root_l0_segment_indices"])
@@ -623,10 +720,27 @@ def build_l0_to_l4_delivery(
         level_audit = audit_final_same_level_walks(
             {
                 "base_level": level,
-                "segments": entry["payload"].get("segments") or [],
+                # Incremental tail stitching keeps a compact identity view in
+                # ``segments``.  When available, audit the complete enriched
+                # classifier frontier from this run so center roles/probes
+                # remain evidence rather than being silently dropped.
+                "segments": entry["payload"].get("classifier_segments")
+                or entry["payload"].get("segments")
+                or [],
                 "final_units": entry["payload"].get("final_units") or [],
             }
         )
+        # The classifier's fallback metadata is path-dependent: a tail repair
+        # may retain a compact counter-only summary while a cold run carries
+        # the full read-only audit.  Rebuild the post-assembly audit from the
+        # frozen final units for every path so incremental and full outputs
+        # expose the same structural evidence.  This is deliberately
+        # read-only; it never changes accepted boundaries or repairs a unit.
+        fallback_repair = entry["payload"].get("fallback_repair")
+        if not isinstance(fallback_repair, dict):
+            fallback_repair = {}
+            entry["payload"]["fallback_repair"] = fallback_repair
+        fallback_repair["after_audit"] = level_audit
         for unit in level_audit.get("unit_audits") or []:
             if str(unit.get("status") or "") == "pass":
                 continue
@@ -657,7 +771,7 @@ def build_l0_to_l4_delivery(
                 "validation": dict(entry["validation"]),
                 "timings_ms": dict(entry.get("timings_ms") or {}),
                 "fallback_before": dict((entry["payload"].get("fallback_repair") or {}).get("before_audit") or {}),
-                "fallback_after": dict((entry["payload"].get("fallback_repair") or {}).get("after_audit") or {}),
+                "fallback_after": dict(level_audit),
             }
         )
         for row in next_rows:
@@ -714,7 +828,7 @@ def build_l0_to_l4_delivery(
             "level": level,
             "segment_count": len(rows),
             "segments": rows,
-            "revision": _revision(rows),
+            "revision": _structural_revision(rows),
         }
         for level, rows in level_segments.items()
     }
@@ -892,6 +1006,19 @@ def build_l0_to_l4_delivery(
         "combined_display_revision": mt5_combined_display["revision"],
     }
     mt5_generation = {**generation_core, "revision": _revision(generation_core)}
+    # ``classifier_segments`` is an incremental seam diagnostic retained in
+    # private state for the next append.  It is not part of the public bundle;
+    # the published report already contains the canonical stitched segments
+    # and the complete read-only after-audit above.
+    public_report = _strip_internal_state_provenance(report)
+    public_levels: list[dict[str, Any]] = []
+    for raw_entry in report.get("levels") or []:
+        entry = dict(raw_entry)
+        payload = dict(entry.get("payload") or {})
+        payload.pop("classifier_segments", None)
+        entry["payload"] = payload
+        public_levels.append(entry)
+    public_report["levels"] = public_levels
     return {
         "schema_version": "same_level_l0_to_l4_sidepath_bundle_v1",
         "generated_at": generated_at,
@@ -907,7 +1034,7 @@ def build_l0_to_l4_delivery(
         "mt5_generation": mt5_generation,
         "provenance": provenance,
         "anomalies": anomalies,
-        "analysis_report": report,
+        "analysis_report": public_report,
     }
 
 
@@ -949,6 +1076,20 @@ def build_authoritative_l0_to_l4_outcome(
         if "report" not in str(exc):
             raise
         bundle = bundle_builder(l0_segments, symbol=symbol, base_level=base_level)
+    manifest = dict(bundle.get("manifest") or {})
+    manifest["diagnostics"] = {
+        "allowed_metadata_differences": ["source_final_unit_label"],
+        "level_update_modes": [
+            {
+                "level": str(row.get("level") or ""),
+                "mode": str(row.get("mode") or ""),
+                "reason": str(row.get("reason") or ""),
+            }
+            for row in (outcome.get("diagnostics") or {}).get("levels") or []
+            if isinstance(row, Mapping)
+        ],
+    }
+    bundle["manifest"] = manifest
     bundle["authoritative_outcome"] = {
         "update_mode": outcome["update_mode"],
         "requires_full_audit": bool(outcome["requires_full_audit"]),
@@ -1024,5 +1165,6 @@ __all__ = [
     "build_l0_to_l4_delivery",
     "build_authoritative_l0_to_l4_outcome",
     "sidepath_algorithm_revision",
+    "audit_lifecycle_metadata",
     "write_l0_to_l4_delivery",
 ]

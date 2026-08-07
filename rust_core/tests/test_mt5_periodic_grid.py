@@ -13,27 +13,38 @@ assert spec.loader is not None
 spec.loader.exec_module(periodic)
 
 
-def test_periodic_grid_uses_monotonic_quarter_hour_slots_and_skips_missed_slots() -> None:
-    now = {"value": 901.0}
-    sleeps: list[float] = []
-    cycles: list[int] = []
+def test_periodic_runner_runs_immediately_then_sleeps_fixed_interval() -> None:
+    events: list[tuple[str, int | float]] = []
 
-    def clock() -> float:
-        return now["value"]
+    def run(cycle: int) -> None:
+        events.append(("run", cycle))
 
     def sleeper(delay: float) -> None:
-        sleeps.append(delay)
-        now["value"] += delay + 1_801.0
+        events.append(("sleep", delay))
 
-    periodic._run_periodic_grid(
-        lambda cycle: cycles.append(cycle),
-        clock=clock,
+    periodic._run_periodically(
+        run,
         sleeper=sleeper,
-        grid_seconds=900,
+        rest_seconds=7,
         start_cycle=1,
         max_cycles=3,
     )
 
-    assert cycles == [2, 3, 4]
-    assert sleeps[0] == 899.0
-    assert all(delay >= 0 for delay in sleeps)
+    assert events == [
+        ("run", 1),
+        ("sleep", 7),
+        ("run", 2),
+        ("sleep", 7),
+        ("run", 3),
+    ]
+
+
+def test_rest_interval_must_be_a_positive_integer() -> None:
+    assert periodic._normalize_rest_between_cycles_seconds("1800") == 1800
+    for value in (0, -1, 1.5, True, None):
+        try:
+            periodic._normalize_rest_between_cycles_seconds(value)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for {value!r}")

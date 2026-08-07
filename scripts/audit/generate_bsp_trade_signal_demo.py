@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 from _paths import RUST_CORE_ROOT as CORE_ROOT, REPO_ROOT, add_project_paths  # noqa: E402
 add_project_paths()
 CORE_SRC = CORE_ROOT / "src"

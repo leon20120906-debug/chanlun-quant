@@ -20,6 +20,7 @@ from mt5_sync_support.display_format import (
     build_display_segments,
 )
 from mt5_sync_support.stitching import (
+    canonicalize_sidepath_root_l0_indices,
     _continuity_issues,
     _dedupe_display_segments,
     _segment_end_dt,
@@ -43,6 +44,7 @@ __all__ = [
     "_segment_low_high_for_center_export",
     "_segment_start_dt",
     "_stitch_segments",
+    "canonicalize_sidepath_root_l0_indices",
     "normalize_sidepath_root_l0_segments",
     "build_display_payload",
     "build_display_segments",

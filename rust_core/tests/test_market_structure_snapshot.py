@@ -501,3 +501,23 @@ def test_snapshot_rejects_third_event_without_exact_causal_binding(
     assert snapshot["chan_state"]["code"] == (
         "ABOVE_CENTER_WITHOUT_THIRD_BUY"
     )
+
+
+def test_snapshot_revision_ignores_exact_source_display_labels_only() -> None:
+    from chan_bsp.market_structure_snapshot import build_blocked_structure_snapshot
+
+    first = build_blocked_structure_snapshot(
+        symbol="XAUUSD",
+        base_level="1M",
+        clock={"snapshot_revision": "sha256:structure-a"},
+        reason="test",
+        details={"source_final_unit_label": "old", "structure_revision": "sha256:a"},
+    )
+    second = build_blocked_structure_snapshot(
+        symbol="XAUUSD",
+        base_level="1M",
+        clock={"snapshot_revision": "sha256:structure-a"},
+        reason="test",
+        details={"source_final_unit_label": "new", "structure_revision": "sha256:a"},
+    )
+    assert first["snapshot_revision"] == second["snapshot_revision"]

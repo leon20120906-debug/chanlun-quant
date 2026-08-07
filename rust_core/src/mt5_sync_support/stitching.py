@@ -30,7 +30,7 @@ def _dedupe_display_segments(segments: Sequence[dict]) -> list[dict]:
 def normalize_sidepath_root_l0_segments(segments: Sequence[dict]) -> list[dict]:
     """Normalize a stitched root-L0 sequence for the authoritative sidepath.
 
-    Full Rust runs use zero-based ``idx`` values and ISO-like timestamps, while
+    Full Rust runs may use zero-based ``idx`` values and ISO-like timestamps, while
     legacy cached display files may have no ``idx`` and dotted timestamps.  The
     sidepath contract needs one ordered root identity space, so rebuild only
     the identity/time fields and retain all business fields (prices,
@@ -46,10 +46,49 @@ def normalize_sidepath_root_l0_segments(segments: Sequence[dict]) -> list[dict]:
                     f"sidepath root L0 segment {idx}: invalid {field} time {item.get(field)!r}"
                 )
             item[field] = parsed.strftime("%Y-%m-%d %H:%M:%S")
-        item["idx"] = idx
+        # The recursive state and all sidepath provenance use one-based root
+        # identity.  Normalize Rust's zero-based display index at this single
+        # boundary so dependency closure cannot drop root 0.
+        item["idx"] = idx + 1
         item["name"] = f"seg{idx + 1}"
         normalized.append(item)
     return normalized
+
+
+def canonicalize_sidepath_root_l0_indices(
+    segments: Sequence[dict],
+    klines: Sequence[dict],
+) -> list[dict]:
+    """Rebase Rust tail-local bar indices onto the current full Kline window.
+
+    Rust emits ``begin_idx``/``end_idx`` relative to the slice supplied for an
+    incremental run.  The stitched state and published L0 use one global
+    coordinate space; timestamps are the stable join key.  A missing timestamp
+    match is left untouched for legacy fixtures without a full Kline window.
+    """
+    time_to_index: dict[str, int] = {}
+    for index, raw in enumerate(klines):
+        if not isinstance(raw, dict):
+            continue
+        key = str(
+            raw.get("time")
+            or raw.get("datetime")
+            or raw.get("timestamp")
+            or ""
+        ).strip()
+        if key:
+            time_to_index[key] = index
+    output: list[dict] = []
+    for raw in segments:
+        item = dict(raw)
+        start_key = str(item.get("t1") or "").strip()
+        end_key = str(item.get("t2") or "").strip()
+        if start_key in time_to_index:
+            item["begin_idx"] = int(time_to_index[start_key])
+        if end_key in time_to_index:
+            item["end_idx"] = int(time_to_index[end_key])
+        output.append(item)
+    return output
 
 def _stitch_segments(previous_segments: Sequence[dict], new_segments: Sequence[dict], replace_start_dt: datetime) -> list[dict]:
     """Ver5-style stitch: replace by recomputed tail, preserve a bridge if needed."""

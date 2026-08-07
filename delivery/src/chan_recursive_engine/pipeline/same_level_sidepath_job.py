@@ -16,6 +16,8 @@ from typing import Any, Mapping, Sequence
 from .same_level_delivery import (
     _display_revision,
     _manifest_revision,
+    _structural_revision,
+    audit_lifecycle_metadata,
     build_authoritative_l0_to_l4_outcome,
     build_l0_to_l4_delivery,
     sidepath_algorithm_revision,
@@ -31,6 +33,21 @@ def _canonical(value: Any) -> str:
 
 def _revision(value: Any) -> str:
     return "sha256:" + hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
+
+
+def _baseline_manifest_revision(previous_manifest: Mapping[str, Any] | None) -> str:
+    previous = dict(previous_manifest or {})
+    lifecycle = previous.get("audit_lifecycle")
+    lifecycle = dict(lifecycle) if isinstance(lifecycle, Mapping) else {}
+    if bool(previous.get("baseline_not_current")) or bool(lifecycle.get("baseline_not_current")):
+        carried = str(
+            lifecycle.get("baseline_manifest_revision")
+            or previous.get("baseline_manifest_revision")
+            or ""
+        )
+        if carried:
+            return carried
+    return str(previous.get("revision") or "")
 
 
 def _atomic_json(path: Path, value: Any) -> None:
@@ -184,7 +201,9 @@ def _cached_outputs_are_valid(output_dir: Path, stub: str) -> bool:
                 else:
                     source = {key: value for key, value in payload.items() if key != "revision"}
                 expected = _revision(source)
-                if path.name.endswith("_L0_to_L4_sidepath_manifest.json"):
+                if any(path.name.endswith(f"_{level}_sidepath.json") for level in ("L0", "L1", "L2", "L3", "L4")):
+                    expected = _structural_revision(source)
+                elif path.name.endswith("_L0_to_L4_sidepath_manifest.json"):
                     expected = _manifest_revision(source)
                 elif path.name.endswith("_mt5_sidepath_display.json"):
                     expected = _display_revision(source)
@@ -243,15 +262,80 @@ def _cached_incremental_outputs_are_valid(output_dir: Path, stub: str) -> bool:
             else:
                 source = {key: value for key, value in payload.items() if key != "revision"}
             expected = _revision(source)
-            if path.name.endswith("_L0_to_L4_sidepath_manifest.json"):
+            if any(path.name.endswith(f"_{level}_sidepath.json") for level in ("L0", "L1", "L2", "L3", "L4")):
+                expected = _structural_revision(source)
+            elif path.name.endswith("_L0_to_L4_sidepath_manifest.json"):
                 expected = _manifest_revision(source)
             elif path.name.endswith("_mt5_sidepath_display.json"):
                 expected = _display_revision(source)
             if str(revision) != expected:
                 return False
-        return True
+        current_bundle = _load_current_sidepath_bundle(output_dir, stub)
+        return bool(validate_l0_to_l4_sidepath_bundle(current_bundle).get("passed"))
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return False
+
+
+def _load_current_sidepath_bundle(output_dir: Path, stub: str) -> dict[str, Any]:
+    """Rebuild a current bundle from the manifest-bound per-level outputs.
+
+    Authoritative incremental runs intentionally retain the previous full audit
+    file as a baseline.  Cache-hit and official publication must therefore
+    never load ``*_sidepath_full.json``; the current per-level/MT5/provenance
+    files are the only admissible source for a current bundle.
+    """
+    output_dir = Path(output_dir)
+    manifest = json.loads(
+        (output_dir / f"{stub}_L0_to_L4_sidepath_manifest.json").read_text(encoding="utf-8")
+    )
+    levels: dict[str, Any] = {}
+    centers: dict[str, list[Any]] = {}
+    mt5_segments: dict[str, Any] = {}
+    mt5_centers: dict[str, Any] = {}
+    for level in ("L0", "L1", "L2", "L3", "L4"):
+        levels[level] = json.loads(
+            (output_dir / f"{stub}_{level}_sidepath.json").read_text(encoding="utf-8")
+        )
+        center_payload = json.loads(
+            (output_dir / f"{stub}_{level}_centers_sidepath.json").read_text(encoding="utf-8")
+        )
+        centers[level] = list(center_payload.get("centers") or [])
+        mt5_segments[level] = json.loads(
+            (output_dir / f"{stub}_{level}_sidepath_mt5.json").read_text(encoding="utf-8")
+        )
+        mt5_centers[level] = json.loads(
+            (output_dir / f"{stub}_{level}_centers_sidepath_mt5.json").read_text(encoding="utf-8")
+        )
+    mt5_display = json.loads(
+        (output_dir / f"{stub}_mt5_sidepath_display.json").read_text(encoding="utf-8")
+    )
+    mt5_generation = json.loads(
+        (output_dir / f"{stub}_sidepath_generation.json").read_text(encoding="utf-8")
+    )
+    provenance = json.loads(
+        (output_dir / f"{stub}_L0_to_L4_sidepath_provenance.json").read_text(encoding="utf-8")
+    )
+    anomalies = json.loads(
+        (output_dir / f"{stub}_L0_to_L4_sidepath_anomalies.json").read_text(encoding="utf-8")
+    )
+    return {
+        "schema_version": "same_level_l0_to_l4_sidepath_bundle_v1",
+        "generated_at": str(manifest.get("generated_at") or ""),
+        "symbol": str(manifest.get("symbol") or ""),
+        "base_level": str(manifest.get("base_level") or ""),
+        "status": str(manifest.get("status") or "complete"),
+        "manifest": manifest,
+        "levels": levels,
+        "centers_by_level": centers,
+        "mt5_segments_by_level": mt5_segments,
+        "mt5_centers_by_level": mt5_centers,
+        "mt5_combined_display": mt5_display,
+        "mt5_generation": mt5_generation,
+        "provenance": list(provenance.get("rows") or []),
+        "anomalies": list(anomalies.get("rows") or []),
+        "analysis_report": {},
+        "contract_validation": dict(manifest.get("contract_validation") or {}),
+    }
 
 
 def _mt5_publish_sources(output_dir: Path, stub: str) -> list[Path]:
@@ -414,6 +498,10 @@ def run_l0_to_l4_sidepath_job(
                     algorithm_revision=algorithm_revision,
                 ).get("valid")
             )
+            cache_valid = cache_valid and (
+                str(cached_state.get("current_manifest_revision") or "")
+                == str(previous_manifest.get("revision") or "")
+            )
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             cache_valid = False
     if cache_valid:
@@ -428,15 +516,87 @@ def run_l0_to_l4_sidepath_job(
             "state_path": str(state_path) if authoritative else "",
         }
         _atomic_json(progress_path, progress)
+        current_bundle = _load_current_sidepath_bundle(output_dir, stub)
         published_paths = _publish_mt5_files(output_dir, stub, mt5_publish_dir)
         return {
             "status": "cache_hit",
             "manifest": previous_manifest,
+            "bundle": current_bundle,
+            "current_bundle_source": "current_sidepath_outputs",
+            "update_mode": "cache_hit",
+            "requires_full_audit": bool(previous_manifest.get("requires_full_audit", False)),
             "mt5_published_paths": published_paths,
             "progress_path": str(progress_path),
         }
 
     _acquire_lock(lock_path, stale_lock_seconds=int(stale_lock_seconds))
+
+    # Re-check the cache after taking the lock.  A concurrent writer may have
+    # published a valid generation between the optimistic probe above and the
+    # lock acquisition; returning the earlier decision would be a TOCTOU
+    # race and could overwrite that generation unnecessarily.
+    try:
+        loaded_locked_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        locked_manifest = loaded_locked_manifest if isinstance(loaded_locked_manifest, dict) else {}
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        locked_manifest = {}
+    locked_state: dict[str, Any] | None = None
+    if authoritative and state_path.is_file():
+        try:
+            loaded_locked_state = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_locked_state, dict):
+                locked_state = loaded_locked_state
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            locked_state = None
+    locked_cache_valid = bool(
+        not force
+        and locked_manifest.get("input_revision") == input_revision
+        and locked_manifest.get("algorithm_revision") == algorithm_revision
+        and bool((locked_manifest.get("contract_validation") or {}).get("passed"))
+        and cache_validator(output_dir, stub)
+    )
+    if authoritative:
+        locked_cache_valid = bool(
+            locked_cache_valid
+            and locked_state is not None
+            and validate_same_level_state(
+                locked_state,
+                rows,
+                symbol=symbol,
+                base_level=base_level,
+                algorithm_revision=algorithm_revision,
+            ).get("valid")
+            and str(locked_state.get("current_manifest_revision") or "")
+            == str(locked_manifest.get("revision") or "")
+        )
+    if locked_cache_valid:
+        progress = {
+            "schema_version": "same_level_sidepath_progress_v1",
+            "status": "cache_hit",
+            "symbol": symbol,
+            "base_level": base_level,
+            "input_segment_count": len(rows),
+            "input_revision": input_revision,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "state_path": str(state_path) if authoritative else "",
+            "cache_lock_recheck": True,
+        }
+        _atomic_json(progress_path, progress)
+        current_bundle = _load_current_sidepath_bundle(output_dir, stub)
+        published_paths = _publish_mt5_files(output_dir, stub, mt5_publish_dir)
+        return {
+            "status": "cache_hit",
+            "manifest": locked_manifest,
+            "bundle": current_bundle,
+            "current_bundle_source": "current_sidepath_outputs",
+            "update_mode": "cache_hit",
+            "requires_full_audit": bool(locked_manifest.get("requires_full_audit", False)),
+            "mt5_published_paths": published_paths,
+            "progress_path": str(progress_path),
+        }
+    # Continue from the generation observed under the lock rather than the
+    # stale optimistic manifest used for the first probe.
+    previous_manifest = locked_manifest
 
     started = time.perf_counter()
     previous_count = int(previous_manifest.get("input_segment_count") or 0)
@@ -516,6 +676,17 @@ def run_l0_to_l4_sidepath_job(
         manifest["baseline_not_current"] = bool(authoritative and not requires_full_audit)
         if authoritative:
             manifest["state_revision"] = str(next_state.get("revision") or "")
+        manifest["audit_lifecycle"] = audit_lifecycle_metadata(
+            update_mode=update_mode,
+            requires_full_audit=requires_full_audit,
+            current_input_revision=input_revision,
+            state_revision=str(next_state.get("revision") or "") if authoritative else "",
+            baseline_manifest_revision=(
+                _baseline_manifest_revision(previous_manifest)
+                if authoritative and not requires_full_audit
+                else ""
+            ),
+        )
         if diagnostics:
             manifest["incremental_diagnostics"] = diagnostics
         manifest["revision"] = _manifest_revision(
@@ -528,6 +699,12 @@ def run_l0_to_l4_sidepath_job(
             {key: value for key, value in generation.items() if key != "revision"}
         )
         bundle["mt5_generation"] = generation
+        if authoritative:
+            # Publication binding is an ephemeral commit marker excluded from
+            # the compact classifier revision.  It lets a stable cache-hit
+            # prove that current per-level outputs and state refer to the same
+            # manifest without reopening the historical full audit.
+            next_state["current_manifest_revision"] = str(manifest["revision"])
         history_archive = ""
         if previous_manifest and (
             previous_manifest.get("input_revision") != input_revision

@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
 import hashlib
@@ -120,6 +120,257 @@ def test_explicit_production_local_still_loads() -> None:
     supervisor._apply_local_overlay(args)
     assert args.production_config_loaded is True
     assert args.production_local == local_path.resolve()
+
+
+def test_production_local_locks_child_entrypoint(tmp_path: Path) -> None:
+    local_path = ROOT / "rust_core/config/a_share_production.local.json"
+    payload = json.loads(local_path.read_text(encoding="utf-8"))
+    payload["child_entrypoint"] = "scripts/a_share/legacy_daily_recommendation.py"
+    bad_local = tmp_path / "production.local.json"
+    bad_local.write_text(json.dumps(payload), encoding="utf-8")
+
+    args = _parse_args(["--production-local", str(bad_local)])
+    with pytest.raises(RuntimeError, match="child_entrypoint is locked"):
+        supervisor._apply_local_overlay(args)
+
+
+def test_scoped_startup_skips_pending_latest_success_promotion(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    args = _parse_args(
+        [
+            "--trade-date", "2026-08-01",
+            "--runtime-root", str(tmp_path / "runtime"),
+            "--state-root", str(tmp_path / "state"),
+            "--output-root", str(tmp_path / "output"),
+            "--scoped-delivery-validation",
+            "--limit", "1",
+            "--offset", "0",
+        ]
+    )
+    args.production_config_loaded = True
+    args.telegram_enabled = True
+    args.historical_ledger_enabled = False
+    args.expected_stock_count = 5018
+    args.scan_expected_stock_count = 1
+    args.production_expected_stock_count = 5018
+    args.validation_scope = {
+        "mode": "scoped_delivery_validation",
+        "offset": 0,
+        "limit": 1,
+        "scan_expected_stock_count": 1,
+        "production_expected_stock_count": 5018,
+    }
+    args.child_script = supervisor.DEFAULT_CHILD
+
+    monkeypatch.setattr(supervisor, "_apply_local_overlay", lambda _args: None)
+    monkeypatch.setattr(
+        supervisor,
+        "_cache_only_preflight",
+        lambda *_args, **_kwargs: ({"passed": True}, {}, {}),
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "_promote_succeeded_pending",
+        lambda *_args, **_kwargs: pytest.fail(
+            "scoped startup must not promote latest_success pending pointers"
+        ),
+    )
+    runtime_root = args.runtime_root
+    runtime_root.mkdir(parents=True)
+    (runtime_root / "latest_success.stale.pending.json").write_text(
+        "{}", encoding="utf-8"
+    )
+
+    assert run_supervised(args) == 0
+    assert not (runtime_root / "latest_success.json").exists()
+
+
+def test_non_scoped_production_local_rejects_small_pool() -> None:
+    local_path = ROOT / "rust_core/config/a_share_production.local.json"
+    args = _parse_args(
+        ["--production-local", str(local_path), "--limit", "100"]
+    )
+    with pytest.raises(RuntimeError, match="scoped-delivery-validation"):
+        supervisor._apply_local_overlay(args)
+
+
+def test_scoped_overlay_keeps_full_preflight_count_and_disables_ledger() -> None:
+    local_path = ROOT / "rust_core/config/a_share_production.local.json"
+    args = _parse_args(
+        [
+            "--production-local", str(local_path),
+            "--scoped-delivery-validation",
+            "--limit", "100",
+            "--offset", "0",
+        ]
+    )
+    supervisor._apply_local_overlay(args)
+    assert args.expected_stock_count == 5018
+    assert args.scan_expected_stock_count == 100
+    assert args.historical_ledger_enabled is False
+    assert args.validation_scope["limit"] == 100
+    assert args.validation_scope["production_expected_stock_count"] == 5018
+
+
+def test_scoped_success_uses_supervisor_delivery_without_latest_success(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    date_root = tmp_path / "runtime" / "2026-07-31"
+    output_root = tmp_path / "output"
+    captured_argv: list[str] = []
+    deliveries: list[dict[str, object]] = []
+    validation_scope = {
+        "mode": "scoped_delivery_validation",
+        "offset": 0,
+        "limit": 100,
+        "scan_expected_stock_count": 100,
+        "production_expected_stock_count": 5018,
+        "symbols_sha256": "s" * 64,
+    }
+
+    def fake_preflight(_args, *, require_telegram, cache_preflight_path):
+        assert require_telegram is True
+        cache_preflight_path.write_text("{}", encoding="utf-8")
+        return {"checks": {}, "cache_preflight": {}}
+
+    def fake_child(argv, **kwargs):
+        captured_argv.extend(str(item) for item in argv)
+        run_id = str(argv[argv.index("--run-id") + 1])
+        trade_date = str(argv[argv.index("--trade-date") + 1])
+        runtime_dir = Path(argv[argv.index("--runtime-dir") + 1]).resolve()
+        (runtime_dir / "child_manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "a_share_production_run_manifest_v3",
+                    "run_id": run_id,
+                    "trade_date": trade_date,
+                    "runtime_dir": str(runtime_dir),
+                    "ok": True,
+                    "coverage": {
+                        "causal_observer_capability": "disabled",
+                        "causal_observer_ready": False,
+                        "current_second_class_publishable": False,
+                        "causal_online_outbox_count": 0,
+                    },
+                    "validation_scope": dict(validation_scope),
+                    "files": {},
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        kwargs["on_started"](os.getpid())
+        return 0, False
+
+    def fake_delivery(**kwargs):
+        deliveries.append(dict(kwargs))
+        return {
+            "enabled": True,
+            "sent": True,
+            "uncertain": False,
+            "delivery_status": "SENT",
+            "run_id": kwargs["run_id"],
+            "trade_date": kwargs["trade_date"],
+        }
+
+    monkeypatch.setattr(supervisor, "_preflight", fake_preflight)
+    monkeypatch.setattr(supervisor, "run_process_with_timeout", fake_child)
+    monkeypatch.setattr(
+        supervisor,
+        "_validate_reports",
+        lambda _child, **_kwargs: {
+            key: {"path": str(tmp_path / f"{key}.json")}
+            for key in supervisor.REQUIRED_REPORT_KEYS
+        },
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "_validate_disabled_causal_reports",
+        lambda **_kwargs: {"json": {"candidates": []}},
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "_stage_historical_ledger",
+        lambda **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "_message_for_delivery",
+        lambda *_args, **_kwargs: ("<b>report</b>", "r" * 64),
+    )
+    monkeypatch.setattr(supervisor, "_deliver_telegram", fake_delivery)
+    monkeypatch.setattr(supervisor, "_persist_delivery_outcome", lambda *args, **kwargs: None)
+
+    args = SimpleNamespace(
+        calendar=ROOT / "rust_core/config/a_share_trading_calendar_2026.json",
+        config=ROOT / "rust_core/config/a_share_daily_scanner.json",
+        universe_csv=ROOT / "rust_core/config/a_share_full_universe.csv",
+        rust_bin=ROOT / "rust_core/target/release/seg_runner.exe",
+        child_script=ROOT / "scripts/a_share/run_daily_recommendation.py",
+        runtime_root=tmp_path / "runtime",
+        state_root=tmp_path / "state",
+        output_root=output_root,
+        cache_root=tmp_path / "cache",
+        expected_stock_count=5018,
+        scan_expected_stock_count=100,
+        production_expected_stock_count=5018,
+        limit=100,
+        offset=0,
+        scoped_delivery_validation=True,
+        validation_scope=dict(validation_scope),
+        expected_cache_inventory=None,
+        telegram_config=tmp_path / "telegram.json",
+        telegram_enabled=True,
+        telegram_state_path=tmp_path / "telegram_delivery.json",
+        historical_ledger_enabled=False,
+        historical_ledger_bootstrap=False,
+        historical_ledger_path=tmp_path / "historical.sqlite",
+        historical_ledger_base_generation="",
+        historical_ledger_rules_fingerprint="",
+        test_mode=False,
+        no_send=False,
+        timeout_seconds=10,
+        heartbeat_seconds=1,
+        no_refresh=False,
+        cache_base_level="5M",
+    )
+
+    assert supervisor._run_open_day(args, trade_date="2026-07-31", date_root=date_root) == 0
+    assert captured_argv[captured_argv.index("--expected-stock-count") + 1] == "100"
+    assert "--scoped-delivery-validation" in captured_argv
+    assert captured_argv[captured_argv.index("--production-expected-stock-count") + 1] == "5018"
+    assert "--historical-ledger-enabled" not in captured_argv
+    assert len(deliveries) == 1
+    assert "SCOPED DELIVERY VALIDATION" in str(deliveries[0]["message"])
+    assert not (tmp_path / "runtime" / "latest_success.json").exists()
+    assert not list((tmp_path / "runtime").glob("latest_success.*.pending.json"))
+    manifest = json.loads(
+        (date_root / next(path.name for path in date_root.iterdir()) / "manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert manifest["status"] == "SUCCEEDED"
+    assert manifest["validation_scope"]["limit"] == 100
+    assert manifest["delivery"]["sent"] is True
+
+
+def test_supervisor_rejects_scoped_child_validation_scope_mismatch() -> None:
+    expected = {
+        "mode": "scoped_delivery_validation",
+        "offset": 0,
+        "limit": 2,
+        "scan_expected_stock_count": 2,
+        "production_expected_stock_count": 5018,
+        "symbols_sha256": "a" * 64,
+    }
+    child = {"validation_scope": {**expected, "symbols_sha256": "b" * 64}}
+    args = SimpleNamespace(validation_scope=expected)
+
+    with pytest.raises(supervisor.ArtifactValidationError, match="symbols_sha256"):
+        supervisor._validate_scoped_child_validation_scope(child, args)
 
 
 def test_supervisor_calendar_closed_skips_without_child(tmp_path: Path) -> None:

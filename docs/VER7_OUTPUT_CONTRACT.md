@@ -1,4 +1,4 @@
-﻿# ver7 正式输出合同
+# ver7 正式输出合同
 
 每个 `stub` 的 symbol 目录与 MT5 文件目录使用同一 canonical 命名：
 

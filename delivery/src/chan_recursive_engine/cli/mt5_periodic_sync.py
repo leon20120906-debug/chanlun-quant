@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 """Backward-compatible console-script wrapper for the MT5 sync package.
 

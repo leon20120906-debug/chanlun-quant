@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Sequence
@@ -159,6 +160,7 @@ def merge_kline_rows(chunks: Sequence[Sequence[dict]]) -> list[dict]:
 
 def _mt5_copy_rates_range_timed(
     mt5, symbol: str, tf, start_dt: datetime, end_dt: datetime, timeout_seconds: float,
+    *, timings: dict[str, float] | None = None,
 ) -> tuple[Any, bool]:
     """Call mt5.copy_rates_range with a thread-based timeout.
     Returns (result, timed_out) — timed_out=True if the call exceeded timeout_seconds.
@@ -166,6 +168,7 @@ def _mt5_copy_rates_range_timed(
     result_container: list = []
     exception_container: list = []
     done = threading.Event()
+    started = time.perf_counter()
 
     def _call():
         try:
@@ -179,18 +182,25 @@ def _mt5_copy_rates_range_timed(
     t.start()
     finished = done.wait(timeout=max(1.0, float(timeout_seconds)))
 
-    if not finished:
-        return None, True  # timed out
+    try:
+        if not finished:
+            return None, True  # timed out
 
-    if exception_container:
-        raise exception_container[0]
-    return (result_container[0] if result_container else None), False
+        if exception_container:
+            raise exception_container[0]
+        return (result_container[0] if result_container else None), False
+    finally:
+        if isinstance(timings, dict):
+            timings["query"] = float(timings.get("query") or 0.0) + max(
+                0.0, time.perf_counter() - started
+            )
 
 def fetch_mt5_klines_chunked(
     symbol: str, base_level: str,
     start_dt: datetime, end_dt_exclusive: datetime,
     chunk_days: int = 14,
     chunk_timeout_seconds: float = 120,
+    timings: dict[str, float] | None = None,
 ) -> list[dict]:
     """Fetch klines from MT5 in sub-chunks. Matches ver5 behavior."""
     import MetaTrader5 as mt5
@@ -204,11 +214,22 @@ def fetch_mt5_klines_chunked(
 
     tf = TIMEFRAME_MAP[str(base_level).strip().upper()]
 
-    if not mt5.initialize():
+    initialize_started = time.perf_counter()
+    initialized = mt5.initialize()
+    if isinstance(timings, dict):
+        timings["initialize"] = max(0.0, time.perf_counter() - initialize_started)
+    if not initialized:
         raise RuntimeError(f"MT5 init failed for {symbol}: {mt5.last_error()}")
 
-    if not mt5.symbol_select(symbol, True):
+    symbol_select_started = time.perf_counter()
+    selected = mt5.symbol_select(symbol, True)
+    if isinstance(timings, dict):
+        timings["symbol_select"] = max(0.0, time.perf_counter() - symbol_select_started)
+    if not selected:
+        shutdown_started = time.perf_counter()
         mt5.shutdown()
+        if isinstance(timings, dict):
+            timings["shutdown"] = max(0.0, time.perf_counter() - shutdown_started)
         msg = f"MT5 symbol_select failed for {symbol}: {mt5.last_error()}"
         print(f"  [{symbol}] {msg}", flush=True)
         raise RuntimeError(msg)
@@ -223,6 +244,7 @@ def fetch_mt5_klines_chunked(
             try:
                 rates, timed_out = _mt5_copy_rates_range_timed(
                     mt5, symbol, tf, cursor, chunk_end, timeout_seconds=chunk_timeout_seconds,
+                    timings=timings,
                 )
             except Exception as e:
                 msg = f"{cursor.strftime('%Y-%m-%d')}..{chunk_end.strftime('%Y-%m-%d')}: exception={e}"
@@ -267,7 +289,10 @@ def fetch_mt5_klines_chunked(
                 })
             cursor = chunk_end
     finally:
+        shutdown_started = time.perf_counter()
         mt5.shutdown()
+        if isinstance(timings, dict):
+            timings["shutdown"] = max(0.0, time.perf_counter() - shutdown_started)
 
     all_rows.sort(key=lambda r: r["time"])
     if not all_rows:

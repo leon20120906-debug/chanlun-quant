@@ -3,19 +3,28 @@ from __future__ import annotations
 from pathlib import Path
 
 
-# delivery/tests/<file> -> parents[2] is workspace root (ver8)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_periodic_sync_runs_authoritative_sidepath_inside_each_symbol_job() -> None:
     periodic = (
-        REPO_ROOT / "rust_core" / "scripts" / "run_mt5_periodic_sync.py"
+        REPO_ROOT
+        / "rust_core"
+        / "scripts"
+        / "run_mt5_periodic_sync.py"
     ).read_text(encoding="utf-8-sig")
-    engine = (REPO_ROOT / "rust_core" / "src" / "mt5_sync_engine.py").read_text(
-        encoding="utf-8-sig"
-    )
+    engine = (
+        REPO_ROOT
+        / "rust_core"
+        / "src"
+        / "mt5_sync_engine.py"
+    ).read_text(encoding="utf-8-sig")
     adapter = (
-        REPO_ROOT / "rust_core" / "src" / "mt5_sync_support" / "higher_level.py"
+        REPO_ROOT
+        / "rust_core"
+        / "src"
+        / "mt5_sync_support"
+        / "higher_level.py"
     ).read_text(encoding="utf-8-sig")
 
     assert "higher_level_engine=higher_level_engine" in periodic

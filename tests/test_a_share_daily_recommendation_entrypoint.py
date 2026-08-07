@@ -53,6 +53,133 @@ def test_daily_config_resolves_relative_paths_to_stable_roots(tmp_path):
     assert Path(config["telegram"]["config_path"]).is_absolute()
 
 
+def test_production_entrypoint_rejects_non_scoped_small_pool(tmp_path):
+    module = _load_entrypoint()
+    exit_code = module.main(
+        [
+            "--trade-date", "2026-07-31",
+            "--run-id", "normal-small-pool",
+            "--runtime-dir", str(tmp_path / "runtime"),
+            "--expected-stock-count", "100",
+            "--limit", "100",
+            "--no-send",
+        ]
+    )
+    assert exit_code == 2
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("enabled", True),
+        ("enabled", "false"),
+        ("enabled", 1),
+        ("path", "historical.sqlite"),
+        ("base_generation", "generation-1"),
+        ("rules_fingerprint", "sha256:rules"),
+    ],
+)
+def test_scoped_entrypoint_rejects_historical_ledger_config(
+    monkeypatch,
+    tmp_path,
+    field,
+    value,
+):
+    module = _load_entrypoint()
+    rust_bin = tmp_path / "seg_runner.exe"
+    rust_bin.write_bytes(b"fixture")
+    ledger = {
+        "enabled": False,
+        "path": "",
+        "base_generation": "",
+        "rules_fingerprint": "",
+    }
+    ledger[field] = value
+    config = {
+        "rust_bin": str(rust_bin),
+        "output_dir": str(tmp_path / "reports"),
+        "historical_ledger": ledger,
+        "telegram": {"enabled": False},
+    }
+    monkeypatch.setattr(module, "resolve_daily_config", lambda **kwargs: config)
+    monkeypatch.setattr(
+        module,
+        "run_daily_scan",
+        lambda **kwargs: pytest.fail("scoped ledger config must be rejected before scan"),
+    )
+
+    exit_code = module.main(
+        [
+            "--trade-date", "2026-07-31",
+            "--run-id", "scoped-ledger-config",
+            "--runtime-dir", str(tmp_path / "runtime"),
+            "--expected-stock-count", "1",
+            "--production-expected-stock-count", "5018",
+            "--limit", "1",
+            "--scoped-delivery-validation",
+            "--no-send",
+        ]
+    )
+
+    assert exit_code == 1
+    failure = json.loads(
+        (tmp_path / "runtime" / "child_error.json").read_text(encoding="utf-8")
+    )
+    assert "historical_ledger" in failure["reason"]
+
+
+def _scoped_test_universe(count=5018):
+    symbols = [
+        f"sh.{base + offset:06d}"
+        for base in (600000, 601000, 603000, 605000, 688000)
+        for offset in range(1000)
+    ]
+    symbols.extend(f"sz.{offset:06d}" for offset in range(count - len(symbols)))
+    return [{"symbol": symbol, "name": f"stock-{index}"} for index, symbol in enumerate(symbols)]
+
+
+def test_scoped_scope_binds_full_ordered_universe_digest():
+    module = _load_entrypoint()
+    rows = _scoped_test_universe()
+    scope = module.bind_scoped_validation_scope(
+        {
+            "mode": "scoped_delivery_validation",
+            "offset": 123,
+            "limit": 3,
+            "scan_expected_stock_count": 3,
+            "production_expected_stock_count": 5018,
+        },
+        rows,
+        production_expected_stock_count=5018,
+    )
+
+    expected_symbols = [row["symbol"] for row in rows[123:126]]
+    assert scope["symbols_sha256"] == module._scoped_symbols_sha256(expected_symbols)
+
+
+@pytest.mark.parametrize("mutation", ["short", "duplicate"])
+def test_scoped_scope_rejects_incomplete_or_duplicate_full_universe(mutation):
+    module = _load_entrypoint()
+    rows = _scoped_test_universe()
+    if mutation == "short":
+        rows = rows[:-1]
+    else:
+        rows[-1] = dict(rows[0])
+
+    with pytest.raises(RuntimeError, match="full universe count/unique mismatch"):
+        module.bind_scoped_validation_scope(
+            {
+                "mode": "scoped_delivery_validation",
+                "offset": 0,
+                "limit": 1,
+                "scan_expected_stock_count": 1,
+                "production_expected_stock_count": 5018,
+            },
+            rows,
+            production_expected_stock_count=5018,
+        )
+
+
 def test_daily_entrypoint_rejects_anchor_ledger_without_strict_flag(
     monkeypatch,
     tmp_path,

@@ -54,7 +54,11 @@ def build_segment_macd_metrics_by_idx(
         from .indicators.macd import compute_macd_rows, parse_time_key
     except Exception:
         return {}
-    rows = list(macd_rows) if macd_rows is not None else compute_macd_rows(klines)
+    # ``ValidatedMacdRows`` already owns the exact prefix and its parsed time
+    # index.  Reusing it avoids another full-history list copy and prevents a
+    # second ``strptime`` pass in the fast production path.  Ordinary
+    # sequences retain their existing behavior.
+    rows = macd_rows if macd_rows is not None else compute_macd_rows(klines)
     macd_revision = str(getattr(macd_rows, "macd_revision", "") or "")
     if not macd_revision:
         macd_revision_payload = [
@@ -69,7 +73,11 @@ def build_segment_macd_metrics_by_idx(
         macd_revision = "sha256:" + hashlib.sha256(
             json.dumps(macd_revision_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
-    time_keys = [row["time_key"] for row in rows]
+    shared_time_index = getattr(rows, "time_index", None)
+    if isinstance(shared_time_index, tuple) and len(shared_time_index) == len(rows):
+        time_keys = shared_time_index
+    else:
+        time_keys = [row["time_key"] for row in rows]
     result: dict[int, dict[str, float]] = {}
     for pos, raw in enumerate(segments):
         segment = dict(raw)
@@ -83,22 +91,33 @@ def build_segment_macd_metrics_by_idx(
         right = bisect_right(time_keys, end)
         if left >= right:
             continue
-        segment_rows = rows[left:right]
-        if not segment_rows:
-            continue
-        macd_values = [float(row.get("macd") or 0.0) for row in segment_rows]
+        if shared_time_index is not None:
+            # Keep the shared row store intact; only scalar metric vectors are
+            # materialised for this segment.
+            segment_rows = None
+            segment_indices = range(left, right)
+            macd_values = [float(rows[index].get("macd") or 0.0) for index in segment_indices]
+            dif_values = [float(rows[index].get("dif") or 0.0) for index in range(left, right)]
+            dea_values = [float(rows[index].get("dea") or 0.0) for index in range(left, right)]
+            bar_count = right - left
+        else:
+            segment_rows = rows[left:right]
+            if not segment_rows:
+                continue
+            macd_values = [float(row.get("macd") or 0.0) for row in segment_rows]
+            dif_values = [float(row.get("dif") or 0.0) for row in segment_rows]
+            dea_values = [float(row.get("dea") or 0.0) for row in segment_rows]
+            bar_count = len(segment_rows)
         positive_area = sum(max(value, 0.0) for value in macd_values)
         negative_area = sum(abs(min(value, 0.0)) for value in macd_values)
         positive_peaks = [value for value in macd_values if value > 0]
         negative_peaks = [abs(value) for value in macd_values if value < 0]
-        dif_values = [float(row.get("dif") or 0.0) for row in segment_rows]
-        dea_values = [float(row.get("dea") or 0.0) for row in segment_rows]
         direction = segment_net_direction(segment)
         result[segment_idx(segment, fallback=pos)] = {
             "positive_area": float(positive_area),
             "negative_area": float(negative_area),
             "direction_area": float(positive_area if direction == "up" else negative_area),
-            "bar_count": float(len(segment_rows)),
+            "bar_count": float(bar_count),
             "macd_positive_peak": float(max(positive_peaks, default=0.0)),
             "macd_negative_peak_abs": float(max(negative_peaks, default=0.0)),
             "dif_high": float(max(dif_values)),

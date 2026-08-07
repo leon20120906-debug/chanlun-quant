@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import sys
 from pathlib import Path
@@ -89,6 +89,14 @@ def test_authoritative_sidepath_skips_legacy_l1_l2_and_returns_l0_to_l4_counts(t
     assert len(captured["segments"]) == 3
     assert result["manifest"]["actual_range"]["end"] == "2026-01-01 00:00:00"
     assert result["manifest"]["files"]["local_bsp_events_json"].endswith("bsp_events.json")
+    assert {
+        "kline_snapshot_load",
+        "overlay_merge",
+        "closed_view_build",
+        "analysis_slice",
+        "cache_generation_commit",
+    } <= set(result["stage_timing"])
+    assert result["contract_validation_calls"] == 0
 
 
 def test_shadow_keeps_legacy_official_and_runs_sidepath_only_for_audit(tmp_path, monkeypatch) -> None:

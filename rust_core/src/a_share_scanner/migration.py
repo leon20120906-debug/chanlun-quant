@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 """Ordinary-copy migration helpers for ver5 cache/universe data."""
 import hashlib
