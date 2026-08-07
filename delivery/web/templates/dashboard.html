@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Chan Trading Dashboard</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="container">
+    <!-- Header -->
+    <header>
+      <div>
+        <h1>Chan Trading Dashboard</h1>
+        <div class="subtitle">A-Share Daily Recommendation System</div>
+        {% if scan_date %}
+        <div class="subtitle">Latest scan: {{ scan_date }}</div>
+        {% endif %}
+      </div>
+      <div class="header-actions">
+        <button class="btn btn-secondary btn-sm" onclick="refreshData()" title="Refresh data">
+          Refresh
+        </button>
+        <button class="btn btn-primary btn-sm" onclick="triggerScan()" title="Run a new scan">
+          Run Scan
+        </button>
+      </div>
+    </header>
+
+    <!-- Stats Row -->
+    <div class="stats">
+      <div class="stat-card blue">
+        <div class="stat-value">{{ summary.stock_count | default(0) }}</div>
+        <div class="stat-label">Stocks Scanned</div>
+      </div>
+      <div class="stat-card green">
+        <div class="stat-value">{{ summary.success_count | default(0) }}</div>
+        <div class="stat-label">Scan OK</div>
+      </div>
+      <div class="stat-card amber">
+        <div class="stat-value">{{ summary.candidate_count | default(0) }}</div>
+        <div class="stat-label">Candidates</div>
+      </div>
+      <div class="stat-card blue">
+        <div class="stat-value">{{ summary.selected_count | default(0) }}</div>
+        <div class="stat-label">Selected</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-value">{{ win_rate | default("--") }}</div>
+        <div class="stat-label">Win Rate (TBD)</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-value">{{ summary.duration_seconds | default("--") }}</div>
+        <div class="stat-label">Duration (s)</div>
+      </div>
+    </div>
+
+    <!-- Recommendations Table -->
+    <div class="section">
+      <div class="section-title">
+        Daily Recommendations
+        {% if candidates %}
+        <span class="badge">{{ candidates | length }} entries</span>
+        {% endif %}
+      </div>
+      {% if candidates %}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Rank</th>
+              <th>Symbol</th>
+              <th>Name</th>
+              <th>Score</th>
+              <th>Signal</th>
+              <th>Entry Label</th>
+              <th>Price</th>
+              <th>Entry Zone</th>
+              <th>L2 Direction</th>
+              <th>Status</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for c in candidates %}
+            <tr>
+              <td>{{ c.rank }}</td>
+              <td>
+                <a href="/api/stock/{{ c.symbol }}" class="symbol-link">{{ c.symbol }}</a>
+              </td>
+              <td>{{ c.name }}</td>
+              <td class="score-cell {% if c.score >= 0.7 %}score-high{% elif c.score >= 0.4 %}score-mid{% else %}score-low{% endif %}">
+                {{ "%.3f" | format(c.score) if c.score else "--" }}
+              </td>
+              <td>
+                <span class="tag {% if c.signal_bucket == 'enter' %}tag-enter{% elif c.signal_bucket == 'watch' %}tag-watch{% else %}tag-buy{% endif %}">
+                  {{ c.buy_label }}
+                </span>
+              </td>
+              <td>{{ c.entry_label }}</td>
+              <td>{{ "%.2f" | format(c.latest_price) if c.latest_price else "--" }}</td>
+              <td>
+                {% if c.entry_zone_low and c.entry_zone_high %}
+                {{ "%.2f" | format(c.entry_zone_low) }} - {{ "%.2f" | format(c.entry_zone_high) }}
+                {% else %}
+                --
+                {% endif %}
+              </td>
+              <td>
+                <span class="{% if c.l2_direction == 'UP' %}dir-up{% elif c.l2_direction == 'DOWN' %}dir-down{% else %}dir-flat{% endif %}">
+                  {{ c.l2_direction }}
+                </span>
+              </td>
+              <td>{{ c.status }}</td>
+              <td>
+                <a href="/api/stock/{{ c.symbol }}" class="btn btn-secondary btn-sm">Detail</a>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <div class="empty-state">
+        <div class="icon">&#128200;</div>
+        <h3>No Recommendations Yet</h3>
+        <p>Run a scan to generate daily buy recommendations for A-share stocks.</p>
+        <p class="text-muted text-sm mt-2">
+          Click "Run Scan" to start, or use the CLI: <code>python -m chan_recursive_engine.a_share.cli</code>
+        </p>
+      </div>
+      {% endif %}
+    </div>
+
+    <!-- Backtest & Performance Section -->
+    <div class="section">
+      <div class="section-title">Backtest Performance</div>
+      {% if backtest %}
+      <div class="backtest-section">
+        <p>Backtest data available. {{ backtest | tojson }}</p>
+      </div>
+      {% else %}
+      <div class="empty-state">
+        <div class="icon">&#128202;</div>
+        <h3>No Backtest Data</h3>
+        <p>Backtest results will appear here once you run historical evaluations.</p>
+      </div>
+      {% endif %}
+    </div>
+
+    <!-- Scan History -->
+    <div class="section">
+      <div class="section-title">
+        Scan History
+        {% if scan_dates %}
+        <span class="badge">{{ scan_dates | length }} entries</span>
+        {% endif %}
+      </div>
+      {% if scan_dates %}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Candidates</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for sd in scan_dates %}
+            <tr>
+              <td class="symbol-link">{{ sd }}</td>
+              <td>{{ scan_counts.get(sd, "--") }} candidates</td>
+              <td>
+                <a href="?date={{ sd }}" class="btn btn-secondary btn-sm">View</a>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <div class="empty-state">
+        <div class="icon">&#128337;</div>
+        <h3>No Scan History</h3>
+        <p>Completed scans will appear here.</p>
+      </div>
+      {% endif %}
+    </div>
+
+    <!-- Footer -->
+    <div class="section" style="text-align: center; padding: 20px 0;">
+      <span class="text-muted text-sm">Chan Recursive Engine v0.3.0 &mdash; A-Share Trading Dashboard</span>
+    </div>
+  </div>
+
+  <!-- Toast container -->
+  <div id="toast-container"></div>
+
+  <script>
+    function showToast(message, type) {
+      const container = document.getElementById('toast-container');
+      const toast = document.createElement('div');
+      toast.className = 'toast ' + (type || '');
+      toast.textContent = message;
+      container.appendChild(toast);
+      setTimeout(function() { toast.remove(); }, 4000);
+    }
+
+    async function refreshData() {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const date = params.get('date') || '';
+        const resp = await fetch('/api/recommendations' + (date ? '?date=' + date : ''));
+        if (resp.ok) {
+          window.location.reload();
+        } else {
+          showToast('Failed to refresh data', 'error');
+        }
+      } catch (e) {
+        showToast('Network error: ' + e.message, 'error');
+      }
+    }
+
+    async function triggerScan() {
+      const btn = document.querySelector('.btn-primary');
+      btn.disabled = true;
+      btn.textContent = 'Scanning...';
+      showToast('Scan triggered. This may take a few minutes...', '');
+      try {
+        const resp = await fetch('/api/scan', { method: 'POST' });
+        if (resp.ok) {
+          const data = await resp.json();
+          showToast('Scan started: ' + data.message, 'success');
+          pollScanStatus();
+        } else {
+          showToast('Failed to trigger scan', 'error');
+        }
+      } catch (e) {
+        showToast('Network error: ' + e.message, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Run Scan';
+      }
+    }
+
+    async function pollScanStatus() {
+      let attempts = 0;
+      const maxAttempts = 120;
+      const interval = setInterval(async function() {
+        attempts++;
+        try {
+          const resp = await fetch('/api/scan/status');
+          if (resp.ok) {
+            const data = await resp.json();
+            if (data.complete) {
+              clearInterval(interval);
+              showToast('Scan completed! ' + data.candidate_count + ' candidates found.', 'success');
+              window.location.reload();
+            } else if (attempts >= maxAttempts) {
+              clearInterval(interval);
+              showToast('Scan timeout. Check logs for results.', 'error');
+            }
+          }
+        } catch (e) {
+          clearInterval(interval);
+          showToast('Lost connection to server.', 'error');
+        }
+      }, 3000);
+    }
+  </script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+{
+  "enabled": true,
+  "telegram_config_path": "config/telegram.local.json",
+  "state_path": "artifacts/mt5_signal_push_state.json",
+  "actions": [
+    "enter",
+    "prepare"
+  ],
+  "only_today": true,
+  "max_enter_age_minutes": 30,
+  "max_prepare_age_minutes": 60,
+  "send_existing_on_first_run": false,
+  "max_enter_items": 20,
+  "max_prepare_items": 20,
+  "repeat_enter_cooldown_minutes": 240,
+  "repeat_prepare_cooldown_minutes": 240,
+  "max_market_clock_gap_minutes": 720
+}

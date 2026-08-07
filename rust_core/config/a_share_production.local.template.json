@@ -1,0 +1,36 @@
+{
+  "schema_version": "a_share_production_config_v1",
+  "timezone": "Asia/Shanghai",
+  "calendar_path": "rust_core/config/a_share_trading_calendar_2026.json",
+  "cache_root": "var/a_share/cache",
+  "cache_base_level": "5M",
+  "expected_cache_inventory": "var/a_share/cache/inventory.json",
+  "expected_stock_count": 5018,
+  "scan_max_attempts": 3,
+  "scan_retry_backoff_seconds": 1.0,
+  "scan_retry_backoff_max_seconds": 30.0,
+  "test_mode": false,
+  "universe_path": "var/a_share/universe.csv",
+  "rust_bin": "rust_core/target/release/seg_runner.exe",
+  "state_root": "var/a_share/state",
+  "runtime_root": "var/a_share/runtime",
+  "output_root": "var/output/a_share_daily",
+  "telegram": {
+    "enabled": false,
+    "config_path": "config/telegram.local.json",
+    "delivery_state": "var/a_share/state/telegram_delivery.json"
+  },
+  "historical_ledger": {
+    "enabled": true,
+    "path": "var/a_share/state/historical_ledger.sqlite",
+    "base_generation": "",
+    "rules_fingerprint": ""
+  },
+  "child_entrypoint": "scripts/a_share/run_daily_recommendation.py",
+  "timeout_seconds": 14400,
+  "no_auto_trading": true,
+  "causal_observer": {
+    "enabled": false,
+    "status": "disabled_until_verified_online_prefix_ledger"
+  }
+}

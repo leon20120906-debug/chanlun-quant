@@ -1,0 +1,61 @@
+# generated runtime
+artifacts/*
+!artifacts/.gitkeep
+!artifacts/l0_trend_visualization/
+artifacts/l0_trend_visualization/*
+!artifacts/l0_trend_visualization/*.json
+output/
+**/output/
+**/target/
+**/__pycache__/
+**/.pytest_cache/
+*.py[cod]
+.coverage
+htmlcov/
+*.log
+# do not ignore Cargo.lock / package locks needed for reproducible builds
+*.pid
+.env
+.venv/
+venv/
+
+# secrets & machine-local config
+**/*.local.json
+**/config/*.local.json
+**/config/*production.local.json
+**/config/*.local.yaml
+**/config/*.local.yml
+config/telegram.local.json
+config/mt5_sync.local.json
+rust_core/.cargo/config.toml
+
+# A-share / runtime state
+var/
+!var/.gitkeep
+
+# delivery generated runtime
+delivery/**/var/
+delivery/**/runtime/
+delivery/**/cache/
+delivery/**/artifacts/
+delivery/**/data/a_share/kline_cache/
+!delivery/**/data/a_share/kline_cache/.gitkeep
+rust_core/var/
+rust_core/runtime/
+rust_core/cache/
+rust_core/artifacts/
+
+# owner-only backups (never publish)
+archive/local_config_backup/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# build / editable install metadata
+*.egg-info/
+.eggs/
+dist/
+build/

@@ -1,0 +1,17 @@
+[package]
+name = "chan_py"
+version = "0.1.0"
+edition = "2021"
+description = "PyO3 bridge for chan-core — K-line → Bi → Seg computation"
+license = "Apache-2.0"
+
+[lib]
+name = "chan_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+chan-core = { path = "../chan-core" }
+pyo3 = { version = "0.23", features = ["extension-module"] }
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+chrono = "0.4"

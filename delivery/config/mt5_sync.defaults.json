@@ -1,0 +1,42 @@
+{
+  "symbols": [
+    "EURUSD",
+    "NZDUSD",
+    "USDJPY",
+    "XAGUSD",
+    "XAUUSD",
+    "澳大利亞指数",
+    "标准普尔500指数",
+    "德国40指数",
+    "恒生指数",
+    "恒生科技指数",
+    "日本225指数",
+    "美国原油 - 现货.",
+    "美铜",
+    "纳斯达克100",
+    "天然气 - 现货.",
+    "中国A50指数 Micro",
+    "比特币",
+    "以太坊"
+  ],
+  "base_levels": [
+    "1M"
+  ],
+  "start_date": "2025-01-01",
+  "end_date": "",
+  "window_days": 40,
+  "overlap_days": 5,
+  "fetch_chunk_days": 14,
+  "max_depth": 2,
+  "recent_l2_segment_count": 10,
+  "incremental_enabled": true,
+  "incremental_tail_l2_segment_count": 3,
+  "incremental_warmup_days": 15,
+  "recursive_refinement_enabled": true,
+  "max_workers": 3,
+  "run_interval_seconds": 60,
+  "signal_push_enabled": true,
+  "signal_push_config_path": "mt5_signal_push.json",
+  "output_dir": "../artifacts/mt5_periodic_sync",
+  "mt5_files_dir": "AUTO"
+}

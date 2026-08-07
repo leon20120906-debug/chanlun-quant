@@ -1,0 +1,84 @@
+"""Append-only state transition and atomic persistence helpers."""
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+
+ATOMIC_REPLACE_MAX_ATTEMPTS = 10
+_ATOMIC_REPLACE_INITIAL_DELAY_SECONDS = 0.01
+_ATOMIC_REPLACE_MAX_DELAY_SECONDS = 0.5
+
+
+def append_transition(
+    state: dict[str, Any],
+    *,
+    setup: dict[str, Any],
+    to_state: str,
+    clock: dict[str, Any],
+    reason: str,
+) -> None:
+    from_state = str(setup.get("state") or "")
+    setup["state"] = str(to_state)
+    setup["decision_cutoff_time"] = str(clock["as_of_bar_close_time"])
+    setup["last_generation"] = int(clock["generation_seq"])
+    state["signal_journal"].append(
+        {
+            "journal_seq": len(state["signal_journal"]) + 1,
+            "hypothesis_id": str(setup["hypothesis_id"]),
+            "event_id": str(setup.get("event_id") or ""),
+            "event_revision": str(setup.get("event_revision") or ""),
+            "from_state": from_state,
+            "to_state": str(to_state),
+            "reason": str(reason),
+            "as_of_bar_seq": int(clock["as_of_bar_seq"]),
+            "decision_cutoff_time": str(clock["as_of_bar_close_time"]),
+            "generation_seq": int(clock["generation_seq"]),
+            "snapshot_revision": str(clock["snapshot_revision"]),
+            "rules_revision": str(clock["rules_revision"]),
+        }
+    )
+
+
+def atomic_write_state(path: Path, state: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + f".tmp.{os.getpid()}")
+    try:
+        temporary.write_text(
+            json.dumps(
+                state,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        for attempt in range(ATOMIC_REPLACE_MAX_ATTEMPTS):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if attempt + 1 >= ATOMIC_REPLACE_MAX_ATTEMPTS:
+                    raise
+                delay = min(
+                    _ATOMIC_REPLACE_INITIAL_DELAY_SECONDS * (2**attempt),
+                    _ATOMIC_REPLACE_MAX_DELAY_SECONDS,
+                )
+                time.sleep(delay)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+__all__ = [
+    "ATOMIC_REPLACE_MAX_ATTEMPTS",
+    "append_transition",
+    "atomic_write_state",
+]

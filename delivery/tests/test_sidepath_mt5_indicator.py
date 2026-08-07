@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1] / "mql"
+INDICATOR = ROOT / "DrawChanSidepathL0L4.mq5"
+CENTER_INDICATOR = ROOT / "DrawChanSidepathCentersL0L4.mq5"
+FORMAL_INDICATOR = ROOT / "DrawChanLinesv1_v2.mq5"
+COMBINED_INDICATOR = ROOT / "DrawChanLinesv1_v3.mq5"
+
+
+def test_sidepath_indicator_is_independent_and_reads_all_five_levels() -> None:
+    source = INDICATOR.read_text(encoding="utf-8-sig")
+
+    assert FORMAL_INDICATOR.is_file()
+    for level in range(5):
+        assert f"ShowL{level}" in source
+        assert f"_L{level}_sidepath_mt5.json" in source
+        assert f'"sidepath_l{level}_"' in source
+    assert "g_drawStage >= 5" in source
+    assert "DrawSidepathSlot" in source
+    assert "Chan Sidepath L0-L4" in source
+    assert "RequireGenerationConsistency = true" in source
+    assert "_sidepath_generation.json" in source
+    assert "PrepareGenerationCycle" in source
+    assert "GenerationSlotReady" in source
+    assert "GenerationMarkerUnchanged" in source
+
+
+def test_sidepath_indicator_does_not_enable_formal_bsp_by_default() -> None:
+    source = INDICATOR.read_text(encoding="utf-8-sig")
+    assert "input bool   ShowBspSignals" not in source
+    assert "const bool   ShowBspSignals        = false;" in source
+
+
+def test_sidepath_center_indicator_supports_all_levels_and_generation_gate() -> None:
+    source = CENTER_INDICATOR.read_text(encoding="utf-8-sig")
+    for level in range(5):
+        assert f"ShowL{level}Centers" in source
+        assert f"_KL_TYPE_K_1M_L{level}_centers.json" in source
+    assert 'GenerationFile = "{SYMBOL}_KL_TYPE_K_1M_generation.json"' in source
+    assert "center_level_revisions" in source
+    assert "RequireGenerationConsistency = true" in source
+    assert "PrepareCenterGeneration" in source
+    assert "ChanReadFilePrefix(fileName, 512, json)" in source
+    assert "g_lastValidatedGenerationRevision" in source
+    assert "generationRevision == g_lastValidatedGenerationRevision" in source
+    assert "RequireGenerationConsistency && expectedRevision != \"\"" in source
+    assert "revision != expectedRevision" in source
+    draw_start = source.index("bool DrawCenterLevel")
+    assert source.index("RequireGenerationConsistency && expectedRevision != \"\"", draw_start) < source.index(
+        'if(!ChanReadFileText(fileName, json))', draw_start
+    )
+    assert "DeleteCenterLevelObjects" in source
+    assert 'ChanBuildMetaObjectName("DrawChanSidepathCenters", prefix, level)' in source
+    assert "ObjectDelete(0, metaName)" in source
+    assert "[SIDE_PATH_CENTER_RUNTIME] INIT" in source
+    assert "if(DeleteObjectsOnRemove)" in source
+    assert "reason != REASON_CHARTCHANGE" not in source
+
+
+def test_sidepath_center_indicator_reconciles_sparse_stale_objects_and_labels() -> None:
+    source = CENTER_INDICATOR.read_text(encoding="utf-8-sig")
+    assert "ObjectsTotal(0, 0, -1)" in source
+    assert "DeleteStaleCenterObjects(prefix, rendered, ShowCenterLabels)" in source
+    assert 'ChanGetJsonValue(obj, "lifecycle_state")' in source
+    assert "LIVE_TAIL_OPEN" in source
+    for level in range(5):
+        assert f"g_disabledCleanupL{level}" in source
+
+
+def test_combined_indicator_clears_centers_when_snapshot_level_becomes_empty() -> None:
+    source = COMBINED_INDICATOR.read_text(encoding="utf-8-sig")
+    assert source.count("return DeleteStalePairObjects(actualPrefix, 0) > 0;") >= 2
+    assert "ObjectsTotal(0, 0, -1)" in source
+    assert 'ObjectDelete(0, actualPrefix + "label_" + IntegerToString(rendered));' in source
+
+
+def test_sidepath_indicator_cleans_owned_objects_without_hurting_period_switch_cache() -> None:
+    source = INDICATOR.read_text(encoding="utf-8-sig")
+    assert "input bool   DeleteObjectsOnRemove = true;" in source
+    assert "reason != REASON_CHARTCHANGE" in source
+    for level in range(1, 6):
+        assert f'DeleteOldPrefixedObjects(BuildSlotPrefix(Prefix{level}, "L{level - 1}"));' in source
+    assert "[SIDE_PATH_RUNTIME] INIT" in source
+    assert "[SIDE_PATH_RUNTIME] DRAW_COMPLETE" in source
+    assert "[SIDE_PATH_RUNTIME] DEINIT" in source

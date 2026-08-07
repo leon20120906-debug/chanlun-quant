@@ -1,0 +1,48 @@
+{
+  "market": "cn_sh_sz",
+  "base_level": "5M",
+  "lookback_days": 183,
+  "data_source": "tdx",
+  "cache_root": "data/a_share/kline_cache",
+  "output_dir": "output/a_share_daily_sell",
+  "max_workers": 8,
+  "executor": "process",
+  "top_n": 20,
+  "watch_n": 80,
+  "max_depth": 2,
+  "max_retry": 3,
+  "max_bars": 20000,
+  "min_kline_count": 800,
+  "refresh": true,
+  "recursive_refinement_enabled": true,
+  "sell_point": {
+    "allowed_l0_statuses": [
+      "watching",
+      "candidate",
+      "triggered"
+    ],
+    "min_l0_child_segments_for_brewing": 1,
+    "min_l0_macd_flags_for_brewing": 2,
+    "max_anchor_age_hours": 24,
+    "max_latest_anchor_distance_pct": 0.02,
+    "exit_buffer_pct": 0.005,
+    "risk_buffer_pct": 0.003,
+    "macd": {
+      "fast": 24,
+      "slow": 52,
+      "signal": 18
+    }
+  },
+  "sell_scoring": {
+    "tight_distance_pct": 0.01,
+    "max_distance_pct": 0.02,
+    "tight_risk_pct": 0.035,
+    "max_risk_pct": 0.08,
+    "min_downside_pct": 0.04
+  },
+  "priority": [
+    "FIRST_SELL",
+    "SECOND_SELL",
+    "FIRST_CENTER_THIRD_SELL"
+  ]
+}

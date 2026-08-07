@@ -1,0 +1,29 @@
+{
+  "schema_version": "a_share_official_failure_fixture_v1",
+  "failures": [
+    {
+      "symbol": "sz.002208",
+      "failure_code": "official_analysis_error",
+      "failure_class": "deterministic",
+      "stage": "official_analysis",
+      "reason": "official_sidepath_contract_failed: severe middle anomaly",
+      "severe": true,
+      "fail_closed": true,
+      "same_level_rules": "unchanged",
+      "final_walk_rules": "unchanged",
+      "quality_gate": "unchanged"
+    },
+    {
+      "symbol": "sz.300098",
+      "failure_code": "official_analysis_error",
+      "failure_class": "deterministic",
+      "stage": "official_analysis",
+      "reason": "official_sidepath_contract_failed: severe middle anomaly",
+      "severe": true,
+      "fail_closed": true,
+      "same_level_rules": "unchanged",
+      "final_walk_rules": "unchanged",
+      "quality_gate": "unchanged"
+    }
+  ]
+}

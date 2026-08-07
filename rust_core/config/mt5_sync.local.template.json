@@ -1,0 +1,23 @@
+{
+  "symbols": ["EURUSD", "XAUUSD"],
+  "base_levels": ["1M"],
+  "start_date": "2025-01-01",
+  "end_date": "",
+  "window_days": 40,
+  "overlap_days": 5,
+  "fetch_chunk_days": 14,
+  "max_depth": 2,
+  "max_workers": 2,
+  "rest_between_cycles_seconds": 900,
+  "rust_timeout_seconds": 300,
+  "job_timeout_seconds": 600,
+  "fetch_chunk_timeout_seconds": 120,
+  "auxiliary_enabled": false,
+  "output_dir": "artifacts/mt5_sync",
+  "mt5_files_dir": "AUTO",
+  "validate_mt5_json_contracts": true,
+  "center_recent_l2_count": 10,
+  "mt5_display_enabled": true,
+  "higher_level_engine": "sidepath",
+  "signal_push_enabled": false
+}

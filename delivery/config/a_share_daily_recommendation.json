@@ -1,0 +1,59 @@
+{
+  "market": "cn_sh_sz",
+  "base_level": "5M",
+  "lookback_days": 183,
+  "data_source": "tdx",
+  "cache_root": "data/a_share/kline_cache",
+  "output_dir": "output/a_share_daily",
+  "max_workers": 8,
+  "executor": "process",
+  "top_n": 20,
+  "watch_n": 80,
+  "max_depth": 2,
+  "max_retry": 3,
+  "max_bars": 20000,
+  "min_kline_count": 800,
+  "refresh": true,
+  "recursive_refinement_enabled": true,
+  "buy_point": {
+    "allowed_l0_statuses": [
+      "watching",
+      "candidate",
+      "triggered"
+    ],
+    "min_l0_child_segments_for_brewing": 1,
+    "min_l0_macd_flags_for_brewing": 2,
+    "max_anchor_age_hours": 24,
+    "max_latest_anchor_distance_pct": 0.02,
+    "entry_buffer_pct": 0.005,
+    "invalid_buffer_pct": 0.003,
+    "macd": {
+      "fast": 24,
+      "slow": 52,
+      "signal": 18
+    },
+    "recent_l2_watch_count": 2
+  },
+  "scoring": {
+    "tight_risk_pct": 0.035,
+    "max_risk_pct": 0.08,
+    "min_reward_pct": 0.04
+  },
+  "priority": [
+    "FIRST_CENTER_THIRD_BUY",
+    "FIRST_BUY",
+    "SECOND_BUY"
+  ],
+  "recommendation_buckets": {
+    "enter": true,
+    "watch": true
+  },
+  "telegram": {
+    "enabled": true,
+    "config_path": "config/telegram.local.json",
+    "send_html": false,
+    "send_csv": false,
+    "max_enter_items": 20,
+    "max_watch_items": 30
+  }
+}

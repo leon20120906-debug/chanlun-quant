@@ -1,0 +1,1190 @@
+{
+  "schema_version": "project_cleanup_manifest_v1",
+  "created_at": "2026-07-13T12:32:17.472402",
+  "root": "D:\\trading\\chan.py_ver6",
+  "mode": "conservative_runtime_safe",
+  "active_runtime_protected": [
+    "output/l0_to_l4_sidepath_periodic",
+    "rust_core/artifacts/mt5_sync",
+    "rust_core/artifacts/mt5_sync_sidepath",
+    "rust_core/target/release"
+  ],
+  "kept_visualization_files": [
+    "eurusd_l0_dynamic_split_audit_latest_500.html",
+    "eurusd_l0_latest_500_segments.json",
+    "eurusd_l0_same_level_walks_latest_500.json",
+    "l0_complex_center_fine_splits_500.html",
+    "l0_complex_center_fine_splits_500.json",
+    "l0_complex_center_simple_walk_split_audit_500.html",
+    "l0_complex_center_simple_walk_split_audit_500.json",
+    "l0_confirmed_l1_segments_500.html",
+    "l0_confirmed_l1_segments_500.json",
+    "l0_four_center_dedup_containment_midpoint_trends_500.json",
+    "l0_four_center_normalized_extreme_trends_500.json",
+    "l0_parent_internal_centers_500.html",
+    "l0_parent_internal_centers_500.json",
+    "l0_same_level_full_input_validation.json",
+    "l0_same_level_walks_500.html",
+    "l0_same_level_walks_500.json",
+    "l0_stage1_same_level_after_upgrade_a_500.html",
+    "l0_stage1_same_level_after_upgrade_a_500.json",
+    "l0_stage2_ordinary_third_bsp_refinement_audit_500.html",
+    "l0_stage2_ordinary_third_bsp_refinement_audit_500.json",
+    "l0_stage3_pending_ggdd_parent_split_audit_500.html",
+    "l0_stage3_pending_ggdd_parent_split_audit_500.json",
+    "l0_stage3_pending_ggdd_parent_split_full_view_500.html",
+    "l0_stage3_pending_ggdd_parent_split_full_view_500.json",
+    "l0_stage4_mixed_recomposition_full_view_500.html",
+    "l0_stage4_mixed_recomposition_full_view_500.json",
+    "l0_stage5_third_bsp_recomposition_full_view_500.html",
+    "l0_stage5_third_bsp_recomposition_full_view_500.json",
+    "l0_stateful_center_preliminary_trends_500.json",
+    "l0_to_l4_recursive_500.html",
+    "l0_to_l4_recursive_500.json",
+    "l0_upgrade_b_ggdd_overlap_audit_500.html",
+    "l0_upgrade_b_ggdd_overlap_audit_500.json",
+    "l0_upgrade_b_ggdd_overlap_simplified_500.html",
+    "l1_extreme_fallback_batch_audit_latest500.json",
+    "random_meitong_l0_to_l4_500.html",
+    "random_meitong_l0_to_l4_500.json",
+    "random_real_l0_500_input.json",
+    "same_level_recursive_full_input_validation.json"
+  ],
+  "planned_bytes": 3563600133,
+  "entries": [
+    {
+      "type": "directory",
+      "path": ".pytest_cache",
+      "file_count": 5,
+      "bytes": 57036
+    },
+    {
+      "type": "directory",
+      "path": "output\\l0_to_l4_sidepath",
+      "file_count": 385,
+      "bytes": 487293489
+    },
+    {
+      "type": "directory",
+      "path": "tests\\__pycache__",
+      "file_count": 3,
+      "bytes": 40278
+    },
+    {
+      "type": "directory",
+      "path": "artifacts\\l0_to_l4_sidepath",
+      "file_count": 61,
+      "bytes": 169430254
+    },
+    {
+      "type": "directory",
+      "path": "artifacts\\l0_movement_audit",
+      "file_count": 3,
+      "bytes": 82628
+    },
+    {
+      "type": "directory",
+      "path": "artifacts\\candidate_l1_vs_existing_audit",
+      "file_count": 3,
+      "bytes": 169587
+    },
+    {
+      "type": "directory",
+      "path": "artifacts\\mt5_drawchan_cleanup_backup_20260608_0935",
+      "file_count": 16,
+      "bytes": 836831
+    },
+    {
+      "type": "directory",
+      "path": "scripts\\__pycache__",
+      "file_count": 30,
+      "bytes": 448215
+    },
+    {
+      "type": "directory",
+      "path": "rust_core\\chan-core-2026-final\\__pycache__",
+      "file_count": 1,
+      "bytes": 3608
+    },
+    {
+      "type": "directory",
+      "path": "scripts\\a_share\\__pycache__",
+      "file_count": 1,
+      "bytes": 23796
+    },
+    {
+      "type": "directory",
+      "path": "rust_core\\chan-core-2026-final\\.pytest_cache",
+      "file_count": 4,
+      "bytes": 3325
+    },
+    {
+      "type": "directory",
+      "path": "tests\\integration\\__pycache__",
+      "file_count": 1,
+      "bytes": 12015
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\.pytest_cache",
+      "file_count": 5,
+      "bytes": 45479
+    },
+    {
+      "type": "directory",
+      "path": "rust_core\\chan-core-2026-final\\target\\tmp",
+      "file_count": 0,
+      "bytes": 0
+    },
+    {
+      "type": "directory",
+      "path": "rust_core\\chan-core-2026-final\\target\\maturin",
+      "file_count": 1,
+      "bytes": 5101934
+    },
+    {
+      "type": "directory",
+      "path": "rust_core\\chan-core-2026-final\\scripts\\__pycache__",
+      "file_count": 2,
+      "bytes": 36812
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\scripts\\__pycache__",
+      "file_count": 1,
+      "bytes": 9569
+    },
+    {
+      "type": "directory",
+      "path": "rust_core\\chan-core-2026-final\\target\\debug",
+      "file_count": 7517,
+      "bytes": 2711501494
+    },
+    {
+      "type": "directory",
+      "path": "rust_core\\chan-core-2026-final\\target\\wheels",
+      "file_count": 1,
+      "bytes": 1766948
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\tests\\__pycache__",
+      "file_count": 41,
+      "bytes": 1279421
+    },
+    {
+      "type": "directory",
+      "path": "rust_core\\chan-core-2026-final\\tests\\__pycache__",
+      "file_count": 4,
+      "bytes": 175768
+    },
+    {
+      "type": "directory",
+      "path": "rust_core\\chan-core-2026-final\\src\\__pycache__",
+      "file_count": 1,
+      "bytes": 20897
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\__pycache__",
+      "file_count": 7,
+      "bytes": 109937
+    },
+    {
+      "type": "directory",
+      "path": "rust_core\\chan-core-2026-final\\src\\mt5_sync_support\\__pycache__",
+      "file_count": 11,
+      "bytes": 89261
+    },
+    {
+      "type": "directory",
+      "path": "rust_core\\chan-core-2026-final\\src\\chan_bsp\\__pycache__",
+      "file_count": 12,
+      "bytes": 104629
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\mt5_sync\\__pycache__",
+      "file_count": 16,
+      "bytes": 130069
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\io\\__pycache__",
+      "file_count": 9,
+      "bytes": 115515
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\signals\\__pycache__",
+      "file_count": 28,
+      "bytes": 439350
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\chan_core\\__pycache__",
+      "file_count": 5,
+      "bytes": 35722
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\cli\\__pycache__",
+      "file_count": 2,
+      "bytes": 1239
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\a_share\\__pycache__",
+      "file_count": 18,
+      "bytes": 270092
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\analysis\\__pycache__",
+      "file_count": 9,
+      "bytes": 179696
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\notify\\__pycache__",
+      "file_count": 3,
+      "bytes": 64295
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\pipeline\\__pycache__",
+      "file_count": 34,
+      "bytes": 1333961
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\chan_core\\ZS\\__pycache__",
+      "file_count": 12,
+      "bytes": 141277
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\chan_core\\Common\\__pycache__",
+      "file_count": 6,
+      "bytes": 18924
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\chan_core\\ChanModel\\__pycache__",
+      "file_count": 1,
+      "bytes": 1615
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\chan_core\\Seg\\__pycache__",
+      "file_count": 7,
+      "bytes": 48297
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\chan_core\\Bi\\__pycache__",
+      "file_count": 5,
+      "bytes": 40818
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\chan_core\\BuySellPoint\\__pycache__",
+      "file_count": 4,
+      "bytes": 34811
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\signals\\indicators\\__pycache__",
+      "file_count": 2,
+      "bytes": 4304
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\chan_core\\KLine\\__pycache__",
+      "file_count": 5,
+      "bytes": 33099
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\signals\\rules\\__pycache__",
+      "file_count": 3,
+      "bytes": 2295
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\chan_core\\Combiner\\__pycache__",
+      "file_count": 3,
+      "bytes": 14269
+    },
+    {
+      "type": "directory",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\chan_core\\Math\\__pycache__",
+      "file_count": 8,
+      "bytes": 34895
+    },
+    {
+      "type": "file",
+      "path": ".codex_metaeditor_compile.log",
+      "file_count": 1,
+      "bytes": 3300
+    },
+    {
+      "type": "file",
+      "path": ".codex_sidepath_l0l4_compile.log",
+      "file_count": 1,
+      "bytes": 3198
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\eurusd_l0_confirmed_l1_segments_latest_500.html",
+      "file_count": 1,
+      "bytes": 86744
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\eurusd_l0_confirmed_l1_segments_latest_500.json",
+      "file_count": 1,
+      "bytes": 4034199
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\eurusd_l0_final_walk_fallback_audit_latest_500.html",
+      "file_count": 1,
+      "bytes": 71286
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\eurusd_l0_final_walk_fallback_audit_latest_500.json",
+      "file_count": 1,
+      "bytes": 437445
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\eurusd_l0_final_walk_fallback_repaired_latest_500.html",
+      "file_count": 1,
+      "bytes": 68230
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\eurusd_l0_final_walk_fallback_repaired_latest_500.json",
+      "file_count": 1,
+      "bytes": 858829
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\eurusd_l0_same_level_walks_latest_500.html",
+      "file_count": 1,
+      "bytes": 78034
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\eurusd_l0_same_level_walks_residual_audit_latest_500.html",
+      "file_count": 1,
+      "bytes": 75521
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\eurusd_l0_to_l4_recursive_full.html",
+      "file_count": 1,
+      "bytes": 808774
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\eurusd_l0_to_l4_recursive_full.json",
+      "file_count": 1,
+      "bytes": 60831937
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\eurusd_l0_to_l4_recursive_latest_rules_500.html",
+      "file_count": 1,
+      "bytes": 89085
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\eurusd_l0_to_l4_recursive_latest_rules_500.json",
+      "file_count": 1,
+      "bytes": 6484822
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\eurusd_recursive_l0_to_l4_full.stderr.log",
+      "file_count": 1,
+      "bytes": 0
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\eurusd_recursive_l0_to_l4_full.stdout.log",
+      "file_count": 1,
+      "bytes": 296
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_center_dd_gg_movement_trends_500.html",
+      "file_count": 1,
+      "bytes": 61576
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_center_dd_gg_movement_trends_500.json",
+      "file_count": 1,
+      "bytes": 334607
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_center_interval_normalized_extreme_trends_500.html",
+      "file_count": 1,
+      "bytes": 62445
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_center_interval_normalized_extreme_trends_500.json",
+      "file_count": 1,
+      "bytes": 338770
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_center_trends_200_boundary.html",
+      "file_count": 1,
+      "bytes": 50552
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_center_trends_200_entry_exit.html",
+      "file_count": 1,
+      "bytes": 50822
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_center_trends_200_refined.html",
+      "file_count": 1,
+      "bytes": 51135
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_center_trends_200_refined_mobile.png",
+      "file_count": 1,
+      "bytes": 155055
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_center_trends_200_refined_mobile_cn.png",
+      "file_count": 1,
+      "bytes": 168986
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_center_trends_200_with_candidate_l1.json",
+      "file_count": 1,
+      "bytes": 138210
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_center_zd_zg_movement_trends_500.html",
+      "file_count": 1,
+      "bytes": 66672
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_center_zd_zg_movement_trends_500.json",
+      "file_count": 1,
+      "bytes": 378670
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_clean_raw_segments_p12_p14_225_285.html",
+      "file_count": 1,
+      "bytes": 15877
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_clean_raw_segments_p12_p14_225_285.svg",
+      "file_count": 1,
+      "bytes": 15641
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_clean_raw_segments_p22_p24_375_430.html",
+      "file_count": 1,
+      "bytes": 10524
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_clean_raw_segments_p22_p24_375_430.svg",
+      "file_count": 1,
+      "bytes": 10290
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_complex_parents_main_flow_l0_to_l1_batch.html",
+      "file_count": 1,
+      "bytes": 3355
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_complex_parents_main_flow_l0_to_l1_batch.json",
+      "file_count": 1,
+      "bytes": 2492857
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_complex_parents_main_flow_l0_to_l1_chart.html",
+      "file_count": 1,
+      "bytes": 74152
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_final_walk_fallback_audit_500.html",
+      "file_count": 1,
+      "bytes": 69408
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_final_walk_fallback_audit_500.json",
+      "file_count": 1,
+      "bytes": 439010
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_final_walk_fallback_repaired_500.html",
+      "file_count": 1,
+      "bytes": 66748
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_final_walk_fallback_repaired_500.json",
+      "file_count": 1,
+      "bytes": 842805
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_four_center_dedup_containment_midpoint_trends_500.html",
+      "file_count": 1,
+      "bytes": 97672
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_four_center_deduplicated_midpoint_trends_500.html",
+      "file_count": 1,
+      "bytes": 126531
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_four_center_deduplicated_midpoint_trends_500.json",
+      "file_count": 1,
+      "bytes": 367243
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_four_center_extreme_boundary_trends_500.html",
+      "file_count": 1,
+      "bytes": 90980
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_four_center_extreme_boundary_trends_500.json",
+      "file_count": 1,
+      "bytes": 342033
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_four_center_midpoint_trends_500.html",
+      "file_count": 1,
+      "bytes": 97934
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_four_center_midpoint_trends_500.json",
+      "file_count": 1,
+      "bytes": 443895
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_four_center_normalized_extreme_trends_500.html",
+      "file_count": 1,
+      "bytes": 101223
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_four_center_overlap_merged_extreme_trends_500.html",
+      "file_count": 1,
+      "bytes": 82017
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_four_center_overlap_merged_extreme_trends_500.json",
+      "file_count": 1,
+      "bytes": 284353
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_frozen_parent_main_complex_flow_500.html",
+      "file_count": 1,
+      "bytes": 61838
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_frozen_parent_main_complex_flow_500.json",
+      "file_count": 1,
+      "bytes": 1006976
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_frozen_preliminary_complexity_analysis_500.html",
+      "file_count": 1,
+      "bytes": 62298
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_frozen_preliminary_complexity_analysis_500.json",
+      "file_count": 1,
+      "bytes": 319811
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_frozen_preliminary_full_main_flow_500.html",
+      "file_count": 1,
+      "bytes": 50684
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_frozen_preliminary_full_main_flow_500.json",
+      "file_count": 1,
+      "bytes": 1001355
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_frozen_preliminary_monotonic_full_main_flow_500.html",
+      "file_count": 1,
+      "bytes": 50684
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_frozen_preliminary_monotonic_full_main_flow_500.json",
+      "file_count": 1,
+      "bytes": 2437340
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_frozen_preliminary_overlap_complex_stage2_500.html",
+      "file_count": 1,
+      "bytes": 51150
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_frozen_preliminary_overlap_complex_stage2_500.json",
+      "file_count": 1,
+      "bytes": 345690
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_manual_redraw_raw_segments_0_75.html",
+      "file_count": 1,
+      "bytes": 11244
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_manual_redraw_raw_segments_0_75.svg",
+      "file_count": 1,
+      "bytes": 11024
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_manual_target_overlay_p12_p14_225_285.html",
+      "file_count": 1,
+      "bytes": 13813
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_manual_target_overlay_p12_p14_225_285_v2.html",
+      "file_count": 1,
+      "bytes": 13816
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_manual_target_overlay_p22_p24_375_430.html",
+      "file_count": 1,
+      "bytes": 12370
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_manual_target_overlay_p22_p24_375_430.json",
+      "file_count": 1,
+      "bytes": 4419
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_middle_failure_cases_explained_500.png",
+      "file_count": 1,
+      "bytes": 509485
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_overlap_center_breakpoints_500.html",
+      "file_count": 1,
+      "bytes": 73332
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_overlap_center_breakpoints_500.json",
+      "file_count": 1,
+      "bytes": 7402
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_parent_trends_and_segments_500.html",
+      "file_count": 1,
+      "bytes": 51641
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_partition_walks_200.json",
+      "file_count": 1,
+      "bytes": 199510
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_partition_walks_200_mobile_cn.png",
+      "file_count": 1,
+      "bytes": 169205
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_partition_walks_extreme_splits_200.json",
+      "file_count": 1,
+      "bytes": 200606
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_partition_walks_extreme_splits_200_mobile_cn.png",
+      "file_count": 1,
+      "bytes": 165656
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_partition_walks_extreme_splits_500.json",
+      "file_count": 1,
+      "bytes": 437351
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_partition_walks_extreme_splits_500_sloped.html",
+      "file_count": 1,
+      "bytes": 105641
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_partition_walks_extreme_splits_500_sloped_mobile_cn.png",
+      "file_count": 1,
+      "bytes": 510719
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_preliminary_trend_internal_center_shapes_500.html",
+      "file_count": 1,
+      "bytes": 71906
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_preliminary_trend_internal_center_shapes_500.json",
+      "file_count": 1,
+      "bytes": 428077
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_preliminary_trend_internal_centers_500.html",
+      "file_count": 1,
+      "bytes": 66555
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_preliminary_trend_internal_centers_500.json",
+      "file_count": 1,
+      "bytes": 395633
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_raw_four_segment_centers_500.html",
+      "file_count": 1,
+      "bytes": 187193
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_raw_four_segment_centers_500.json",
+      "file_count": 1,
+      "bytes": 374037
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_raw_four_segment_centers_with_third_bsps_500.html",
+      "file_count": 1,
+      "bytes": 127070
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_raw_four_segment_centers_with_third_bsps_500.json",
+      "file_count": 1,
+      "bytes": 428298
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_raw_three_segment_centers_500.html",
+      "file_count": 1,
+      "bytes": 206650
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_raw_three_segment_centers_500.json",
+      "file_count": 1,
+      "bytes": 396238
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_raw_uncut_for_manual_redraw_0_75.html",
+      "file_count": 1,
+      "bytes": 19349
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_raw_uncut_for_manual_redraw_0_75.svg",
+      "file_count": 1,
+      "bytes": 19106
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_same_level_full_input_validation.stderr.log",
+      "file_count": 1,
+      "bytes": 0
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_same_level_full_input_validation.stdout.log",
+      "file_count": 1,
+      "bytes": 300
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_same_level_walks_residual_audit_500.html",
+      "file_count": 1,
+      "bytes": 71823
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_stage3_pending_ggdd_parent_split_full_view_clean_500.html",
+      "file_count": 1,
+      "bytes": 79003
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_stage5_focus_p22_p24_375_430.html",
+      "file_count": 1,
+      "bytes": 10916
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_stage5_focus_p22_p24_375_430.json",
+      "file_count": 1,
+      "bytes": 5659
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_stateful_center_preliminary_trends_500.html",
+      "file_count": 1,
+      "bytes": 51870
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_stateful_non_overlapping_centers_500.html",
+      "file_count": 1,
+      "bytes": 50391
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_stateful_non_overlapping_centers_500.json",
+      "file_count": 1,
+      "bytes": 232203
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_stateful_preliminary_baseline_v1.json",
+      "file_count": 1,
+      "bytes": 1919
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_T2_main_flow_l0_to_l1_compare.html",
+      "file_count": 1,
+      "bytes": 15629
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_T2_main_flow_l0_to_l1_compare.json",
+      "file_count": 1,
+      "bytes": 467980
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_to_l4_recursive_latest_rules_500.html",
+      "file_count": 1,
+      "bytes": 84399
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_to_l4_recursive_latest_rules_500.json",
+      "file_count": 1,
+      "bytes": 6271568
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_to_l4_recursive_stable_500.html",
+      "file_count": 1,
+      "bytes": 84399
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_to_l4_recursive_stable_500.json",
+      "file_count": 1,
+      "bytes": 6271568
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_trends_only_200_mobile_cn.png",
+      "file_count": 1,
+      "bytes": 161705
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_trends_step3_state_machine_200.json",
+      "file_count": 1,
+      "bytes": 167472
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_trends_step3_state_machine_200_mobile_cn.png",
+      "file_count": 1,
+      "bytes": 191854
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\l0_upgraded_center_parent_trends_500.html",
+      "file_count": 1,
+      "bytes": 67685
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\nzdusd_l0_confirmed_l1_segments_direct_500.html",
+      "file_count": 1,
+      "bytes": 87358
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\nzdusd_l0_confirmed_l1_segments_direct_500.json",
+      "file_count": 1,
+      "bytes": 4427645
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\nzdusd_l0_direct_500_segments.json",
+      "file_count": 1,
+      "bytes": 100815
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\nzdusd_l0_same_level_walks_direct_500.html",
+      "file_count": 1,
+      "bytes": 78276
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\nzdusd_l0_same_level_walks_direct_500.json",
+      "file_count": 1,
+      "bytes": 4427645
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\same_level_recursive_full_input_validation.stderr.log",
+      "file_count": 1,
+      "bytes": 0
+    },
+    {
+      "type": "file",
+      "path": "artifacts\\l0_trend_visualization\\same_level_recursive_full_input_validation.stdout.log",
+      "file_count": 1,
+      "bytes": 322
+    },
+    {
+      "type": "file",
+      "path": "compile_DrawChanLinesv1_v2.log",
+      "file_count": 1,
+      "bytes": 3190
+    },
+    {
+      "type": "file",
+      "path": "rust_core\\artifacts\\mt5_sync\\纳斯达克100_KL_TYPE_K_1M\\纳斯达克100_KL_TYPE_K_1M_combined_klines.json.26504.1780975826203083500.tmp",
+      "file_count": 1,
+      "bytes": 59678846
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\artifacts\\logs\\mt5_contract_validate_all_latest.log",
+      "file_count": 1,
+      "bytes": 2925
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\artifacts\\logs\\mt5_sync_all_20260528_201809.err.log",
+      "file_count": 1,
+      "bytes": 0
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\artifacts\\logs\\mt5_sync_all_20260528_201809.out.log",
+      "file_count": 1,
+      "bytes": 4271581
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\artifacts\\mq5_compile\\ChanAutoTraderEA.mq5.log",
+      "file_count": 1,
+      "bytes": 6746
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\artifacts\\mq5_compile\\DrawChanCenters.mq5.log",
+      "file_count": 1,
+      "bytes": 3642
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\artifacts\\mq5_compile\\DrawChanCentersOnly_v1.mq5.log",
+      "file_count": 1,
+      "bytes": 3682
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\artifacts\\mq5_compile\\DrawChanLinesv1.mq5.log",
+      "file_count": 1,
+      "bytes": 3300
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\artifacts\\mq5_compile\\DrawChanLinesv1_v2.mq5.log",
+      "file_count": 1,
+      "bytes": 3190
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\artifacts\\mq5_compile\\DrawChanSegments.mq5.log",
+      "file_count": 1,
+      "bytes": 3648
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\artifacts\\mq5_compile\\DrawChanSidepathCentersL0L4.mq5.log",
+      "file_count": 1,
+      "bytes": 3712
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\artifacts\\mq5_compile\\DrawChanSidepathL0L4.mq5.log",
+      "file_count": 1,
+      "bytes": 3198
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\artifacts\\mq5_compile\\DrawChanSignals.mq5.log",
+      "file_count": 1,
+      "bytes": 3640
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\artifacts\\mt5_install_compile\\ChanAutoTraderEA.mq5.log",
+      "file_count": 1,
+      "bytes": 6860
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\ChanAutoTraderEA_compile.log",
+      "file_count": 1,
+      "bytes": 6746
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\DrawChanBspSignals_compile.log",
+      "file_count": 1,
+      "bytes": 3660
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\DrawChanCenters_compile.log",
+      "file_count": 1,
+      "bytes": 3642
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\DrawChanEaSignal_compile.log",
+      "file_count": 1,
+      "bytes": 3648
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\DrawChanLinesv1.log",
+      "file_count": 1,
+      "bytes": 3300
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\DrawChanLinesv1_compile.log",
+      "file_count": 1,
+      "bytes": 3300
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\DrawChanLinesv1_v2_compile.log",
+      "file_count": 1,
+      "bytes": 3322
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\DrawChanLinesv1_v3_compile.log",
+      "file_count": 1,
+      "bytes": 3322
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\DrawChanSegments_compile.log",
+      "file_count": 1,
+      "bytes": 3648
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\pipeline\\l0_movement_classifier.py.bak_before_1seg_rebalance_20260709",
+      "file_count": 1,
+      "bytes": 392259
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\pipeline\\l0_movement_classifier.py.bak_before_forward_endpoint_exception_patch_20260710",
+      "file_count": 1,
+      "bytes": 431945
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\pipeline\\l0_movement_classifier.py.bak_before_strict_real_extreme_adjustment_20260710",
+      "file_count": 1,
+      "bytes": 429353
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\pipeline\\l0_movement_classifier.py.bak_before_terminal_extreme_rebalance_20260709",
+      "file_count": 1,
+      "bytes": 403846
+    },
+    {
+      "type": "file",
+      "path": "ver5_delivery_layer\\delivery\\src\\chan_recursive_engine\\pipeline\\l0_movement_classifier.py.bak_before_unified_final_solver_20260710",
+      "file_count": 1,
+      "bytes": 442904
+    }
+  ]
+}

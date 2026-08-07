@@ -1,0 +1,40 @@
+{
+  "market": "cn_sh_sz",
+  "base_level": "5M",
+  "lookback_days": 183,
+  "data_source": "tdx",
+  "cache_root": "data/a_share/kline_cache",
+  "output_dir": "output/a_share_daily",
+  "rust_bin": "target/release/seg_runner.exe",
+  "rust_timeout_seconds": 300,
+  "bsp_expire_minutes": 1440,
+  "max_workers": 8,
+  "executor": "process",
+  "top_n": 20,
+  "watch_n": 80,
+  "max_retry": 3,
+  "scan_max_attempts": 3,
+  "scan_retry_backoff_seconds": 1.0,
+  "scan_retry_backoff_max_seconds": 30.0,
+  "max_bars": 20000,
+  "min_kline_count": 800,
+  "refresh_overlap_days": 5,
+  "refresh": true,
+  "require_trade_date_match": true,
+  "require_session_close": true,
+  "session_close_min_time": "15:00:00",
+  "bar_time_semantics": "end",
+  "min_success_ratio": 0.95,
+  "max_failure_count": null,
+  "include_sides": [
+    "buy",
+    "sell"
+  ],
+  "telegram": {
+    "enabled": true,
+    "config_path": "config/telegram.local.json",
+    "send_html": false,
+    "send_csv": false,
+    "max_items_per_bucket": 20
+  }
+}

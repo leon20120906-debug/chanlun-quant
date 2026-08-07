@@ -1,0 +1,337 @@
+"""Official-release adapter for validated same-level sidepath bundles."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import shutil
+from pathlib import Path
+from typing import Any, Mapping
+
+from .same_level_sidepath_contracts import (
+    _manifest_revision,
+    validate_l0_to_l4_sidepath_bundle,
+)
+
+
+OFFICIAL_ENGINE = "sidepath_same_level"
+LEVELS = ("L0", "L1", "L2", "L3", "L4")
+
+
+def _sidepath_signal_placeholders() -> dict[str, dict[str, Any]]:
+    """Fallback for the local-only official BSP event audit."""
+    reason = "sidepath_same_level_signal_not_provided"
+    return {
+        "bsp_events": {
+            "schema_version": "chan_bsp_events_v1",
+            "status": "unavailable",
+            "reason": reason,
+            "events": [],
+            "triggered_events": [],
+        },
+    }
+
+
+def _resolve_signal_payloads(
+    signal_payloads: Mapping[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """Merge caller-supplied signal payloads with safe placeholders."""
+    resolved = _sidepath_signal_placeholders()
+    if not isinstance(signal_payloads, Mapping):
+        return resolved
+    for key in ("bsp_events",):
+        value = signal_payloads.get(key)
+        if isinstance(value, Mapping):
+            resolved[key] = dict(value)
+    return resolved
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _revision(value: Any) -> str:
+    return "sha256:" + hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def _json_bytes(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def _cleanup_dir(path: Path) -> None:
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def prepare_official_same_level_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Bind the canonical official-engine identity before downstream consumers run."""
+    prepared = copy.deepcopy(dict(bundle))
+    manifest = dict(prepared.get("manifest") or {})
+    manifest["official_engine"] = OFFICIAL_ENGINE
+    manifest["revision"] = _manifest_revision(
+        {key: value for key, value in manifest.items() if key != "revision"}
+    )
+    prepared["manifest"] = manifest
+
+    generation = dict(prepared.get("mt5_generation") or {})
+    generation["manifest_revision"] = manifest["revision"]
+    generation["revision"] = _revision({key: value for key, value in generation.items() if key != "revision"})
+    prepared["mt5_generation"] = generation
+    return prepared
+
+
+# Kept as a private alias for callers from earlier local revisions.
+_prepare_official_bundle = prepare_official_same_level_bundle
+
+
+def _build_local_payloads(
+    bundle: Mapping[str, Any],
+    *,
+    stub: str,
+    signal_payloads: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, tuple[str, Any]], tuple[str, ...]]:
+    payloads: dict[str, tuple[str, Any]] = {}
+    order: list[str] = []
+    mt5_segments = bundle.get("mt5_segments_by_level") or {}
+    mt5_centers = bundle.get("mt5_centers_by_level") or {}
+    for level in LEVELS:
+        payload = mt5_segments[level]
+        center_payload = mt5_centers[level]
+        for key, filename, value in (
+            (level, f"{stub}_{level}.json", payload),
+            (f"{level}_full", f"{stub}_{level}_full.json", payload),
+            (f"{level}_centers", f"{stub}_{level}_centers.json", center_payload),
+        ):
+            payloads[key] = (filename, value)
+            order.append(key)
+    payloads["combined"] = (f"{stub}_combined.json", mt5_segments["L1"])
+    payloads["combined_full"] = (f"{stub}_combined_full.json", mt5_segments["L1"])
+    payloads["mt5_display"] = (f"{stub}_mt5_display.json", bundle["mt5_combined_display"])
+    payloads["generation"] = (f"{stub}_generation.json", bundle["mt5_generation"])
+    for key, value in _resolve_signal_payloads(signal_payloads).items():
+        payloads[key] = (f"{stub}_{key}.json", value)
+    payloads["manifest"] = (f"{stub}_L0_to_L4_manifest.json", bundle["manifest"])
+    payloads["provenance"] = (
+        f"{stub}_L0_to_L4_provenance.json",
+        {
+            "schema_version": "same_level_sidepath_provenance_v1",
+            "rows": list(bundle.get("provenance") or []),
+        },
+    )
+    payloads["anomalies"] = (
+        f"{stub}_L0_to_L4_anomalies.json",
+        {
+            "schema_version": "same_level_sidepath_anomalies_v1",
+            "rows": list(bundle.get("anomalies") or []),
+        },
+    )
+    payloads["full"] = (f"{stub}_L0_to_L4_full.json", bundle)
+    order.extend(("combined", "combined_full", "mt5_display", "bsp_events", "provenance", "anomalies", "full", "manifest", "generation"))
+    return payloads, tuple(order)
+
+
+def _build_mt5_payloads(
+    bundle: Mapping[str, Any],
+    *,
+    stub: str,
+    signal_payloads: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, tuple[str, Any]], tuple[str, ...]]:
+    payloads: dict[str, tuple[str, Any]] = {}
+    order: list[str] = []
+    mt5_segments = bundle.get("mt5_segments_by_level") or {}
+    mt5_centers = bundle.get("mt5_centers_by_level") or {}
+    for level in LEVELS:
+        payloads[level] = (f"{stub}_{level}.json", mt5_segments[level])
+        payloads[f"{level}_centers"] = (f"{stub}_{level}_centers.json", mt5_centers[level])
+        order.extend((level, f"{level}_centers"))
+    payloads["mt5_display"] = (f"{stub}_mt5_display.json", bundle["mt5_combined_display"])
+    payloads["generation"] = (f"{stub}_generation.json", bundle["mt5_generation"])
+    order.extend(("mt5_display", "generation"))
+    return payloads, tuple(order)
+
+
+def _replace_staged_file(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(source, destination)
+
+
+def _begin_publish_transaction(
+    root: Path,
+    *,
+    stub: str,
+    label: str,
+    payloads: Mapping[str, tuple[str, Any]],
+    order: tuple[str, ...],
+) -> dict[str, Any]:
+    root = Path(root)
+    stage_dir = root / f".{stub}.{label}.stage.{os.getpid()}"
+    rollback_dir = root / f".{stub}.{label}.rollback.{os.getpid()}"
+    _cleanup_dir(stage_dir)
+    _cleanup_dir(rollback_dir)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    for key in order:
+        filename, value = payloads[key]
+        staged = stage_dir / filename
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        staged.write_bytes(_json_bytes(value))
+    return {
+        "root": root,
+        "stage_dir": stage_dir,
+        "rollback_dir": rollback_dir,
+        "payloads": dict(payloads),
+        "order": tuple(order),
+        "committed": [],
+        "published_paths": {},
+    }
+
+
+def _rollback_publish_transaction(transaction: Mapping[str, Any]) -> None:
+    for entry in reversed(list(transaction.get("committed") or [])):
+        destination = Path(entry["destination"])
+        backup = Path(entry["backup"])
+        if bool(entry["existed"]) and backup.exists():
+            os.replace(backup, destination)
+        elif destination.exists():
+            destination.unlink()
+    _cleanup_dir(Path(transaction["stage_dir"]))
+    _cleanup_dir(Path(transaction["rollback_dir"]))
+
+
+def _finalize_publish_transaction(transaction: Mapping[str, Any]) -> None:
+    _cleanup_dir(Path(transaction["stage_dir"]))
+    _cleanup_dir(Path(transaction["rollback_dir"]))
+
+
+def _commit_publish_transaction(transaction: dict[str, Any]) -> dict[str, str]:
+    published_paths: dict[str, str] = {}
+    try:
+        for key in transaction["order"]:
+            filename, _value = transaction["payloads"][key]
+            source = Path(transaction["stage_dir"]) / filename
+            destination = Path(transaction["root"]) / filename
+            backup = Path(transaction["rollback_dir"]) / filename
+            existed = destination.exists()
+            if existed:
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(destination, backup)
+            try:
+                _replace_staged_file(source, destination)
+            except Exception:
+                if existed and backup.exists():
+                    os.replace(backup, destination)
+                raise
+            transaction["committed"].append(
+                {
+                    "destination": str(destination),
+                    "backup": str(backup),
+                    "existed": existed,
+                }
+            )
+            published_paths[key] = str(destination)
+        transaction["published_paths"] = dict(published_paths)
+        _cleanup_dir(Path(transaction["stage_dir"]))
+        return dict(published_paths)
+    except Exception:
+        _rollback_publish_transaction(transaction)
+        raise
+
+
+def publish_official_same_level_bundle(
+    bundle: Mapping[str, Any],
+    *,
+    output_dir: Path,
+    mt5_dir: Path | None,
+    stub: str,
+    signal_payloads: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Publish a validated sidepath bundle under the canonical official filenames.
+
+    Only local ``bsp_events`` are accepted.  BSP/EA publication to MT5 remains
+    intentionally disconnected until the new official BSP system is accepted.
+    """
+
+    prepared_bundle = prepare_official_same_level_bundle(bundle)
+    validation = validate_l0_to_l4_sidepath_bundle(prepared_bundle)
+    errors = list(validation.get("errors") or [])
+    if str((prepared_bundle.get("manifest") or {}).get("official_engine") or "") != OFFICIAL_ENGINE:
+        errors.append(f"manifest official_engine must equal {OFFICIAL_ENGINE}")
+    if errors:
+        validation = {
+            **dict(validation),
+            "passed": False,
+            "error_count": len(errors),
+            "errors": errors,
+        }
+        raise RuntimeError(
+            "official same-level validation failed: "
+            + "; ".join(str(item) for item in errors[:10])
+        )
+
+    output_dir = Path(output_dir)
+    mt5_path = Path(mt5_dir) if mt5_dir is not None else None
+    resolved_signals = _resolve_signal_payloads(signal_payloads)
+    local_payloads, local_order = _build_local_payloads(
+        prepared_bundle,
+        stub=stub,
+        signal_payloads=resolved_signals,
+    )
+    mt5_payloads, mt5_order = _build_mt5_payloads(
+        prepared_bundle,
+        stub=stub,
+        signal_payloads=resolved_signals,
+    )
+    same_root = mt5_path is not None and output_dir.resolve() == mt5_path.resolve()
+
+    local_tx = _begin_publish_transaction(
+        output_dir,
+        stub=stub,
+        label="official_same_level_output",
+        payloads=local_payloads,
+        order=local_order,
+    )
+    mt5_tx = None
+    if mt5_path is not None and not same_root:
+        mt5_tx = _begin_publish_transaction(
+            mt5_path,
+            stub=stub,
+            label="official_same_level_mt5",
+            payloads=mt5_payloads,
+            order=mt5_order,
+        )
+
+    committed: list[dict[str, Any]] = []
+    pending = [local_tx, *( [mt5_tx] if mt5_tx is not None else [] )]
+    try:
+        published_paths = _commit_publish_transaction(local_tx)
+        committed.append(local_tx)
+        if mt5_tx is not None:
+            mt5_published_paths = _commit_publish_transaction(mt5_tx)
+            committed.append(mt5_tx)
+        elif mt5_path is not None:
+            mt5_published_paths = {key: published_paths[key] for key in mt5_order}
+        else:
+            mt5_published_paths = {}
+        for transaction in committed:
+            _finalize_publish_transaction(transaction)
+        return {
+            "status": "published",
+            "official_engine": OFFICIAL_ENGINE,
+            "validation": validation,
+            "manifest_revision": prepared_bundle["manifest"]["revision"],
+            "generation_revision": prepared_bundle["mt5_generation"]["revision"],
+            "published_paths": published_paths,
+            "mt5_published_paths": mt5_published_paths,
+            "signal_payloads": resolved_signals,
+        }
+    except Exception:
+        for transaction in reversed(committed):
+            _rollback_publish_transaction(transaction)
+        for transaction in pending:
+            if transaction not in committed:
+                _finalize_publish_transaction(transaction)
+        raise
+
+
+__all__ = ["prepare_official_same_level_bundle", "publish_official_same_level_bundle"]

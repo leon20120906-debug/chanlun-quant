@@ -1,0 +1,50 @@
+{
+  "schema_version": "a_share_major_indices_daily_config_v1",
+  "market": "cn",
+  "data_source": "tdx",
+  "instrument": "index",
+  "base_level": "1M",
+  "lookback_days": 183,
+  "trading_calendar": "a_share_trading_calendar_2026.json",
+  "calendar_path": "a_share_trading_calendar_2026.json",
+  "rust_bin": "target/release/seg_runner.exe",
+  "cache_root": "../../../var/a_share/major_indices/cache",
+  "runtime_root": "../../../var/a_share/major_indices/runtime",
+  "output_root": "../../../var/a_share/major_indices/output",
+  "state_root": "../../../var/a_share/major_indices/state",
+  "rust_timeout_seconds": 300,
+  "bsp_expire_minutes": 1440,
+  "max_retry": 3,
+  "max_bars": 120000,
+  "min_kline_count": 800,
+  "refresh": true,
+  "bar_time_semantics": "end",
+  "session_close_min_time": "15:00:00",
+  "require_prospective": false,
+  "expected_index_count": 8,
+  "required_success_count": 8,
+  "min_success_ratio": 1.0,
+  "strict_production_gate": true,
+  "success_gate": {
+    "required_count": 8,
+    "minimum_success_count": 8,
+    "minimum_success_ratio": 1.0
+  },
+  "image": {
+    "dpi": 140,
+    "overview_size": [20.0, 10.0],
+    "chart_size": [14.0, 7.0],
+    "font_chinese": "KaiTi",
+    "font_latin": "Times New Roman"
+  },
+  "indices": [
+    {"symbol": "sh.000001", "name": "上证指数", "exchange": "SH", "code": "000001", "instrument": "index"},
+    {"symbol": "sz.399001", "name": "深证成指", "exchange": "SZ", "code": "399001", "instrument": "index"},
+    {"symbol": "sz.399006", "name": "创业板指", "exchange": "SZ", "code": "399006", "instrument": "index"},
+    {"symbol": "sh.000688", "name": "科创50", "exchange": "SH", "code": "000688", "instrument": "index"},
+    {"symbol": "sh.000300", "name": "沪深300", "exchange": "SH", "code": "000300", "instrument": "index"},
+    {"symbol": "sh.000905", "name": "中证500", "exchange": "SH", "code": "000905", "instrument": "index"},
+    {"symbol": "sh.000852", "name": "中证1000", "exchange": "SH", "code": "000852", "instrument": "index"},
+    {"symbol": "sh.000016", "name": "上证50", "exchange": "SH", "code": "000016", "instrument": "index"}
+  ]
+}

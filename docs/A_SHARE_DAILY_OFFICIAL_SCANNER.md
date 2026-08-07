@@ -1,0 +1,125 @@
+# 沪深 A 股每日正式规则扫描
+
+## 入口
+
+```powershell
+python scripts\a_share\run_daily_recommendation.py `
+  --trade-date 2026-07-30 `
+  --no-send
+```
+
+离线复查已有缓存：
+
+```powershell
+python scripts\a_share\run_daily_recommendation.py `
+  --trade-date 2026-05-22 `
+  --no-refresh `
+  --no-send `
+  --limit 10 `
+  --max-workers 2
+```
+
+`--no-refresh` 是严格离线模式；缓存缺失时该股票失败，不会暗中访问网络。
+
+## 唯一分析链
+
+```text
+沪深股票池 / TDX / 本地 K 线缓存
+  → 当前 workspace target/release/seg_runner.exe 生成 L0
+  → build_l0_to_l4_delivery
+  → prepare_official_same_level_bundle
+  → validate_l0_to_l4_sidepath_bundle（失败即该股票失败）
+  → build_sidepath_signal_payloads / chan_bsp
+  → 历史形态事件 / 当下区间套事件 / L0走势成形后的可撤销尾部观察
+```
+
+旧 A 股模块只保留股票池、TDX 和缓存适配。扫描器不调用：
+
+- `a_share.batch_runner`
+- `run_alternating_group_flow_from_l0_segments`
+- `evaluate_buy_points`
+- 旧 A 股评分器
+
+## 交易日与闭合 K 线
+
+- 请求日期必须等于每只股票最新闭合 K 线的日期；否则该股票以
+  `requested_trade_date_not_available` 失败。
+- 周末或节假日不会用上一个交易日的数据伪造当天结果。
+- TDX 5 分钟 K 线按收盘时间戳处理，15:00 后立即包含 15:00 收盘条，不再额外加 5 分钟。
+- 5 分钟默认要求最新数据时间达到 15:00；只有半天或停留在盘中快照的数据以
+  `market_session_not_closed_in_data` 失败。
+- K 线按本地 A 股时间判断闭合，未闭合尾条不进入 Rust、走势或买卖点分析。
+- 股票池目前是沪深市场，不含北交所；报告不再称“全 A”。
+
+## 候选口径
+
+- `historical_morphology_events`：历史一、二、三类形态学买卖点，与当下交易判断物理分离。
+  一类保留目标级别两中枢趋势及严格 MACD 背驰；二类保留一类形态锚点后的第一次
+  同级别回试；三类保留中枢第一次离开后的第一次回抽且不回中枢。三类历史形态都不要求
+  用当下 L0 区间套重新确认，也永不回填为实时信号。
+- `confirmed`：仅来自 official `events` 中满足
+  `TRIGGERED + trigger.status=TRIGGERED + freshness.fresh=true` 的事件；
+  `actionability.status` 只允许 `ACTIVE` 或 `LOCAL_AUDIT_ONLY`。
+- `watch`：仅来自 official `prospective_tail_setups`，且
+  `watch_stage_eligibility.status=READY`。READY 必须由当前 tail 内 official
+  L0 movement center core 证明；单根 L0 线段只能进入 `prewatch_tail_setups`，
+  不得进入日报候选。
+- 当下 `watch/events` 仍必须使用 L1→L0 区间套排查；历史形态事件不得进入
+  这条实时确认链。
+- 当前日快照适配 `1B/2B/3B/1S/2S/3S`、事件 ID、事件 revision、就绪状态、
+  trigger、invalidation 和规则 revision；报告适配层不重新定义买卖点。
+- “结构确认”只接受 `TRIGGERED + trigger.status=TRIGGERED + freshness.fresh=true`；
+  当日历史 `NESTING_CONFIRMED` 不回填为候选。
+- 候选不是自动下单信号。
+
+## 二买 / 二卖历史与当下边界
+
+- 历史 `2B/2S` 可以引用同一正式快照中的历史一类形态锚点，按第一次同级别回试记录为
+  `historical_morphology`；它不要求区间套，且不可执行。
+- 当下 `2B/2S` 仍要求此前真实闭合前缀已经持久化的一类实时锚点，并对当前关键腿完成
+  区间套。单次每日快照不得把历史形态锚点伪装成实时锚点。
+- 因此 coverage 同时声明
+  `historical_second_class_morphology=true` 与
+  `current_second_class_requires_realtime_first_anchor=true`；
+  `current_second_class_once_daily_available=false` 明确表示扫描器没有实时锚点账本输入；
+  `second_class_complete=false` 仅表示单次每日快照不能独立覆盖当下二类实时因果链，
+  不再表示历史二类缺失。
+
+## 覆盖与发布门槛
+
+- 默认要求至少 95% 股票分析成功；低于门槛时状态为 `blocked`，退出非零且禁止发送正常 Telegram。
+- 覆盖门槛通过但仍有少量单股失败时写入 `scan_failures.csv`。
+- 覆盖门槛未通过时不生成或覆盖正式日报，只在运行日志目录写
+  `blocked_scan_diagnostics.json` 和 `latest_error.json`。
+- 有缓存时只重抓最新缓存点前 5 个日历日起的重叠尾部；不再每天对每只股票重拉 183 天全历史。
+- 当前只完成 11 只本地缓存样本与 2 只多进程 smoke，尚未完成 5018 只全市场耗时验收。
+
+## 输出
+
+```text
+output/a_share_daily/<交易日>/
+├─ daily_candidates.json
+├─ daily_candidates.csv
+├─ daily_candidates.html
+├─ scan_summary.json
+├─ scan_results.json
+└─ scan_failures.csv
+```
+
+HTML 中文使用楷体，英文、数字和代码字段使用 Times New Roman。
+
+## 自动运行状态
+
+本机旧计划任务 `ChanPy_CN_Nightly_FullScan` 仍指向已不存在的 ver3 路径。
+本次没有迁移该外部计划任务：先完成 repo 内单票、样本池和全池验收，再单独迁移任务，
+避免把未完成全池验收的新入口直接投入无人值守运行。
+
+## Ver7 production supervisor (2026)
+
+Use `scripts/a_share/run_daily_supervised.py` as the only unattended entrypoint. Production invocations must pass `--production-local` explicitly; the entrypoint does not auto-discover a repository-local overlay. It reads the explicit `config/a_share_trading_calendar_2026.json` whitelist (Asia/Shanghai); `UNKNOWN` is a hard failure and `CLOSED` creates a `SKIPPED` manifest. The child scanner is always invoked with `--no-send` and a unique `--run-id/--runtime-dir`. Telegram delivery belongs to the supervisor and is durable/idempotent.
+
+Each successful run is isolated under `var/a_share/runtime/<YYYY-MM-DD>/<run-id>/` and contains `manifest.json`, `child_manifest.json`, heartbeat/progress, child stdout/stderr, and six reports (`daily_candidates.json`, `.csv`, `.html`, `scan_summary.json`, `scan_results.json`, `scan_failures.csv`). After SHA256 and publish-gate validation, a unique pending pointer is written while the manifest is `COMPLETING`; once the manifest is `SUCCEEDED`, that pending pointer is atomically promoted to canonical `latest_success.json`. Recovery promotes only pending pointers whose referenced manifest is already `SUCCEEDED`. The old same-day latest artifacts are never deleted.
+
+Production report files are written under `var/output/a_share_daily/<YYYY-MM-DD>/<run-id>/`; the run manifest stores their absolute paths and hashes.
+
+The snapshot coverage explicitly reports `causal_observer_capability=disabled` and `current_second_class_publishable=false`; historical 2B/2S morphology must not be described as a live causal signal. Prefix observation is available only through the independent observe-only causal entrypoint.

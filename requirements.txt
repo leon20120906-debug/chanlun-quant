@@ -1,0 +1,11 @@
+# Root install for clone users (Python 3.11+ recommended)
+#   python -m pip install -r requirements.txt
+#   python -m pip install -e delivery/
+
+-e ./delivery
+
+# Test / tooling
+pytest>=8.0
+
+# Optional: only needed for A-share TDX / Baostock paths already in package deps
+# MetaTrader5 is Windows-only and listed in delivery/pyproject.toml

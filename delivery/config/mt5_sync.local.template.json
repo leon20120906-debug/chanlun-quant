@@ -1,0 +1,18 @@
+{
+  "symbols": ["EURUSD", "XAUUSD"],
+  "base_levels": ["1M"],
+  "start_date": "2025-01-01",
+  "end_date": "",
+  "window_days": 40,
+  "overlap_days": 5,
+  "fetch_chunk_days": 14,
+  "max_depth": 2,
+  "recent_l2_segment_count": 10,
+  "incremental_enabled": true,
+  "max_workers": 2,
+  "run_interval_seconds": 60,
+  "signal_push_enabled": false,
+  "signal_push_config_path": "mt5_signal_push.json",
+  "output_dir": "artifacts/mt5_periodic_sync",
+  "mt5_files_dir": "AUTO"
+}
