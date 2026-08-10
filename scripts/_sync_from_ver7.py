@@ -18,17 +18,17 @@ import hashlib
 import re
 import shutil
 from pathlib import Path
+from typing import Sequence
 
-V7 = Path(r"D:\trading\chan.py_ver7")
-V8 = Path(r"D:\trading\chan.py_ver8")
-
-V7_DEL = next((V7 / "ver5_delivery_layer").glob("chan.py_ver5_release_*"))
-V7_RUST = V7 / "rust_core" / "chan-core-2026-final"
-if not (V7_RUST / "Cargo.toml").is_file():
-    V7_RUST = V7 / "rust_core"
-
-V8_DEL = V8 / "delivery"
-V8_RUST = V8 / "rust_core"
+# Runtime path slots are populated only after explicit CLI validation.  Importing
+# this maintenance module therefore has no filesystem side effects and cannot
+# accidentally resolve a production checkout.
+SOURCE: Path | None = None
+DESTINATION: Path | None = None
+SOURCE_DEL: Path | None = None
+SOURCE_RUST: Path | None = None
+DESTINATION_DEL: Path | None = None
+DESTINATION_RUST: Path | None = None
 
 SKIP_PARTS = {
     "__pycache__",
@@ -95,14 +95,12 @@ def transform_text(text: str) -> str:
         ('"rust_core" / "chan-core-2026-final"', '"rust_core"'),
         ("'rust_core' / 'chan-core-2026-final'", "'rust_core'"),
         ("chan.py_ver5_release_20260511_120936(1)", "delivery"),
-        ("D:\\trading\\chan.py_ver6", "D:\\trading\\chan.py_ver8"),
-        ("D:/trading/chan.py_ver6", "D:/trading/chan.py_ver8"),
-        ("D:\\trading\\chan.py_ver7", "D:\\trading\\chan.py_ver8"),
-        ("D:/trading/chan.py_ver7", "D:/trading/chan.py_ver8"),
     ]
     out = text
     for a, b in pairs:
         out = out.replace(a, b)
+    destination = str(DESTINATION or Path("<destination>"))
+    out = re.sub(r"D:[\\/]+trading[\\/]chan\.py_ver[4567]", destination, out)
     return out
 
 
@@ -271,15 +269,15 @@ def resolve_v8_script_target(name: str, v7_rel: Path) -> Path:
     # a_share / mt5 nested in v7
     parts = v7_rel.parts
     if len(parts) > 1 and parts[0] in {"a_share", "mt5"}:
-        return V8 / "scripts" / v7_rel
+        return DESTINATION / "scripts" / v7_rel
     if name in DOMAIN_BY_NAME:
-        return V8 / "scripts" / DOMAIN_BY_NAME[name] / name
+        return DESTINATION / "scripts" / DOMAIN_BY_NAME[name] / name
     if name == "run_a_share_major_indices_daily_analysis.py":
-        return V8 / "scripts" / "a_share" / name
+        return DESTINATION / "scripts" / "a_share" / name
     if name == "install_windows_tasks.ps1":
-        return V8 / "scripts" / "a_share" / name
+        return DESTINATION / "scripts" / "a_share" / name
     # default: keep under scripts/
-    return V8 / "scripts" / v7_rel
+    return DESTINATION / "scripts" / v7_rel
 
 
 def write_import_shim(shim_path: Path, domain: str, name: str) -> None:
@@ -313,7 +311,7 @@ if __name__ == "__main__":
 
 
 def sync_repo_scripts() -> None:
-    src_root = V7 / "scripts"
+    src_root = SOURCE / "scripts"
     print("\n== scripts ==")
     for src in src_root.rglob("*"):
         if not src.is_file() or should_skip(src):
@@ -361,17 +359,17 @@ def sync_repo_scripts() -> None:
             dst.write_text(text, encoding="utf-8", newline="\n")
             if dst.parent.name in {"sidepath", "audit", "a_share", "mt5"}:
                 ensure_bootstrap(dst)
-            print(f"  {status:7} scripts/{dst.relative_to(V8 / 'scripts')}")
+            print(f"  {status:7} scripts/{dst.relative_to(DESTINATION / 'scripts')}")
             # refresh shim at scripts/<name> if domain-mapped
             if name in DOMAIN_BY_NAME or name == "run_a_share_major_indices_daily_analysis.py":
                 domain = DOMAIN_BY_NAME.get(name, "a_share")
-                shim = V8 / "scripts" / name
+                shim = DESTINATION / "scripts" / name
                 write_import_shim(shim, domain, name)
                 print(f"  shim    scripts/{name}")
 
 
 def fix_delivery_tests() -> None:
-    tests = V8_DEL / "tests"
+    tests = DESTINATION_DEL / "tests"
     if not tests.is_dir():
         return
     print("\n== fix delivery/tests path depths ==")
@@ -407,7 +405,7 @@ def fix_delivery_mql_scripts() -> None:
         "scripts/setup_new_machine.py",
         "scripts/compile_mt5_artifacts.py",
     ):
-        p = V8_DEL / rel
+        p = DESTINATION_DEL / rel
         if not p.is_file():
             continue
         text = p.read_text(encoding="utf-8")
@@ -435,7 +433,7 @@ def fix_delivery_mql_scripts() -> None:
 
 
 def patch_higher_level() -> None:
-    p = V8_RUST / "src" / "mt5_sync_support" / "higher_level.py"
+    p = DESTINATION_RUST / "src" / "mt5_sync_support" / "higher_level.py"
     if not p.is_file():
         return
     text = p.read_text(encoding="utf-8")
@@ -531,61 +529,61 @@ def _resolve_ver5_src(repo_root: Path) -> Path:
 
 def sync_mql() -> None:
     print("\n== mql ==")
-    mql_dst = V8_DEL / "mql"
+    mql_dst = DESTINATION_DEL / "mql"
     mql_dst.mkdir(parents=True, exist_ok=True)
-    for src in V7_DEL.iterdir():
+    for src in SOURCE_DEL.iterdir():
         if src.is_file() and src.suffix.lower() in {".mq5", ".ex5", ".mqh"}:
             status = copy_file(src, mql_dst / src.name, text_transform=src.suffix.lower() != ".ex5")
             if status in {"new", "updated"}:
                 print(f"  {status:7} mql/{src.name}")
 
 
-def main() -> None:
-    print(f"V7_DEL={V7_DEL}")
-    print(f"V7_RUST={V7_RUST}")
-    print(f"V8_DEL={V8_DEL}")
-    print(f"V8_RUST={V8_RUST}")
+def run_confirmed_sync() -> None:
+    print(f"SOURCE_DEL={SOURCE_DEL}")
+    print(f"SOURCE_RUST={SOURCE_RUST}")
+    print(f"DESTINATION_DEL={DESTINATION_DEL}")
+    print(f"DESTINATION_RUST={DESTINATION_RUST}")
 
     print("\n== delivery/src ==")
-    sync_tree(V7_DEL / "src", V8_DEL / "src", rel_prefix="delivery/src/")
+    sync_tree(SOURCE_DEL / "src", DESTINATION_DEL / "src", rel_prefix="delivery/src/")
 
     print("\n== delivery/tests ==")
-    sync_tree(V7_DEL / "tests", V8_DEL / "tests", rel_prefix="delivery/tests/")
+    sync_tree(SOURCE_DEL / "tests", DESTINATION_DEL / "tests", rel_prefix="delivery/tests/")
     fix_delivery_tests()
 
     print("\n== delivery/scripts ==")
-    sync_tree(V7_DEL / "scripts", V8_DEL / "scripts", rel_prefix="delivery/scripts/")
+    sync_tree(SOURCE_DEL / "scripts", DESTINATION_DEL / "scripts", rel_prefix="delivery/scripts/")
     fix_delivery_mql_scripts()
 
     print("\n== delivery/config (no *.local.json) ==")
-    for src in (V7_DEL / "config").glob("*"):
+    for src in (SOURCE_DEL / "config").glob("*"):
         if not src.is_file():
             continue
         if src.name.endswith(".local.json"):
             print(f"  skip local {src.name}")
             continue
-        status = copy_file(src, V8_DEL / "config" / src.name)
+        status = copy_file(src, DESTINATION_DEL / "config" / src.name)
         if status in {"new", "updated"}:
             print(f"  {status:7} delivery/config/{src.name}")
 
     sync_mql()
 
     print("\n== rust_core/src ==")
-    sync_tree(V7_RUST / "src", V8_RUST / "src", rel_prefix="rust_core/src/")
+    sync_tree(SOURCE_RUST / "src", DESTINATION_RUST / "src", rel_prefix="rust_core/src/")
     patch_higher_level()
 
     print("\n== rust_core/crates ==")
-    sync_tree(V7_RUST / "crates", V8_RUST / "crates", rel_prefix="rust_core/crates/")
+    sync_tree(SOURCE_RUST / "crates", DESTINATION_RUST / "crates", rel_prefix="rust_core/crates/")
 
     print("\n== rust_core/tests ==")
-    sync_tree(V7_RUST / "tests", V8_RUST / "tests", rel_prefix="rust_core/tests/")
+    sync_tree(SOURCE_RUST / "tests", DESTINATION_RUST / "tests", rel_prefix="rust_core/tests/")
 
     print("\n== rust_core/scripts ==")
-    if (V7_RUST / "scripts").is_dir():
-        sync_tree(V7_RUST / "scripts", V8_RUST / "scripts", rel_prefix="rust_core/scripts/")
+    if (SOURCE_RUST / "scripts").is_dir():
+        sync_tree(SOURCE_RUST / "scripts", DESTINATION_RUST / "scripts", rel_prefix="rust_core/scripts/")
 
     print("\n== rust_core/config (no local) ==")
-    for src in (V7_RUST / "config").glob("*"):
+    for src in (SOURCE_RUST / "config").glob("*"):
         if not src.is_file():
             continue
         if ".local." in src.name and not src.name.endswith(".template.json"):
@@ -596,43 +594,43 @@ def main() -> None:
         if src.name.endswith(".local.json") and "template" not in src.name:
             print(f"  skip local {src.name}")
             continue
-        status = copy_file(src, V8_RUST / "config" / src.name)
+        status = copy_file(src, DESTINATION_RUST / "config" / src.name)
         if status in {"new", "updated"}:
             print(f"  {status:7} rust_core/config/{src.name}")
 
     # top-level rust files of interest
     for name in ("Cargo.toml", "Cargo.lock", "full_sync.py", "sync_1min.py", "test_sync.py"):
-        src = V7_RUST / name
+        src = SOURCE_RUST / name
         if src.is_file():
-            status = copy_file(src, V8_RUST / name)
+            status = copy_file(src, DESTINATION_RUST / name)
             if status in {"new", "updated"}:
                 print(f"  {status:7} rust_core/{name}")
 
     print("\n== repo tests ==")
-    sync_tree(V7 / "tests", V8 / "tests", rel_prefix="tests/")
+    sync_tree(SOURCE / "tests", DESTINATION / "tests", rel_prefix="tests/")
 
     print("\n== repo tools ==")
-    sync_tree(V7 / "tools", V8 / "tools", rel_prefix="tools/")
+    sync_tree(SOURCE / "tools", DESTINATION / "tools", rel_prefix="tools/")
 
     print("\n== repo docs (skip ver8-authored) ==")
     keep = {"ARCHITECTURE_BOUNDARIES.md", "QUICKSTART.md"}
-    for src in (V7 / "docs").glob("*"):
+    for src in (SOURCE / "docs").glob("*"):
         if not src.is_file():
             continue
         if src.name in keep:
             print(f"  keep ver8 {src.name}")
             continue
-        status = copy_file(src, V8 / "docs" / src.name)
+        status = copy_file(src, DESTINATION / "docs" / src.name)
         if status in {"new", "updated"}:
             print(f"  {status:7} docs/{src.name}")
 
     # pytest.ini from v7 needs path rewrite — already transform_text
     for name in ("pytest.ini",):
-        src = V7 / name
+        src = SOURCE / name
         if src.is_file():
-            status = copy_file(src, V8 / name)
+            status = copy_file(src, DESTINATION / name)
             # force ver8 pythonpath
-            text = (V8 / name).read_text(encoding="utf-8")
+            text = (DESTINATION / name).read_text(encoding="utf-8")
             text = re.sub(
                 r"pythonpath\s*=\s*\n(?:[ \t]+.+\n)+",
                 "pythonpath =\n"
@@ -641,7 +639,7 @@ def main() -> None:
                 "    scripts\n",
                 text,
             )
-            (V8 / name).write_text(text, encoding="utf-8", newline="\n")
+            (DESTINATION / name).write_text(text, encoding="utf-8", newline="\n")
             print(f"  ensured pytest.ini pythonpath ({status})")
 
     sync_repo_scripts()
@@ -650,5 +648,102 @@ def main() -> None:
     print("\n== done (README/CONTRIBUTING/LICENSE left as ver8 public docs) ==")
 
 
+
+def _checkout_root() -> Path:
+    """Return the checkout containing this script, never a caller default."""
+
+    return Path(__file__).resolve().parents[1]
+
+
+def _git_worktree_is_clean(checkout: Path) -> bool:
+    import subprocess
+
+    result = subprocess.run(
+        ["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=all"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"unable to inspect destination git worktree (exit {result.returncode})"
+        )
+    return not result.stdout.strip()
+
+
+def _validate_maintenance_request(
+    source: Path, destination: Path, *, checkout_root: Path | None = None
+) -> tuple[Path, Path, Path, Path]:
+    source = Path(source).expanduser().resolve()
+    destination = Path(destination).expanduser().resolve()
+    checkout = (checkout_root or _checkout_root()).expanduser().resolve()
+    if source == destination:
+        raise ValueError("source and destination must be different")
+    if destination != checkout:
+        raise ValueError("destination must be this script's current checkout")
+    if not source.is_dir():
+        raise ValueError(f"source directory does not exist: {source}")
+    if not destination.is_dir():
+        raise ValueError(f"destination directory does not exist: {destination}")
+    if not _git_worktree_is_clean(destination):
+        raise ValueError("destination git worktree must be clean")
+    delivery_candidates = sorted(
+        (source / "ver5_delivery_layer").glob("chan.py_ver5_release_*")
+    )
+    source_delivery = next((path for path in delivery_candidates if path.is_dir()), None)
+    if source_delivery is None and (source / "delivery" / "src").is_dir():
+        source_delivery = source / "delivery"
+    if source_delivery is None:
+        raise ValueError("source must contain ver5_delivery_layer release or delivery/src")
+    source_rust = source / "rust_core" / "chan-core-2026-final"
+    if not (source_rust / "Cargo.toml").is_file():
+        source_rust = source / "rust_core"
+    if not source_rust.is_dir():
+        raise ValueError("source must contain rust_core")
+    return source, destination, source_delivery, source_rust
+
+
+def configure_paths(source: Path, destination: Path, *, checkout_root: Path | None = None) -> None:
+    """Install validated runtime paths for the confirmed maintenance pass."""
+
+    global SOURCE, DESTINATION, SOURCE_DEL, SOURCE_RUST, DESTINATION_DEL, DESTINATION_RUST
+    SOURCE, DESTINATION, SOURCE_DEL, SOURCE_RUST = _validate_maintenance_request(
+        source, destination, checkout_root=checkout_root
+    )
+    DESTINATION_DEL = DESTINATION / "delivery"
+    DESTINATION_RUST = DESTINATION / "rust_core"
+
+
+def _build_parser():
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Explicitly supervised V7-to-V8 maintenance migration (dry-run by default)."
+    )
+    parser.add_argument("--source", required=True, help="source checkout to read")
+    parser.add_argument("--destination", required=True, help="this script's current checkout")
+    parser.add_argument(
+        "--confirm-maintenance",
+        action="store_true",
+        help="allow writes after all fail-closed checks pass",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    try:
+        configure_paths(Path(args.source), Path(args.destination))
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"maintenance refused: {exc}")
+        return 2
+    confirm_maintenance = bool(args.confirm_maintenance)
+    if not confirm_maintenance:
+        print("dry-run: validation passed; no files written (use --confirm-maintenance to write)")
+        return 0
+    run_confirmed_sync()
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

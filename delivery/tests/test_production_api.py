@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -56,3 +57,132 @@ def test_validated_contract_proof_detects_nested_publication_mutations() -> None
         assert proof.matches(bundle)
         mutate(bundle)
         assert proof.matches(bundle) is False
+
+
+
+def _test_revision(label: str) -> str:
+    return "sha256:" + hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+
+def _write_minimal_sidepath_mt5_files(root: Path) -> None:
+    levels = ("L0", "L1", "L2", "L3", "L4")
+    segment_revisions = {level: _test_revision(f"segment-{level}") for level in levels}
+    center_revisions = {level: _test_revision(f"center-{level}") for level in levels}
+    segment_rows = {
+        level: [
+            {
+                "t1": "2025.01.01 00:00:00",
+                "p1": 1.0,
+                "t2": "2025.01.01 00:01:00",
+                "p2": 1.1,
+                "is_sure": True,
+            }
+        ]
+        for level in levels
+    }
+    center_rows = {
+        level: [
+            {
+                "level": level,
+                "start_time": "2025.01.01 00:00:00",
+                "end_time": "2025.01.01 00:01:00",
+                "zd": 1.0,
+                "zg": 1.1,
+                "is_sure": True,
+                "is_live_tail": False,
+                "segment_count": 1,
+            }
+        ]
+        for level in levels
+    }
+    for level in levels:
+        (root / f"X_{level}.json").write_text(
+            json.dumps(
+                {
+                    "revision": segment_revisions[level],
+                    "combined_date": "2025-01-01T00:01:00",
+                    "segment_count": 1,
+                    "segments": segment_rows[level],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (root / f"X_{level}_centers.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "mt5_centers_v1",
+                    "revision": center_revisions[level],
+                    "generated_at": "2025.01.01 00:01:00",
+                    "symbol": "X",
+                    "base_level": "1M",
+                    "level": level,
+                    "center_count": 1,
+                    "centers": center_rows[level],
+                }
+            ),
+            encoding="utf-8",
+        )
+    display = {
+        "schema_version": "mt5_sidepath_display_v1",
+        "generated_at": "2025.01.01 00:01:00",
+        "symbol": "X",
+        "base_level": "1M",
+        "segments": segment_rows,
+        "centers": center_rows,
+        "watch_centers": {level: [] for level in levels},
+    }
+    display["revision"] = _test_revision("display")
+    (root / "X_mt5_display.json").write_text(json.dumps(display), encoding="utf-8")
+    generation = {
+        "schema_version": "sidepath_mt5_generation_v1",
+        "symbol": "X",
+        "base_level": "1M",
+        "manifest_revision": _test_revision("manifest"),
+        "segment_level_revisions": segment_revisions,
+        "center_level_revisions": center_revisions,
+        "combined_display_revision": display["revision"],
+    }
+    generation["revision"] = _test_revision("generation")
+    (root / "X_generation.json").write_text(json.dumps(generation), encoding="utf-8")
+
+
+def test_sidepath_validator_rejects_malformed_twelve_file_payloads(tmp_path: Path) -> None:
+    from chan_recursive_engine.production_api import validate_mt5_output_contract
+
+    _write_minimal_sidepath_mt5_files(tmp_path)
+    errors, _summary = validate_mt5_output_contract(tmp_path, ["X"], profile="sidepath")
+    assert errors == []
+
+    mutations = (
+        lambda: (tmp_path / "X_L0.json").write_text(
+            json.dumps(
+                {
+                    "revision": _test_revision("segment-L0"),
+                    "combined_date": "2025-01-01T00:01:00",
+                    "segment_count": 1,
+                    "segments": [{}],
+                }
+            ),
+            encoding="utf-8",
+        ),
+        lambda: (tmp_path / "X_L0_centers.json").write_text(
+            json.dumps(
+                {
+                    "revision": _test_revision("center-L0"),
+                    "level": "L0",
+                    "center_count": 0,
+                    "centers": [],
+                }
+            ),
+            encoding="utf-8",
+        ),
+        lambda: (tmp_path / "X_generation.json").write_text("{}", encoding="utf-8"),
+        lambda: (tmp_path / "X_mt5_display.json").write_text("{}", encoding="utf-8"),
+    )
+    for mutate in mutations:
+        _write_minimal_sidepath_mt5_files(tmp_path)
+        mutate()
+        errors, _summary = validate_mt5_output_contract(
+            tmp_path, ["X"], profile="sidepath"
+        )
+        assert errors, "malformed sidepath 12-file payload unexpectedly passed"

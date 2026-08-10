@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -206,6 +208,219 @@ def expected_mt5_output_files(
     raise ValueError("profile must be one of sidepath, legacy, shadow")
 
 
+_SIDE_PATH_LEVELS = ("L0", "L1", "L2", "L3", "L4")
+_SIDE_PATH_REVISION_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _is_revision(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SIDE_PATH_REVISION_RE.fullmatch(value))
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _load_json_object(path: Path, label: str, errors: list[str]) -> Mapping[str, Any] | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError) as exc:
+        errors.append(f"{label}: invalid JSON ({type(exc).__name__})")
+        return None
+    if not isinstance(payload, Mapping):
+        errors.append(f"{label}: top-level payload must be object")
+        return None
+    return payload
+
+
+def _validate_revision(payload: Mapping[str, Any], label: str, errors: list[str]) -> str | None:
+    revision = payload.get("revision")
+    if not _is_revision(revision):
+        errors.append(f"{label}: revision must be sha256 hex")
+        return None
+    return str(revision)
+
+
+def _validate_sidepath_segment_payload(
+    payload: Mapping[str, Any], level: str, label: str, errors: list[str]
+) -> str | None:
+    revision = _validate_revision(payload, label, errors)
+    rows = payload.get("segments")
+    if not isinstance(rows, list):
+        errors.append(f"{label}: segments must be array")
+        rows = []
+    count = payload.get("segment_count")
+    if type(count) is not int or count < 0:
+        errors.append(f"{label}: segment_count must be non-negative integer")
+    elif count != len(rows):
+        errors.append(f"{label}: segment_count != len(segments)")
+    for index, row in enumerate(rows):
+        row_label = f"{label}: segments[{index}]"
+        if not isinstance(row, Mapping):
+            errors.append(f"{row_label} must be object")
+            continue
+        for key in ("t1", "t2"):
+            if not isinstance(row.get(key), str) or not str(row.get(key)).strip():
+                errors.append(f"{row_label}.{key} must be non-empty string")
+        for key in ("p1", "p2"):
+            if not _is_number(row.get(key)):
+                errors.append(f"{row_label}.{key} must be finite number")
+        if type(row.get("is_sure")) is not bool:
+            errors.append(f"{row_label}.is_sure must be boolean")
+    return revision
+
+
+def _validate_sidepath_center_payload(
+    payload: Mapping[str, Any], level: str, label: str, errors: list[str]
+) -> str | None:
+    if payload.get("schema_version") != "mt5_centers_v1":
+        errors.append(f"{label}: schema_version != mt5_centers_v1")
+    if payload.get("level") != level:
+        errors.append(f"{label}: level != {level}")
+    revision = _validate_revision(payload, label, errors)
+    rows = payload.get("centers")
+    if not isinstance(rows, list):
+        errors.append(f"{label}: centers must be array")
+        rows = []
+    count = payload.get("center_count")
+    if type(count) is not int or count < 0:
+        errors.append(f"{label}: center_count must be non-negative integer")
+    elif count != len(rows):
+        errors.append(f"{label}: center_count != len(centers)")
+    for index, row in enumerate(rows):
+        row_label = f"{label}: centers[{index}]"
+        if not isinstance(row, Mapping):
+            errors.append(f"{row_label} must be object")
+            continue
+        if row.get("level") != level:
+            errors.append(f"{row_label}.level != {level}")
+        for key in ("start_time", "end_time"):
+            if not isinstance(row.get(key), str) or not str(row.get(key)).strip():
+                errors.append(f"{row_label}.{key} must be non-empty string")
+        for key in ("zd", "zg"):
+            if not _is_number(row.get(key)):
+                errors.append(f"{row_label}.{key} must be finite number")
+        if type(row.get("is_sure")) is not bool:
+            errors.append(f"{row_label}.is_sure must be boolean")
+        if type(row.get("is_live_tail")) is not bool:
+            errors.append(f"{row_label}.is_live_tail must be boolean")
+        segment_count = row.get("segment_count")
+        if type(segment_count) is not int or segment_count < 0:
+            errors.append(f"{row_label}.segment_count must be non-negative integer")
+    return revision
+
+
+def _validate_sidepath_display_payload(
+    payload: Mapping[str, Any], label: str, errors: list[str]
+) -> str | None:
+    if payload.get("schema_version") != "mt5_sidepath_display_v1":
+        errors.append(f"{label}: schema_version != mt5_sidepath_display_v1")
+    revision = _validate_revision(payload, label, errors)
+    for field in ("segments", "centers"):
+        groups = payload.get(field)
+        if not isinstance(groups, Mapping):
+            errors.append(f"{label}: {field} must be object")
+            continue
+        for level in _SIDE_PATH_LEVELS:
+            if not isinstance(groups.get(level), list):
+                errors.append(f"{label}: {field}.{level} must be array")
+    watch_centers = payload.get("watch_centers")
+    if watch_centers is not None:
+        if not isinstance(watch_centers, Mapping):
+            errors.append(f"{label}: watch_centers must be object")
+        else:
+            for level in _SIDE_PATH_LEVELS:
+                if not isinstance(watch_centers.get(level), list):
+                    errors.append(f"{label}: watch_centers.{level} must be array")
+    return revision
+
+
+def _validate_sidepath_mt5_files(
+    root: Path, stub: str, required: Sequence[str], info: dict[str, Any], errors: list[str]
+) -> None:
+    start_errors = len(errors)
+    segment_payloads: dict[str, Mapping[str, Any]] = {}
+    center_payloads: dict[str, Mapping[str, Any]] = {}
+    segment_revisions: dict[str, str] = {}
+    center_revisions: dict[str, str] = {}
+    for level in _SIDE_PATH_LEVELS:
+        segment_name = f"{stub}_{level}.json"
+        center_name = f"{stub}_{level}_centers.json"
+        segment_path = root / segment_name
+        center_path = root / center_name
+        segment_payload = _load_json_object(segment_path, segment_name, errors)
+        if segment_payload is not None:
+            segment_payloads[level] = segment_payload
+            revision = _validate_sidepath_segment_payload(
+                segment_payload, level, segment_name, errors
+            )
+            if revision is not None:
+                segment_revisions[level] = revision
+        center_payload = _load_json_object(center_path, center_name, errors)
+        if center_payload is not None:
+            center_payloads[level] = center_payload
+            revision = _validate_sidepath_center_payload(
+                center_payload, level, center_name, errors
+            )
+            if revision is not None:
+                center_revisions[level] = revision
+    generation_name = f"{stub}_generation.json"
+    generation = _load_json_object(root / generation_name, generation_name, errors)
+    expected_segment_revisions: Mapping[str, Any] = {}
+    expected_center_revisions: Mapping[str, Any] = {}
+    expected_display_revision: Any = None
+    if generation is not None:
+        if generation.get("schema_version") != "sidepath_mt5_generation_v1":
+            errors.append(f"{generation_name}: schema_version != sidepath_mt5_generation_v1")
+        _validate_revision(generation, generation_name, errors)
+        for field, expected in (
+            ("segment_level_revisions", segment_revisions),
+            ("center_level_revisions", center_revisions),
+        ):
+            revision_map = generation.get(field)
+            if not isinstance(revision_map, Mapping):
+                errors.append(f"{generation_name}: {field} must be object")
+                continue
+            missing = [level for level in _SIDE_PATH_LEVELS if level not in revision_map]
+            if missing:
+                errors.append(f"{generation_name}: {field} missing {','.join(missing)}")
+            for level in _SIDE_PATH_LEVELS:
+                value = revision_map.get(level)
+                if not _is_revision(value):
+                    errors.append(f"{generation_name}: {field}.{level} invalid revision")
+                elif level in expected and value != expected[level]:
+                    errors.append(f"{generation_name}: {field}.{level} != file revision")
+            if field == "segment_level_revisions":
+                expected_segment_revisions = revision_map
+            else:
+                expected_center_revisions = revision_map
+        expected_display_revision = generation.get("combined_display_revision")
+        if not _is_revision(expected_display_revision):
+            errors.append(f"{generation_name}: combined_display_revision invalid")
+    display_name = f"{stub}_mt5_display.json"
+    display = _load_json_object(root / display_name, display_name, errors)
+    display_revision: str | None = None
+    if display is not None:
+        display_revision = _validate_sidepath_display_payload(display, display_name, errors)
+        if (
+            display_revision is not None
+            and _is_revision(expected_display_revision)
+            and display_revision != expected_display_revision
+        ):
+            errors.append(f"{generation_name}: combined_display_revision != display revision")
+    for level in _SIDE_PATH_LEVELS:
+        if level in segment_payloads and level in expected_segment_revisions:
+            actual = segment_payloads[level].get("revision")
+            if actual != expected_segment_revisions[level]:
+                errors.append(f"{stub}_{level}.json: revision != generation segment revision")
+        if level in center_payloads and level in expected_center_revisions:
+            actual = center_payloads[level].get("revision")
+            if actual != expected_center_revisions[level]:
+                errors.append(f"{stub}_{level}_centers.json: revision != generation center revision")
+    info["statuses"] = {name: "ok" for name in required}
+    if len(errors) > start_errors:
+        info["statuses"]["contract"] = "invalid"
+
+
 def validate_mt5_output_contract(
     files_dir: Path | str,
     stubs: Sequence[str],
@@ -214,17 +429,19 @@ def validate_mt5_output_contract(
 ) -> tuple[list[str], dict[str, Any]]:
     """Validate the JSON file set named by :func:`expected_mt5_output_files`.
 
-    Runner scripts call this function rather than carrying divergent filename
-    lists.  Payload checks intentionally stay conservative: malformed JSON,
-    missing segment/center arrays, or a wrong center level fail closed without
-    reading any local credentials.
+    The authoritative ``sidepath`` profile is a twelve-file transaction.  Its
+    segment, center, generation, and combined-display payloads are validated
+    together so MT5 cannot consume a structurally valid but mixed-generation
+    publication.  Legacy/shadow profiles retain their historical shallow
+    compatibility checks.
     """
 
     root = Path(files_dir)
-    names = expected_mt5_output_files(profile, stub="{stub}")
+    normalized = str(profile or "sidepath").strip().lower()
+    names = expected_mt5_output_files(normalized, stub="{stub}")
     errors: list[str] = []
     summary: dict[str, Any] = {
-        "profile": str(profile).lower(),
+        "profile": normalized,
         "stub_count": len(stubs),
         "complete_count": 0,
         "stubs": {},
@@ -238,11 +455,18 @@ def validate_mt5_output_contract(
             summary["stubs"][stub] = info
             continue
         summary["complete_count"] += 1
+        if normalized == "sidepath":
+            before = len(errors)
+            _validate_sidepath_mt5_files(root, str(stub), required, info, errors)
+            if len(errors) == before:
+                info["statuses"] = {name: "ok" for name in required}
+            summary["stubs"][stub] = info
+            continue
         for name in required:
             path = root / name
             try:
                 payload = json.loads(path.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            except (OSError, ValueError, TypeError) as exc:
                 errors.append(f"{name}: invalid JSON ({type(exc).__name__})")
                 continue
             if not isinstance(payload, Mapping):
