@@ -100,7 +100,7 @@ def transform_text(text: str) -> str:
     for a, b in pairs:
         out = out.replace(a, b)
     destination = str(DESTINATION or Path("<destination>"))
-    out = re.sub(r"D:[\\/]+trading[\\/]chan\.py_ver[4567]", destination, out)
+    out = re.sub(r"D:[\\/]+trading[\\/]chan\.py_ver[4567]", lambda _match: destination, out)
     return out
 
 

@@ -117,3 +117,17 @@ def test_sync_from_ver7_is_explicit_dry_run_and_fail_closed(tmp_path: Path, monk
         ["--source", str(source), "--destination", str(ROOT), "--confirm-maintenance"]
     ) == 2
     assert module.main(["--source", str(ROOT), "--destination", str(ROOT)]) == 2
+
+
+
+def test_sync_from_ver7_transform_text_preserves_windows_paths() -> None:
+    script_path = ROOT / "scripts/_sync_from_ver7.py"
+    spec = importlib.util.spec_from_file_location("_sync_from_ver7_transform_test", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.DESTINATION = Path(r"C:\Users\alice\chan.py_ver8")
+    source = r"legacy=D:\trading\chan.py_ver7; old=D:/trading/chan.py_ver6"
+    output = module.transform_text(source)
+    expected = r"legacy=C:\Users\alice\chan.py_ver8; old=C:\Users\alice\chan.py_ver8"
+    assert output == expected
