@@ -1,16 +1,16 @@
-# A股 ver7 无人值守生产运行手册
+# A股 V8 无人值守生产运行手册
 
 ## 1. 生产入口与目录
 
-只注册 `scripts/a_share/run_daily_supervised.py`。Task Scheduler 计划默认为禁用；先在测试机用 `--no-send` 验证。生产状态不写入旧 ver5 输出：
+只注册 `scripts/a_share/run_daily_supervised.py`。Task Scheduler 计划默认为禁用；先在测试机用 `--no-send` 验证。生产状态不写入任何 legacy 输出：
 
 ```text
 var/a_share/runtime/<YYYY-MM-DD>/<run-id>/
 var/a_share/state/                 # lock, Telegram delivery state
-var/output/a_share_daily/<YYYY-MM-DD>/<run-id>/  # ver7 report output
+var/output/a_share_daily/<YYYY-MM-DD>/<run-id>/  # V8 report output
 ```
 
-Telegram credentials 只从 `D:\trading\chan.py_ver5\config\telegram.local.json` 读取；日志和 manifest 只记录路径、状态、哈希，不记录 token/chat secret。
+Telegram credentials 只从仓库根目录推导的 `config/telegram.local.json` 读取；日志和 manifest 只记录路径、状态、哈希，不记录 token/chat secret。PowerShell 中使用 `$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path`，不要写死机器路径。
 
 先复制 `rust_core/config/a_share_production.local.template.json` 为同目录下被 gitignore 的 `a_share_production.local.json`，再按实际迁移结果核对 `var/a_share/cache`、`var/a_share/state`、`var/a_share/runtime` 与 `var/output/a_share_daily`。
 
@@ -30,7 +30,8 @@ PowerShell 查看 JSON/manifest 时必须显式指定 UTF-8，避免 Windows Pow
 默认代码页破坏中文字段：
 
 ```powershell
-Get-Content -LiteralPath 'D:\trading\chan.py_ver8\var\a_share\runtime\<date>\<run-id>\manifest.json' -Encoding UTF8 -Raw
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+Get-Content -LiteralPath (Join-Path $RepoRoot 'var/a_share/runtime/<date>/<run-id>/manifest.json') -Encoding UTF8 -Raw
 ```
 
 ## 3. 2B/2S 因果边界

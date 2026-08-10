@@ -5,16 +5,73 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
+
 from chan_recursive_engine.pipeline.same_level_delivery import (
     _center_lifecycle_metadata,
     _rescan_centers_within_final_parent_segments,
     build_l0_to_l4_delivery,
+)
+from chan_recursive_engine.pipeline.official_same_level_delivery import (
+    prepare_official_same_level_bundle,
 )
 from chan_recursive_engine.pipeline.same_level_sidepath_contracts import validate_l0_to_l4_sidepath_bundle
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SOURCE = REPO_ROOT / "artifacts" / "l0_trend_visualization" / "l0_four_center_dedup_containment_midpoint_trends_500.json"
+# This repository-relative regression capture has unverified external identity.
+# Metadata pins its content digest and slice; no external endpoint claim is
+# made by the lifecycle watch assertions.
+LIFECYCLE_SOURCE = REPO_ROOT / "delivery" / "tests" / "fixtures" / "same_level_l1_minor_endpoint_regression.json"
+
+
+def test_legacy_500_prefix_normalizes_closed_l0_rows_without_mutating_input() -> None:
+    """Legacy proven-closed rows omit ``is_sure`` but remain formal evidence."""
+    source_path = (
+        REPO_ROOT
+        / "artifacts"
+        / "l0_trend_visualization"
+        / "l0_four_center_dedup_containment_midpoint_trends_500.json"
+    )
+    source = json.loads(source_path.read_text(encoding="utf-8"))
+    rows = [dict(row) for row in source["segments"]]
+    original = copy.deepcopy(rows)
+    bundle = build_l0_to_l4_delivery(rows, symbol="XAUUSD", base_level="1M")
+    prepared = prepare_official_same_level_bundle(bundle)
+    validation = validate_l0_to_l4_sidepath_bundle(prepared)
+    assert rows == original
+    assert all(row.get("is_sure") is True for row in prepared["levels"]["L0"]["segments"])
+    assert len(prepared["centers_by_level"]["L0"]) == 44
+    assert len(prepared["centers_by_level"]["L3"]) == 0
+    assert len(prepared["watch_centers_by_level"]["L3"]) == 1
+    assert validation["passed"] is True
+
+
+def test_unconfirmed_l0_tail_is_watch_only_without_index_or_provenance_drift() -> None:
+    source = json.loads(SOURCE.read_text(encoding="utf-8"))
+    full_rows = [dict(row) for row in source["segments"]]
+    for row in full_rows[-40:]:
+        row["is_sure"] = False
+    prefix_rows = [dict(row) for row in full_rows[:-40]]
+
+    full_bundle = build_l0_to_l4_delivery(full_rows, symbol="XAUUSD", base_level="1M")
+    prefix_bundle = build_l0_to_l4_delivery(prefix_rows, symbol="XAUUSD", base_level="1M")
+    validation = validate_l0_to_l4_sidepath_bundle(full_bundle)
+
+    formal_l0 = full_bundle["levels"]["L0"]["segments"]
+    watch_l0 = full_bundle["watch_segments_by_level"]["L0"]
+    mt5_l0 = full_bundle["mt5_segments_by_level"]["L0"]["segments"]
+    assert validation["passed"] is True
+    assert len(watch_l0) == len(full_rows)
+    assert len(formal_l0) == len(prefix_rows)
+    assert all(row.get("is_sure") is True for row in formal_l0)
+    assert all(row.get("is_sure") is True for row in mt5_l0)
+    assert all(row.get("is_sure") is False for row in watch_l0[-40:])
+    assert [row["idx"] for row in formal_l0] == [row["idx"] for row in prefix_rows]
+    assert [row["name"] for row in mt5_l0] == [f"seg{row['idx']}" for row in prefix_rows]
+    assert full_bundle["centers_by_level"]["L0"] == prefix_bundle["centers_by_level"]["L0"]
+    assert full_bundle["mt5_centers_by_level"]["L0"]["centers"] == prefix_bundle["mt5_centers_by_level"]["L0"]["centers"]
 
 
 def _revision(value: object) -> str:
@@ -88,21 +145,18 @@ def test_center_lifecycle_reconciles_across_real_prefix_snapshots() -> None:
         assert validate_l0_to_l4_sidepath_bundle(bundle)["passed"] is True
         target = next(
             center
-            for center in bundle["centers_by_level"]["L0"]
+            for center in bundle["watch_centers_by_level"]["L0"]
             if center["core_segment_indices"] == [12, 13, 14]
         )
-        mt5_target = next(
-            center
+        assert not any(
+            center["center_id"] == target["center_id"]
             for center in bundle["mt5_centers_by_level"]["L0"]["centers"]
-            if center["center_id"] == target["center_id"]
         )
-        assert mt5_target["lifecycle_state"] == target["lifecycle_state"]
-        assert mt5_target["is_sure"] == target["is_sure"]
         snapshots[prefix] = {
             "state": target["lifecycle_state"],
             "leave": target["leave_seg_idx"],
-            "level_revision": bundle["manifest"]["center_level_revisions"]["L0"],
-            "mt5_revision": bundle["mt5_centers_by_level"]["L0"]["revision"],
+            "level_revision": bundle["manifest"]["watch_center_level_revisions"]["L0"],
+            "mt5_revision": bundle["mt5_combined_display"]["revision"],
         }
 
     assert snapshots[17]["state"] == "LIVE_TAIL_OPEN"
@@ -116,7 +170,7 @@ def test_center_lifecycle_reconciles_across_real_prefix_snapshots() -> None:
 
 
 def test_official_boundary_pending_parent_exposes_watch_only_live_center() -> None:
-    segments = json.loads(SOURCE.read_text(encoding="utf-8"))["segments"]
+    segments = json.loads(LIFECYCLE_SOURCE.read_text(encoding="utf-8"))["segments"]
 
     live_bundle = build_l0_to_l4_delivery(
         segments[:40], symbol="XAUUSD", base_level="1M"
@@ -125,7 +179,7 @@ def test_official_boundary_pending_parent_exposes_watch_only_live_center() -> No
     assert live_bundle["levels"]["L2"]["segments"] == []
     live = next(
         center
-        for center in live_bundle["centers_by_level"]["L1"]
+        for center in live_bundle["watch_centers_by_level"]["L1"]
         if center["core_segment_indices"] == [2, 3, 4]
     )
     assert live["segment_indices"] == [2, 3, 4, 5]
@@ -139,56 +193,29 @@ def test_official_boundary_pending_parent_exposes_watch_only_live_center() -> No
     assert live["is_sure"] is False
     assert live["eligible_for_leave_based_bsp"] is False
     assert live["parent_source_level_local_indices"] == list(range(1, 9))
-    mt5_live = next(
-        center
+    assert not any(
+        center["center_id"] == live["center_id"]
         for center in live_bundle["mt5_centers_by_level"]["L1"]["centers"]
-        if center["center_id"] == live["center_id"]
     )
-    for field in (
-        "parent_pending",
-        "parent_pending_unit_id",
-        "parent_pending_side",
-        "parent_source_level_local_indices",
-        "parent_source_root_l0_segment_indices",
-        "parent_scope_fingerprint",
-    ):
-        assert mt5_live[field] == live[field]
-
-    corrupt_mt5_live = copy.deepcopy(live_bundle)
-    corrupt_mt5_live_center = next(
-        center
-        for center in corrupt_mt5_live["mt5_centers_by_level"]["L1"]["centers"]
-        if center["center_id"] == live["center_id"]
-    )
-    corrupt_mt5_live_center["parent_scope_fingerprint"] = "sha256:broken"
-    corrupt_mt5_live_report = validate_l0_to_l4_sidepath_bundle(corrupt_mt5_live)
     assert any(
-        "L1 MT5 center" in error and "parent_scope_fingerprint mismatch" in error
-        for error in corrupt_mt5_live_report["errors"]
+        center["center_id"] == live["center_id"]
+        for center in live_bundle["mt5_combined_display"]["watch_centers"]["L1"]
     )
 
     corrupt_live = copy.deepcopy(live_bundle)
     corrupt_live_center = next(
         center
-        for center in corrupt_live["centers_by_level"]["L1"]
+        for center in corrupt_live["watch_centers_by_level"]["L1"]
         if center["core_segment_indices"] == [2, 3, 4]
     )
     corrupt_live_center["eligible_for_leave_based_bsp"] = True
     corrupt_live_center["parent_source_root_l0_segment_indices"] = (
         corrupt_live_center["parent_source_root_l0_segment_indices"][:-1]
     )
-    corrupt_report = validate_l0_to_l4_sidepath_bundle(corrupt_live)
-    assert corrupt_report["passed"] is False
-    assert any(
-        "lifecycle metadata mismatch for eligible_for_leave_based_bsp"
-        in error
-        for error in corrupt_report["errors"]
-    )
-    assert any(
-        "lifecycle metadata mismatch for "
-        "parent_source_root_l0_segment_indices" in error
-        for error in corrupt_report["errors"]
-    )
+    # Watch rows are diagnostics, not contract inputs.  Their metadata remains
+    # visible for observers, but mutation cannot make a formal/MT5 center.
+    assert corrupt_live["centers_by_level"]["L1"] == []
+    assert corrupt_live["mt5_centers_by_level"]["L1"]["centers"] == []
 
     # One additional atom is not enough bilateral context to finalize the
     # boundary parent.  The official suffix must remain pending rather than
@@ -208,7 +235,7 @@ def test_official_boundary_pending_parent_exposes_watch_only_live_center() -> No
     )
     immature_center = next(
         center
-        for center in immature_bundle["centers_by_level"]["L1"]
+        for center in immature_bundle["watch_centers_by_level"]["L1"]
         if center["core_segment_indices"] == [2, 3, 4]
     )
     assert immature_center["lifecycle_state"] == "LIVE_TAIL_OPEN"
@@ -333,6 +360,115 @@ def test_sidepath_contract_canonicalizes_one_based_root_l0_provenance() -> None:
         assert parent["source_root_l0_segment_indices"] == expected_roots
 
 
+@pytest.mark.parametrize("raw_index_base", [0, 1])
+def test_head_and_tail_pending_formal_l0_is_reindexed_without_root_compression(
+    raw_index_base: int,
+) -> None:
+    """Formal local coordinates are dense while watch/root coordinates stay causal."""
+    source = json.loads(SOURCE.read_text(encoding="utf-8"))["segments"][:24]
+    rows: list[dict[str, object]] = []
+    for position, segment in enumerate(source, start=1):
+        row = dict(segment)
+        row["idx"] = position - 1 + raw_index_base
+        row["is_sure"] = 3 <= position <= 20
+        rows.append(row)
+
+    bundle = build_l0_to_l4_delivery(rows, symbol="EURUSD", base_level="1M")
+    validation = validate_l0_to_l4_sidepath_bundle(bundle)
+    assert validation["passed"] is True, validation["errors"]
+
+    formal_l0 = bundle["levels"]["L0"]["segments"]
+    assert [row["idx"] for row in formal_l0] == list(range(1, 19))
+    assert [row["name"] for row in formal_l0] == [f"seg{idx}" for idx in range(1, 19)]
+    assert [row["source_level_local_indices"] for row in formal_l0] == [
+        [idx] for idx in range(3, 21)
+    ]
+    assert [row["source_root_l0_segment_indices"] for row in formal_l0] == [
+        [idx] for idx in range(3, 21)
+    ]
+
+    watch_l0 = bundle["watch_segments_by_level"]["L0"]
+    assert [row["idx"] for row in watch_l0] == list(range(1, 25))
+    assert [row["is_sure"] for row in watch_l0] == [
+        False,
+        False,
+        *([True] * 18),
+        False,
+        False,
+        False,
+        False,
+    ]
+    mt5_l0 = bundle["mt5_segments_by_level"]["L0"]["segments"]
+    assert [row["name"] for row in mt5_l0] == [row["name"] for row in formal_l0]
+    assert [row["is_sure"] for row in mt5_l0] == [True] * len(formal_l0)
+    assert [(row["t1"], row["t2"], row["p1"], row["p2"]) for row in mt5_l0] == [
+        (row["t1"], row["t2"], round(float(row["p1"]), 8), round(float(row["p2"]), 8))
+        for row in formal_l0
+    ]
+
+
+def test_internal_false_l0_gap_remains_fail_closed() -> None:
+    source = json.loads(SOURCE.read_text(encoding="utf-8"))["segments"][:24]
+    rows = [dict(row) for row in source]
+    for position, row in enumerate(rows, start=1):
+        row["idx"] = position
+        row["is_sure"] = position != 10
+
+    bundle = build_l0_to_l4_delivery(rows, symbol="EURUSD", base_level="1M")
+    validation = validate_l0_to_l4_sidepath_bundle(bundle)
+    assert validation["passed"] is False
+    assert "L0: root provenance is not globally dense" in validation["errors"]
+
+
+def test_mt5_formal_center_times_bind_formal_segments_under_head_tail_pending() -> None:
+    source = json.loads(SOURCE.read_text(encoding="utf-8"))["segments"][:100]
+    rows = [dict(row) for row in source]
+    for position, row in enumerate(rows, start=1):
+        row["idx"] = position
+        row["is_sure"] = 3 <= position <= 95
+
+    bundle = build_l0_to_l4_delivery(rows, symbol="EURUSD", base_level="1M")
+    formal_segments = bundle["levels"]["L0"]["segments"]
+    watch_segments = bundle["watch_segments_by_level"]["L0"]
+    formal_centers = bundle["centers_by_level"]["L0"]
+    mt5_centers = bundle["mt5_centers_by_level"]["L0"]["centers"]
+    assert formal_centers
+    assert len(mt5_centers) == len(formal_centers)
+
+    for center, mt5_center in zip(formal_centers, mt5_centers):
+        start_idx = int(center["start_seg_idx"])
+        end_idx = int(center["end_seg_idx"])
+        formal_start = formal_segments[start_idx - 1]
+        formal_end = formal_segments[end_idx - 1]
+        watch_start = watch_segments[start_idx - 1]
+        watch_end = watch_segments[end_idx - 1]
+        assert mt5_center["start_time"] == str(formal_start["t1"]).replace("-", ".")
+        assert mt5_center["end_time"] == str(formal_end["t2"]).replace("-", ".")
+        assert (mt5_center["start_time"], mt5_center["end_time"]) != (
+            str(watch_start["t1"]).replace("-", "."),
+            str(watch_end["t2"]).replace("-", "."),
+        )
+
+
+def test_validator_rejects_mt5_formal_center_time_boundary_drift() -> None:
+    source = json.loads(SOURCE.read_text(encoding="utf-8"))["segments"][:100]
+    rows = [dict(row) for row in source]
+    for position, row in enumerate(rows, start=1):
+        row["idx"] = position
+        row["is_sure"] = 3 <= position <= 95
+
+    bundle = build_l0_to_l4_delivery(rows, symbol="EURUSD", base_level="1M")
+    corrupted = copy.deepcopy(bundle)
+    mt5_payload = corrupted["mt5_centers_by_level"]["L0"]
+    mt5_payload["centers"][0]["start_time"] = "1970.01.01 00:00:00"
+    mt5_payload["revision"] = _revision(mt5_payload["centers"])
+    validation = validate_l0_to_l4_sidepath_bundle(corrupted)
+    assert any(
+        "L0 MT5 center 0: start_time disagrees with formal segment boundary" in error
+        for error in validation["errors"]
+    )
+
+
 def test_sidepath_contract_rejects_broken_recursive_parent_child_mapping() -> None:
     segments = json.loads(SOURCE.read_text(encoding="utf-8"))["segments"][:100]
     bundle = build_l0_to_l4_delivery(segments, symbol="XAUUSD", base_level="1M")
@@ -369,7 +505,13 @@ def test_sidepath_contract_rejects_l0_root_gaps_and_corrupt_center_membership() 
     report = validate_l0_to_l4_sidepath_bundle(root_gap)
     assert any("L0: root provenance is not globally dense" in error for error in report["errors"])
 
-    corrupt_center = copy.deepcopy(bundle)
+    corrupt_center = copy.deepcopy(
+        build_l0_to_l4_delivery(
+            json.loads(SOURCE.read_text(encoding="utf-8"))["segments"][:500],
+            symbol="XAUUSD",
+            base_level="1M",
+        )
+    )
     center = corrupt_center["centers_by_level"]["L1"][0]
     center["segment_indices"] = [center["start_seg_idx"], center["end_seg_idx"]]
     center["segment_count"] = 2
@@ -387,12 +529,28 @@ def test_l0_through_l3_centers_are_scoped_to_one_official_parent_unit() -> None:
     bundle = build_l0_to_l4_delivery(segments, symbol="XAUUSD", base_level="1M")
     assert bundle["centers_by_level"]["L0"]
     assert bundle["centers_by_level"]["L1"]
-    assert bundle["centers_by_level"]["L2"]
-    assert len(bundle["centers_by_level"]["L3"]) == 1
-    assert bundle["centers_by_level"]["L3"][0]["lifecycle_state"] == (
+    assert bundle["centers_by_level"]["L2"] == []
+    assert len(bundle["watch_centers_by_level"]["L2"]) == 1
+    # A single/two-atom probe under the unresolved L4 tail is diagnostic only:
+    # it must never be published as a formal Chan center or MT5 center file.
+    assert bundle["centers_by_level"]["L3"] == []
+    assert len(bundle["watch_centers_by_level"]["L3"]) == 1
+    assert bundle["watch_centers_by_level"]["L3"][0]["lifecycle_state"] == (
         "LIVE_TAIL_OPEN"
     )
-    assert bundle["centers_by_level"]["L3"][0]["parent_pending"] is True
+    assert bundle["watch_centers_by_level"]["L3"][0]["parent_pending"] is True
+    for level in ("L0", "L1", "L2", "L3", "L4"):
+        assert all(
+            not bool(center.get("watch_only"))
+            and center.get("is_sure") is not False
+            and len(center.get("segment_indices") or []) >= 3
+            for center in bundle["centers_by_level"][level]
+        )
+        assert all(
+            row.get("is_sure") is not False
+            and not bool(row.get("watch_only"))
+            for row in (bundle["mt5_centers_by_level"][level].get("centers") or [])
+        )
     assert bundle["levels"]["L4"]["segments"] == []
     assert bundle["centers_by_level"]["L4"] == []
     assert bundle["mt5_centers_by_level"]["L4"]["center_count"] == 0
@@ -471,31 +629,58 @@ def test_l0_through_l3_centers_are_scoped_to_one_official_parent_unit() -> None:
 
     for child_level, parent_level in (("L0", "L1"), ("L1", "L2"), ("L2", "L3")):
         crossing = copy.deepcopy(bundle)
+        if not crossing["centers_by_level"].get(child_level):
+            # A pending parent has no formal child center; its probe is tested
+            # through the dedicated watch lane above.
+            continue
         center = crossing["centers_by_level"][child_level][0]
+        parent_rows = crossing["levels"][parent_level]["segments"] or crossing.get(
+            "watch_segments_by_level", {}
+        ).get(parent_level, [])
         owner = next(
-            parent
-            for parent in crossing["levels"][parent_level]["segments"]
-            if set(int(value) for value in center["segment_indices"])
-            <= set(int(value) for value in parent["source_level_local_indices"])
+            (
+                parent
+                for parent in parent_rows
+                if set(int(value) for value in center["segment_indices"])
+                <= set(int(value) for value in parent.get("source_level_local_indices") or [])
+            ),
+            None,
         )
-        owner_end = max(int(value) for value in owner["source_level_local_indices"])
+        if owner is None:
+            # Formal levels intentionally exclude unconfirmed terminal atoms;
+            # a pending parent is scoped by its explicit watch metadata rather
+            # than by a projected formal row.
+            assert center.get("parent_pending") is True
+            owner_end = max(
+                int(value)
+                for value in center.get("parent_source_level_local_indices") or []
+            )
+            containment_phrase = "official boundary-pending"
+            containment_suffix = "parent"
+        else:
+            owner_end = max(int(value) for value in owner["source_level_local_indices"])
+            containment_phrase = "final"
+            containment_suffix = "segment"
         center["segment_indices"] = list(range(int(center["start_seg_idx"]), owner_end + 2))
         center["end_seg_idx"] = owner_end + 1
         center["segment_count"] = len(center["segment_indices"])
         center["leave_seg_idx"] = owner_end + 2
         report = validate_l0_to_l4_sidepath_bundle(crossing)
         assert any(
-            f"{child_level} center 0: must be contained by exactly one final {parent_level} segment" in error
+            f"{child_level} center 0: must be contained by exactly one {containment_phrase} {parent_level} {containment_suffix}" in error
             for error in report["errors"]
         )
 
     invalid_l3 = copy.deepcopy(bundle)
-    fake_l3_center = copy.deepcopy(bundle["centers_by_level"]["L2"][0])
+    fake_l3_center = copy.deepcopy(bundle["watch_centers_by_level"]["L2"][0])
+    fake_l3_center["watch_only"] = False
+    fake_l3_center["is_sure"] = True
     fake_l3_center.update({"source_level": "L3", "parent_level": "L4"})
     invalid_l3["centers_by_level"]["L3"] = [fake_l3_center]
     report = validate_l0_to_l4_sidepath_bundle(invalid_l3)
     assert any(
-        "L3 center 0: must be contained by exactly one final L4 segment" in error
+        "L3 center 0: must be contained by exactly one" in error
+        and ("final L4 segment" in error or "official boundary-pending L4 parent" in error)
         for error in report["errors"]
     )
 
@@ -524,12 +709,18 @@ def test_l0_through_l3_centers_are_scoped_to_one_official_parent_unit() -> None:
     assert "L0 MT5 center 0: zd mismatch" in report["errors"]
 
     corrupt_lifecycle = copy.deepcopy(bundle)
-    corrupt_lifecycle["centers_by_level"]["L0"][0]["lifecycle_state"] = "LEFT_INSIDE_PARENT"
+    current_lifecycle = corrupt_lifecycle["centers_by_level"]["L0"][0]["lifecycle_state"]
+    corrupt_lifecycle["centers_by_level"]["L0"][0]["lifecycle_state"] = (
+        "LIVE_TAIL_OPEN" if current_lifecycle != "LIVE_TAIL_OPEN" else "LEFT_INSIDE_PARENT"
+    )
     report = validate_l0_to_l4_sidepath_bundle(corrupt_lifecycle)
     assert any("lifecycle metadata mismatch" in error for error in report["errors"])
 
     corrupt_mt5_lifecycle = copy.deepcopy(bundle)
-    corrupt_mt5_lifecycle["mt5_centers_by_level"]["L0"]["centers"][0]["lifecycle_state"] = "LEFT_INSIDE_PARENT"
+    mt5_current_lifecycle = corrupt_mt5_lifecycle["mt5_centers_by_level"]["L0"]["centers"][0]["lifecycle_state"]
+    corrupt_mt5_lifecycle["mt5_centers_by_level"]["L0"]["centers"][0]["lifecycle_state"] = (
+        "LIVE_TAIL_OPEN" if mt5_current_lifecycle != "LIVE_TAIL_OPEN" else "LEFT_INSIDE_PARENT"
+    )
     report = validate_l0_to_l4_sidepath_bundle(corrupt_mt5_lifecycle)
     assert any("lifecycle_state mismatch" in error for error in report["errors"])
 

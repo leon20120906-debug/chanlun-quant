@@ -15,6 +15,11 @@ from .promoter import promote_with_locator_confirmation
 from .second_class import detect_second_class_events
 from .third_class import detect_third_class_events
 from .triggering import trigger_confirmed_bsp_event
+from .online.l0_trend_turn_anchor import (
+    ANCHOR_KIND as L0_TURN_ANCHOR_KIND,
+    build_realtime_l0_trend_turn_anchor_candidates,
+    validate_realtime_l0_trend_turn_anchor_current_structure,
+)
 
 
 def _canonical_revision(value: Any) -> str:
@@ -174,6 +179,9 @@ def _eligible_first_anchor(event: Mapping[str, Any]) -> bool:
 def _merge_confirmed_first_anchor_ledger(
     prior_ledger: Sequence[Mapping[str, Any]],
     current_first_events: Sequence[Mapping[str, Any]] = (),
+    *,
+    symbol: str | None = None,
+    base_level: str | None = None,
 ) -> list[dict[str, Any]]:
     """Validate the persisted realtime first-class ledger.
 
@@ -186,9 +194,33 @@ def _merge_confirmed_first_anchor_ledger(
     for raw in prior_ledger:
         record = dict(raw)
         event = dict(record.get("event") or {})
+        record_rules_revision = str(
+            dict(record.get("revisions") or {}).get("bsp_rules_revision") or ""
+        )
+        event_scope = dict(event.get("scope") or {})
+        record_scope = dict(record.get("scope") or {})
+        event_symbol = str(event.get("symbol") or event_scope.get("symbol") or "").strip().upper()
+        event_base = str(event.get("base_level") or event_scope.get("base_level") or "").strip().upper()
+        record_symbol = str(record_scope.get("symbol") or "").strip().upper()
+        record_base = str(record_scope.get("base_level") or "").strip().upper()
+        expected_symbol = str(symbol or "").strip().upper()
+        expected_base = str(base_level or "").strip().upper()
+        scope_mismatch = bool(
+            not event_symbol
+            or not event_base
+            or not record_symbol
+            or not record_base
+            or record_symbol != event_symbol
+            or record_base != event_base
+            or (expected_symbol and event_symbol != expected_symbol)
+            or (expected_base and event_base != expected_base)
+        )
         if (
             str(record.get("schema_version") or "") != "realtime_first_class_anchor_v1"
             or record.get("is_backfilled") is not False
+            or str(record.get("state") or "").upper() != "ACTIVE"
+            or str(record.get("status") or "").upper() != "ACTIVE"
+            or record_rules_revision != BSP_RULES_REVISION
             or not str(record.get("signal_id") or "")
             or not str(record.get("signal_time") or "")
             or str(record.get("signal_time") or "")
@@ -196,6 +228,7 @@ def _merge_confirmed_first_anchor_ledger(
             or str(record.get("event_id") or "") != str(event.get("event_id") or "")
             or str(record.get("event_revision") or "")
             != str(event.get("event_revision") or "")
+            or scope_mismatch
             or not _eligible_first_anchor(event)
         ):
             continue
@@ -218,6 +251,7 @@ def build_official_bsp_event_bundle(
     expire_minutes: int = 30,
     contract_validation: Mapping[str, Any] | None = None,
     first_class_anchor_ledger: Sequence[Mapping[str, Any]] | None = None,
+    l0_trend_turn_anchor_ledger: Sequence[Mapping[str, Any]] | None = None,
     macd_rows: Sequence[Mapping[str, Any]] | None = None,
     bundle_revision: str | None = None,
 ) -> dict[str, Any]:
@@ -303,6 +337,7 @@ def build_official_bsp_event_bundle(
     l0_macd_revision = str(next(iter((metrics_by_level.get("L0") or {}).values()), {}).get("macd_revision") or "")
     first_structural: list[dict[str, Any]] = []
     third_structural: list[dict[str, Any]] = []
+    l0_trend_turn_anchor_candidates: list[dict[str, Any]] = []
     target_levels = ["L1"] if _segments(levels, "L1") else []
     for level in target_levels:
         common = dict(
@@ -329,6 +364,25 @@ def build_official_bsp_event_bundle(
                 **common,
             )
         )
+        l0_trend_turn_anchor_candidates.extend(
+            build_realtime_l0_trend_turn_anchor_candidates(
+                levels=levels,
+                centers_by_level=centers_by_level,
+                symbol=symbol,
+                base_level=base_level,
+                as_of_root_l0_idx=cutoff,
+                input_snapshot_mode="current_live_snapshot",
+                structure_manifest_revision=manifest_revision,
+                algorithm_revision=algorithm_revision,
+                level_revision=level_revisions.get(level, ""),
+                center_revision=_canonical_revision(centers_by_level.get(level) or []),
+                level_revisions=level_revisions,
+                generation_revision=generation_revision,
+                snapshot_revision=snapshot_revision,
+                locator_revision=l0_macd_revision,
+                macd_metrics_by_level=metrics_by_level,
+            )
+        )
 
     def promote_and_trigger(event: Mapping[str, Any]) -> dict[str, Any]:
         promoted = promote_with_locator_confirmation(
@@ -352,11 +406,22 @@ def build_official_bsp_event_bundle(
         for row in (first_class_anchor_ledger or [])
         if isinstance(row, Mapping)
     ]
-    eligible_first = _merge_confirmed_first_anchor_ledger(incoming_anchor_ledger)
+    incoming_l0_trend_turn_anchor_ledger = [
+        dict(row)
+        for row in (l0_trend_turn_anchor_ledger or [])
+        if isinstance(row, Mapping)
+    ]
+    eligible_first = _merge_confirmed_first_anchor_ledger(
+        incoming_anchor_ledger,
+        symbol=symbol,
+        base_level=base_level,
+    )
     validated_anchor_records = [
         row
         for row in incoming_anchor_ledger
-        if _merge_confirmed_first_anchor_ledger([row])
+        if _merge_confirmed_first_anchor_ledger(
+            [row], symbol=symbol, base_level=base_level
+        )
     ]
     second_anchor_by_id: dict[str, dict[str, Any]] = {}
     for event in [*first_structural, *eligible_first]:
@@ -376,11 +441,33 @@ def build_official_bsp_event_bundle(
             symbol=symbol, base_level=base_level, target_level=level, levels=levels,
             centers_by_level=centers_by_level,
             first_class_events=second_class_anchors, as_of_root_l0_idx=cutoff,
+            # Causal dedupe/same-level priority may use only persisted,
+            # envelope-validated realtime first anchors; final structural
+            # events and the current-prefix projection are not proof.
+            realtime_first_class_events=validated_anchor_records,
             input_snapshot_mode="current_live_snapshot", structure_manifest_revision=manifest_revision,
             algorithm_revision=algorithm_revision, level_revision=level_revisions.get(level, ""),
             level_revisions=level_revisions, generation_revision=generation_revision,
             snapshot_revision=snapshot_revision,
+            l0_trend_turn_anchor_ledger=incoming_l0_trend_turn_anchor_ledger,
         ))
+    # The small-to-large path is causal, but it is not a lower-level first
+    # class anchor.  Keep its acceptance gate independent from the normal
+    # realtime_first_class_anchor_ledger gate; only ACTIVE, non-backfilled
+    # records from the prior prefix may authorize current 2B/2S output.
+    causal_anchor_ids = {
+        str(dict(record.get("event") or {}).get("event_id") or "")
+        for record in incoming_l0_trend_turn_anchor_ledger
+        if isinstance(record, Mapping)
+        and validate_realtime_l0_trend_turn_anchor_current_structure(
+            record,
+            bundle=bundle,
+            symbol=symbol,
+            base_level=base_level,
+            as_of_root_l0_idx=cutoff,
+            target_level="L1",
+        )[0]
+    }
     realtime_first_anchor_ids = {
         str(event.get("event_id") or "")
         for event in eligible_first
@@ -393,8 +480,16 @@ def build_official_bsp_event_bundle(
             event,
             current_root_l0_idx=cutoff,
         )
-        and str(dict(event.get("anchor_first_event") or {}).get("event_id") or "")
-        not in realtime_first_anchor_ids
+        and not (
+            str(dict(event.get("anchor_first_event") or {}).get("event_id") or "")
+            in realtime_first_anchor_ids
+            or (
+                str(dict(event.get("anchor_first_event") or {}).get("anchor_kind") or "")
+                == L0_TURN_ANCHOR_KIND
+                and str(dict(event.get("anchor_first_event") or {}).get("event_id") or "")
+                in causal_anchor_ids
+            )
+        )
     ]
     second_structural = [
         event
@@ -405,10 +500,21 @@ def build_official_bsp_event_bundle(
         )
         or str(dict(event.get("anchor_first_event") or {}).get("event_id") or "")
         in realtime_first_anchor_ids
+        or (
+            str(dict(event.get("anchor_first_event") or {}).get("anchor_kind") or "")
+            == L0_TURN_ANCHOR_KIND
+            and str(dict(event.get("anchor_first_event") or {}).get("event_id") or "")
+            in causal_anchor_ids
+        )
     ]
     second_class_diagnostics = {
         "historical_morphology_anchor_allowed": True,
+        # Backward-compatible diagnostic for callers that specifically track
+        # the normal same-level path.  Causal L0-turn anchors are reported in
+        # the additive fields below and do not weaken that path.
         "current_growth_requires_realtime_first_anchor": True,
+        "current_growth_requires_realtime_anchor": True,
+        "current_growth_causal_l0_anchor_allowed": True,
         "raw_structural_count": len(second_structural_raw),
         "accepted_structural_count": len(second_structural),
         "blocked_current_without_realtime_anchor_count": len(
@@ -479,7 +585,11 @@ def build_official_bsp_event_bundle(
             ),
             *observe_prospective_second_class_setups(
                 bundle=bundle,
-                first_class_events=eligible_first,
+                first_class_events=validated_anchor_records,
+                # Only the prior-prefix persisted causal ledger is visible to
+                # the observer.  Current-prefix candidates are appended by
+                # the online orchestrator after this bundle is consumed.
+                l0_trend_turn_anchor_ledger=incoming_l0_trend_turn_anchor_ledger,
                 symbol=symbol,
                 base_level=base_level,
                 as_of_root_l0_idx=cutoff,
@@ -767,6 +877,10 @@ def build_official_bsp_event_bundle(
         "triggered_count": len(triggered), "actionable_triggered_count": len(actionable),
         "latest_market_time": latest_market_time, "expire_minutes": expiry,
         "first_class_anchor_ledger": validated_anchor_records,
+        "realtime_l0_trend_turn_anchor_candidates": l0_trend_turn_anchor_candidates,
+        "realtime_l0_trend_turn_anchor_candidate_count": len(
+            l0_trend_turn_anchor_candidates
+        ),
         "second_class_diagnostics": second_class_diagnostics,
         "prospective_tail_setup_count": len(prospective_tail_setups),
         "prospective_tail_setups": prospective_tail_setups,

@@ -9,12 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
-DELIVERY_SRC = (
-    ROOT.parents[1]
-    / "ver5_delivery_layer"
-    / "delivery"
-    / "src"
-)
+DELIVERY_SRC = ROOT.parents[1] / "delivery" / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
@@ -337,6 +332,51 @@ def _second_bundle() -> tuple[dict, dict]:
         },
     }
     return bundle, anchor
+
+
+def _realtime_first_anchor_envelope(anchor: dict, bundle: dict) -> dict:
+    """Build the persisted envelope consumed by the strict observer gate."""
+    from chan_bsp.events import BSP_RULES_REVISION, bsp_event_revision
+
+    event = deepcopy(anchor)
+    event.update(
+        {
+            "schema_version": "chan_bsp_event_v1",
+            "scope": {"symbol": "XAUUSD", "base_level": "1M"},
+            "symbol": "XAUUSD",
+            "base_level": "1M",
+            "analysis_state": "NESTING_CONFIRMED",
+            "state": "NESTING_CONFIRMED",
+            "is_backfilled": False,
+            "as_of": {
+                "root_l0_idx": 1,
+                "snapshot_mode": "prefix_recomputed",
+                "verified": True,
+            },
+            "as_of_root_l0_idx": 1,
+            "locator_confirmation": {
+                "status": "CONFIRMED",
+                "is_current_snapshot_tail": True,
+            },
+            "readiness": {"status": "NESTING_CONFIRMED"},
+            "revisions": {"bsp_rules_revision": BSP_RULES_REVISION},
+        }
+    )
+    event["event_revision"] = bsp_event_revision(event)
+    return {
+        "schema_version": "realtime_first_class_anchor_v1",
+        "event_id": event["event_id"],
+        "event_revision": event["event_revision"],
+        "signal_id": f"signal-{event['event_id']}",
+        "signal_time": "2026-01-01 09:01:00",
+        "decision_cutoff_time": "2026-01-01 09:01:00",
+        "is_backfilled": False,
+        "state": "ACTIVE",
+        "status": "ACTIVE",
+        "revisions": {"bsp_rules_revision": BSP_RULES_REVISION},
+        "scope": {"symbol": "XAUUSD", "base_level": "1M"},
+        "event": event,
+    }
 
 
 def _mirror_buy_sell_bundle(bundle: dict, *, pivot: float = 220.0) -> dict:
@@ -923,6 +963,7 @@ def test_second_buy_watch_uses_only_realtime_first_anchor_and_first_return_tail(
     )
 
     bundle, anchor = _second_bundle()
+    anchor_envelope = _realtime_first_anchor_envelope(anchor, bundle)
     assert (
         observe_prospective_second_class_setups(
             bundle=bundle,
@@ -936,7 +977,7 @@ def test_second_buy_watch_uses_only_realtime_first_anchor_and_first_return_tail(
     )
     events = observe_prospective_second_class_setups(
         bundle=bundle,
-        first_class_events=[anchor],
+        first_class_events=[anchor_envelope],
         symbol="XAUUSD",
         base_level="1M",
         as_of_root_l0_idx=5,
@@ -948,6 +989,22 @@ def test_second_buy_watch_uses_only_realtime_first_anchor_and_first_return_tail(
     assert events[0]["trigger"]["status"] == "BLOCKED"
 
 
+def test_second_buy_watch_rejects_naked_historical_first_event():
+    from chan_bsp.online.second_class_observer import (
+        observe_prospective_second_class_setups,
+    )
+
+    bundle, anchor = _second_bundle()
+    assert observe_prospective_second_class_setups(
+        bundle=bundle,
+        first_class_events=[anchor],
+        symbol="XAUUSD",
+        base_level="1M",
+        as_of_root_l0_idx=5,
+        snapshot_revision="sha256:naked-first",
+    ) == []
+
+
 def test_second_buy_exposes_active_l0_divergence_without_formal_trigger() -> None:
     from chan_bsp.online.second_class_observer import (
         observe_prospective_second_class_setups,
@@ -955,9 +1012,10 @@ def test_second_buy_exposes_active_l0_divergence_without_formal_trigger() -> Non
 
     bundle, anchor = _second_bundle()
     bundle["levels"]["L0"]["segments"][-1]["is_sure"] = False
+    anchor_envelope = _realtime_first_anchor_envelope(anchor, bundle)
     events = observe_prospective_second_class_setups(
         bundle=bundle,
-        first_class_events=[anchor],
+        first_class_events=[anchor_envelope],
         symbol="XAUUSD",
         base_level="1M",
         as_of_root_l0_idx=5,
@@ -1003,6 +1061,7 @@ def test_second_sell_mirrors_realtime_anchor_and_first_return_contract() -> None
             "root_l0_segment_indices": [1],
         },
     }
+    anchor_envelope = _realtime_first_anchor_envelope(anchor, bundle)
     l0[-1]["is_sure"] = False
 
     assert (
@@ -1019,7 +1078,7 @@ def test_second_sell_mirrors_realtime_anchor_and_first_return_contract() -> None
 
     events = observe_prospective_second_class_setups(
         bundle=bundle,
-        first_class_events=[anchor],
+        first_class_events=[anchor_envelope],
         symbol="XAUUSD",
         base_level="1M",
         as_of_root_l0_idx=5,

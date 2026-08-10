@@ -15,7 +15,10 @@ from time import perf_counter
 
 from .l0_movement_classifier import classify_l0_same_level_walks
 from .final_walk_repair import repair_final_same_level_walks
-from .final_walk_audit import audit_final_same_level_walks
+from .final_walk_audit import (
+    audit_final_same_level_walks,
+    classify_final_walk_issue_severity,
+)
 
 
 MIN_RECURSIVE_LEVEL = 1
@@ -98,17 +101,44 @@ def project_confirmed_walks_to_next_level(
 
     ``final_units`` supply the selected boundaries; the input canonical atoms
     supply the true price/time range and recursive root-L0 provenance.  Pending
-    boundary fragments are intentionally absent because they are not confirmed
-    same-level walks and therefore cannot become higher-level segments.
+    boundary fragments are intentionally absent because they are not same-level
+    walks.  A walk whose lifecycle is not yet confirmed is also *not* a
+    higher-level input: it remains available in ``final_units`` and the
+    diagnostic/report payload for watch/display consumers, but must never be
+    recursively projected or fed to BSP.  This keeps the formal level
+    contract explicitly confirmed while preserving the append/replay seam in
+    the lower-level classifier.
     """
     by_idx = {int(row["idx"]): dict(row) for row in input_segments if row.get("idx") is not None}
     min_input_idx = min(by_idx, default=0)
     max_input_idx = max(by_idx, default=0)
-    all_walks = [
+    ordered_final_units = [
         dict(row)
         for row in level_payload.get("final_units") or []
+        if row.get("start_seg_idx") is not None and row.get("end_seg_idx") is not None
+    ]
+    ordered_final_units.sort(
+        key=lambda row: (
+            int(row.get("start_seg_idx", 0)),
+            int(row.get("end_seg_idx", 0)),
+            int(row.get("final_unit_id", 0)),
+        )
+    )
+    all_walks = [
+        dict(row)
+        for row in ordered_final_units
         if str(row.get("unit_type") or "") == "walk"
     ]
+    suffix_pending_units = [
+        row
+        for row in ordered_final_units
+        if str(row.get("unit_type") or "") == "boundary_pending"
+        and int(row.get("end_seg_idx", -1)) == max_input_idx
+    ]
+    suffix_pending_start = min(
+        (int(row.get("start_seg_idx", max_input_idx + 1)) for row in suffix_pending_units),
+        default=None,
+    )
     middle_projection_hard_gap = [
         row
         for row in all_walks
@@ -126,11 +156,43 @@ def project_confirmed_walks_to_next_level(
     ]
     walks.sort(key=lambda row: (int(row["start_seg_idx"]), int(row["end_seg_idx"]), int(row.get("final_unit_id", 0))))
 
+    def direct_suffix_pending_predecessor(
+        walk: Mapping[str, Any],
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Return whether ``walk`` is immediately before the physical tail.
+
+        A pending suffix invalidates only its direct predecessor.  Earlier
+        historical walks remain confirmed; propagating one frontier flag over
+        the whole level would repaint every prior atom.
+        """
+        if suffix_pending_start is None:
+            return False, None
+        walk_end = int(walk.get("end_seg_idx", -1))
+        if walk_end + 1 != int(suffix_pending_start):
+            return False, None
+        pending = next(
+            (
+                row
+                for row in suffix_pending_units
+                if int(row.get("start_seg_idx", -1)) == int(suffix_pending_start)
+            ),
+            None,
+        )
+        return True, pending
+
     for walk in walks:
         source_indices = [int(value) for value in walk.get("segment_indices") or [] if int(value) in by_idx]
         if not source_indices:
             continue
         source_rows = [by_idx[value] for value in source_indices]
+        unconfirmed_source_indices = [
+            int(source.get("idx"))
+            for source in source_rows
+            if source.get("is_sure") is False
+            and source.get("idx") is not None
+        ]
+        source_atoms_all_confirmed = not unconfirmed_source_indices
+        right_suffix_pending, right_pending_unit = direct_suffix_pending_predecessor(walk)
         root_indices: list[int] = []
         for source in source_rows:
             for root_idx in _root_l0_indices(source):
@@ -144,6 +206,26 @@ def project_confirmed_walks_to_next_level(
         # wrong-direction segment and often create adjacent same-direction L1.
         if source_walk_direction != direction:
             continue
+        confirmation_reasons: list[str] = []
+        if unconfirmed_source_indices:
+            confirmation_reasons.append("contains_unconfirmed_source_atom")
+        if right_suffix_pending:
+            confirmation_reasons.append("direct_physical_suffix_boundary_pending")
+        is_sure = bool(source_atoms_all_confirmed and not right_suffix_pending)
+        # Keep pending rows in this diagnostic projection so callers can draw
+        # a revocable tail/watch segment.  The authoritative recursive loop
+        # filters them through ``_formal_next_segments`` before using them as
+        # the next level's input; they therefore never reach formal levels or
+        # BSP despite remaining visible in the report.
+        confirmation_status = "confirmed" if is_sure else "pending"
+        right_pending_range = (
+            [
+                int(right_pending_unit.get("start_seg_idx", -1)),
+                int(right_pending_unit.get("end_seg_idx", -1)),
+            ]
+            if right_pending_unit is not None
+            else None
+        )
         local_idx = len(projected) + 1
         projected.append(
             {
@@ -157,7 +239,32 @@ def project_confirmed_walks_to_next_level(
                 "low": min(float(row.get("low", min(float(row.get("p1", 0.0)), float(row.get("p2", 0.0))))) for row in source_rows),
                 "dir": _direction_token(direction),
                 "direction": direction,
-                "is_sure": True,
+                "is_sure": is_sure,
+                "confirmation_status": confirmation_status,
+                "confirmation_reason": "+".join(confirmation_reasons) or "all_source_atoms_confirmed",
+                # Compact delivery names are part of the audited contract;
+                # retain the longer aliases above for compatibility.
+                "source_all_atoms_sure": bool(source_atoms_all_confirmed),
+                "source_followed_by_boundary_pending": bool(right_suffix_pending),
+                "confirmation_state": confirmation_status,
+                "source_atoms_all_confirmed": bool(source_atoms_all_confirmed),
+                "source_atom_unconfirmed_indices": unconfirmed_source_indices,
+                "source_walk_right_boundary_pending": bool(right_suffix_pending),
+                "source_walk_right_boundary_pending_range": right_pending_range,
+                "confirmation_metadata": {
+                    "rule": (
+                        "source_atoms_non_false_and_no_direct_physical_suffix_"
+                        "boundary_pending"
+                    ),
+                    "status": confirmation_status,
+                    "confirmation_state": confirmation_status,
+                    "source_all_atoms_sure": bool(source_atoms_all_confirmed),
+                    "source_followed_by_boundary_pending": bool(right_suffix_pending),
+                    "source_atoms_all_confirmed": bool(source_atoms_all_confirmed),
+                    "source_atom_unconfirmed_indices": unconfirmed_source_indices,
+                    "direct_suffix_pending_predecessor": bool(right_suffix_pending),
+                    "direct_suffix_pending_range": right_pending_range,
+                },
                 "source": "recursive_same_level_confirmed_walk",
                 "source_level": str(input_level),
                 "source_level_local_indices": source_indices,
@@ -179,6 +286,22 @@ def project_confirmed_walks_to_next_level(
             }
         )
     return projected
+
+
+def _formal_next_segments(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Return only explicitly confirmed rows eligible for recursion/publication.
+
+    Pending terminal/tail projections stay in the per-level report for
+    watch/display diagnostics, but the recursive state machine and the formal
+    sidepath bundle must consume a confirmed-only sequence.  Missing
+    ``is_sure`` is retained for backward-compatible compact fixtures; only an
+    explicit ``False`` is an unconfirmed lifecycle state.
+    """
+    return [
+        dict(row)
+        for row in rows
+        if isinstance(row, Mapping) and row.get("is_sure") is not False
+    ]
 
 
 def _validate_recursive_level(
@@ -247,6 +370,12 @@ def _validate_recursive_level(
         and int(row.get("end_seg_idx", -1)) < max_input_idx
     ]
     hard_gap_ids = [int(row.get("final_unit_id", -1)) for row in hard_gap_rows]
+    suffix_pending_starts = [
+        int(row.get("start_seg_idx", max_input_idx + 1))
+        for row in units
+        if str(row.get("unit_type") or "") == "boundary_pending"
+        and int(row.get("end_seg_idx", -1)) == max_input_idx
+    ]
     coverage_counts: dict[int, int] = {}
     for unit in units:
         for value in unit.get("segment_indices") or []:
@@ -270,6 +399,16 @@ def _validate_recursive_level(
             if not indices:
                 nonprojectable_ids.append(int(walk.get("final_unit_id", -1)))
                 continue
+            # A walk containing an explicitly unconfirmed source atom, or the
+            # direct predecessor of a physical suffix-pending unit, remains a
+            # watch/display diagnostic and is intentionally omitted from the
+            # formal next-level projection.
+            if any(by_idx[idx].get("is_sure") is False for idx in indices):
+                nonprojectable_ids.append(int(walk.get("final_unit_id", -1)))
+                continue
+            if any(int(indices[-1]) + 1 == start for start in suffix_pending_starts):
+                nonprojectable_ids.append(int(walk.get("final_unit_id", -1)))
+                continue
             first, last = by_idx[indices[0]], by_idx[indices[-1]]
             geometry = "up" if float(last["p2"]) >= float(first["p1"]) else "down"
             if str(walk.get("direction") or "") != geometry:
@@ -281,6 +420,10 @@ def _validate_recursive_level(
         else all(
             int(row.get("start_seg_idx", -1)) == min_input_idx
             or int(row.get("end_seg_idx", -1)) == max_input_idx
+            or any(
+                int(row.get("end_seg_idx", -1)) + 1 == int(start)
+                for start in suffix_pending_starts
+            )
             for row in nonprojectable_rows
         )
     )
@@ -443,6 +586,60 @@ def _normalize_boundary_units_after_fallback(
         for row in (dict(audit or {}).get("unit_audits") or [])
         if isinstance(row, Mapping)
     ]
+
+    source_by_idx = {
+        int(row.get("idx")): dict(row)
+        for row in input_segments
+        if isinstance(row, Mapping) and row.get("idx") is not None
+    }
+
+    # Lifecycle confirmation is causal at the frontier.  A false source atom
+    # in a physical suffix walk is not legal historical structure and must be
+    # carried as one pending edge.  The same false atom inside the historical
+    # body is *not* converted into an internal pending gap: keep the walk for
+    # audit/provenance but block only its recursive promotion.
+    for row in normalized:
+        if str(row.get("unit_type") or "") != "walk":
+            continue
+        source_indices = [
+            int(value)
+            for value in row.get("segment_indices") or []
+            if int(value) in source_by_idx
+        ]
+        false_source_indices = [
+            int(value)
+            for value in source_indices
+            if source_by_idx[value].get("is_sure") is False
+        ]
+        if not false_source_indices:
+            continue
+        start = int(row.get("start_seg_idx", -1))
+        end = int(row.get("end_seg_idx", -1))
+        if end == max_input_idx:
+            original_layer = str(row.get("source_layer") or "")
+            row.update(
+                {
+                    "unit_type": "boundary_pending",
+                    "is_sure": False,
+                    "boundary_pending_side": "both" if start == min_input_idx else "suffix",
+                    "boundary_pending_reason": "contains_unconfirmed_source_atom_at_physical_suffix",
+                    "boundary_pending_original_unit_type": "walk",
+                    "boundary_pending_source_atom_indices": false_source_indices,
+                    "boundary_pending_original_source_layer": original_layer,
+                }
+            )
+            row.pop("recursive_projection_blocked", None)
+            row.pop("recursive_projection_block_reason", None)
+            row.pop("recursive_projection_block_issue_types", None)
+            continue
+        _mark_recursive_projection_blocked(
+            row,
+            reason="contains_unconfirmed_source_atom_outside_physical_suffix",
+            issue_types=("contains_unconfirmed_source_atom",),
+            side="prefix" if start == min_input_idx else "middle",
+        )
+        row["recursive_projection_block_source_atom_indices"] = false_source_indices
+
     for row in normalized:
         if str(row.get("unit_type") or "") != "boundary_pending":
             continue
@@ -552,6 +749,15 @@ def _normalize_boundary_units_after_fallback(
         end = int(row.get("end_seg_idx", -1))
         issue_types = [str(item) for item in audit_row.get("issue_types") or []]
         if end == max_input_idx:
+            continue
+        if classify_final_walk_issue_severity(
+            audit_row,
+            input_segment_count=len(input_segments),
+        ) == "minor_endpoint_deviation":
+            # A one-segment endpoint displacement is a visible audit finding,
+            # not evidence that this confirmed historical walk is unsafe to
+            # project.  Keep its coverage/provenance and allow one next-level
+            # atom; only severe failures are projection-blocked below.
             continue
         if start == 1 and set(issue_types) == {"endpoint_not_at_required_extremes"}:
             row.update(
@@ -665,19 +871,21 @@ def _classify_recursive_level(
         input_level=level_name,
         output_level=next_level_name,
     )
+    formal_next_segments = _formal_next_segments(next_segments)
     projection_ms = (perf_counter() - projection_started) * 1000.0
     return {
         "level": level_name,
         "next_level": next_level_name,
         "input_segment_count": int(len(current_segments)),
-        "output_segment_count": int(len(next_segments)),
+        "output_segment_count": int(len(formal_next_segments)),
         "validation": _validate_recursive_level(
             level_payload=payload,
             input_segments=current_segments,
-            next_segments=next_segments,
+            next_segments=formal_next_segments,
         ),
         "payload": payload,
         "next_segments": next_segments,
+        "formal_next_segments": formal_next_segments,
         "timings_ms": {
             "classifier": round(classifier_ms, 3),
             "fallback_repair": round(repair_ms, 3),
@@ -817,19 +1025,21 @@ def _classify_l0_global_tail_entry(
         input_level=level_name,
         output_level=next_level_name,
     )
+    formal_next_segments = _formal_next_segments(next_segments)
     projection_ms = (perf_counter() - projection_started) * 1000.0
     return {
         "level": level_name,
         "next_level": next_level_name,
         "input_segment_count": len(tail_input),
-        "output_segment_count": len(next_segments),
+        "output_segment_count": len(formal_next_segments),
         "validation": _validate_recursive_level(
             level_payload=payload,
             input_segments=tail_input,
-            next_segments=next_segments,
+            next_segments=formal_next_segments,
         ),
         "payload": payload,
         "next_segments": next_segments,
+        "formal_next_segments": formal_next_segments,
         "timings_ms": {
             "classifier": round(classifier_ms, 3),
             "fallback_repair": round(repair_ms, 3),
@@ -1005,19 +1215,21 @@ def _classify_global_full_repair_entry(
         input_level=level_name,
         output_level=next_level_name,
     )
+    formal_next_segments = _formal_next_segments(next_segments)
     projection_ms = (perf_counter() - projection_started) * 1000.0
     return {
         "level": level_name,
         "next_level": next_level_name,
         "input_segment_count": int(len(current_segments)),
-        "output_segment_count": len(next_segments),
+        "output_segment_count": len(formal_next_segments),
         "validation": _validate_recursive_level(
             level_payload=payload,
             input_segments=current_segments,
-            next_segments=next_segments,
+            next_segments=formal_next_segments,
         ),
         "payload": payload,
         "next_segments": next_segments,
+        "formal_next_segments": formal_next_segments,
         "timings_ms": {
             "classifier": 0.0,
             "fallback_repair": round(repair_ms, 3),
@@ -1056,7 +1268,11 @@ def classify_same_level_recursive(
             break
         entry = _classify_recursive_level(current_segments, symbol=symbol, level_name=level_name)
         levels.append(entry)
-        next_segments = entry["next_segments"]
+        # The classifier/report contract retains the pending predecessor as a
+        # white-line diagnostic atom so append-prefix replay can confirm it
+        # causally later.  Publication adapters use ``formal_next_segments``
+        # and never expose that row as an official higher-level segment.
+        next_segments = entry.get("next_segments") or []
         if not next_segments:
             break
         current_segments = next_segments
@@ -1282,7 +1498,11 @@ def _dependency_ranges_from_state(state: Mapping[str, Any], input_count: int) ->
         for key in ("boundary_pending", "residual", "dynamic_units"):
             for row in raw_level.get(key) or []:
                 if isinstance(row, Mapping):
-                    add_range(_segment_root_range(row))
+                    # A compact pending record may carry a conservative
+                    # dependency ``root_range`` that intentionally starts
+                    # before the source atoms retained on the unit itself.
+                    # Prefer that explicit range for closure accounting.
+                    add_range(row.get("root_range") or _segment_root_range(row))
         for position, row in enumerate(final_units):
             # The terminal unit is the only confirmed walk whose right edge
             # can move on an append.  Additional units are included only when
@@ -1356,6 +1576,15 @@ def _dependency_closure(state: Mapping[str, Any], input_count: int) -> dict[str,
         if scoped:
             level_ranges[str(level_name)] = scoped
             level_root_starts[str(level_name)] = min(row[0] for row in scoped)
+    l1_state = (state.get("levels") or {}).get("L1")
+    l1_requires_root_replay = bool(
+        isinstance(l1_state, Mapping)
+        and any(
+            str(row.get("boundary_pending_side") or "") == "both"
+            for row in l1_state.get("boundary_pending") or ()
+            if isinstance(row, Mapping)
+        )
+    )
     # A lower-level projection is also the input atom that can move the next
     # recursive level.  Propagate only one adjacent level of that dependency
     # downwards: L0 must cover the live L1 frontier, L1 must cover L2, etc.
@@ -1368,6 +1597,11 @@ def _dependency_closure(state: Mapping[str, Any], input_count: int) -> dict[str,
         key=lambda value: int(str(value).lstrip("L") or 0),
     )
     for level_name in ordered_levels:
+        if level_name == "L0" and not l1_requires_root_replay:
+            # Do not let a historical L2 head residue widen an otherwise local
+            # L0 tail replay.  The L1-both case above is the explicit seam that
+            # requires root-one recovery.
+            continue
         level_number = int(str(level_name).lstrip("L") or 0)
         child_name = f"L{level_number + 1}"
         child_root = level_root_starts.get(child_name)
@@ -1377,13 +1611,51 @@ def _dependency_closure(state: Mapping[str, Any], input_count: int) -> dict[str,
             int(level_root_starts[level_name]),
             int(child_root),
         )
-    # A higher-level repair seam can reach farther left than the terminal L0
-    # atom.  Once each compact level has its own closure, the root replay
-    # boundary is the minimum of *all* propagated starts; considering only
-    # L0 would reject a valid warm-up replacement before the terminal atom.
-    start_candidates = [int(row[0]) for row in ranges]
-    start_candidates.extend(int(value) for value in level_root_starts.values())
-    start = min(start_candidates) if start_candidates else _ROOT_INDEX_BASE
+    # Root replay is anchored by the mutable L0 frontier.  A completely
+    # unresolved L1 boundary (``side=both``) is the one exception: its source
+    # projection omitted a physical prefix, so the next append must replay from
+    # root one to prove that seam.  Higher-level head residues (for example an
+    # L2 two-atom prefix) are already isolated by the persisted lower-level
+    # projections and must not widen a local tail replay back into history.
+    if l1_requires_root_replay:
+        start = _ROOT_INDEX_BASE
+    else:
+        start = min((int(row[0]) for row in ranges), default=_ROOT_INDEX_BASE)
+        # A suffix pending unit still needs a causal guard from the nearest
+        # earlier walk with the same direction.  Derive that whole-unit seam
+        # from the persisted partition (never a fixed bar warm-up) so the
+        # incremental classifier can preserve alternating direction at the
+        # append boundary.
+        l0_state = (state.get("levels") or {}).get("L0")
+        if isinstance(l0_state, Mapping):
+            units = [
+                row
+                for row in l0_state.get("final_units") or ()
+                if isinstance(row, Mapping)
+            ]
+            if units and str(units[-1].get("unit_type") or "") in {
+                "boundary_pending",
+                "residual",
+            }:
+                predecessor_index = len(units) - 2
+                predecessor = (
+                    units[predecessor_index]
+                    if predecessor_index >= 0
+                    else None
+                )
+                direction = str((predecessor or {}).get("direction") or "")
+                if direction:
+                    for row in reversed(units[: max(0, predecessor_index)]):
+                        if str(row.get("unit_type") or "") != "walk":
+                            continue
+                        if str(row.get("direction") or "") != direction:
+                            continue
+                        span = _segment_root_range(row)
+                        if span is not None:
+                            start = min(start, int(span[0]))
+                            break
+    if "L0" in level_root_starts:
+        level_root_starts["L0"] = min(int(level_root_starts["L0"]), int(start))
     end = max(row[1] for row in ranges)
     # The persisted terminal unit already carries the classifier's complete
     # seam state.  Do not add a fixed predecessor index/count here: if the
@@ -1466,6 +1738,7 @@ def _state_level_from_entry(
     ]
     roots: list[dict[str, Any]] = []
     next_segments = [row for row in entry.get("next_segments") or [] if isinstance(row, Mapping)]
+    formal_next_segments = _formal_next_segments(next_segments)
     for position, row in enumerate(next_segments):
         root_range = _segment_root_range(row)
         if root_range:
@@ -1479,7 +1752,7 @@ def _state_level_from_entry(
         "level": str(entry.get("level") or ""),
         "next_level": str(entry.get("next_level") or ""),
         "input_segment_count": int(entry.get("input_segment_count") or len(payload.get("segments") or [])),
-        "output_segment_count": int(entry.get("output_segment_count") or len(entry.get("next_segments") or [])),
+        "output_segment_count": int(entry.get("output_segment_count") or len(formal_next_segments)),
         "segments": segments,
         "classifier_segments": [
             dict(row) for row in classifier_source if isinstance(row, Mapping)
@@ -1492,6 +1765,7 @@ def _state_level_from_entry(
         "audit": dict((payload.get("fallback_repair") or {}).get("after_audit") or {}),
         "fallback_repair": dict(payload.get("fallback_repair") or {}),
         "next_segments": [dict(row) for row in entry.get("next_segments") or [] if isinstance(row, Mapping)],
+        "formal_next_segments": formal_next_segments,
         "root_provenance": roots,
     }
 
@@ -1520,10 +1794,25 @@ def _build_next_state(
             previous_entry = report_levels[level_index - 1]
             level_segments = [
                 dict(row)
-                for row in previous_entry.get("next_segments") or []
+                for row in (previous_entry.get("formal_next_segments") or previous_entry.get("next_segments") or [])
                 if isinstance(row, Mapping)
             ]
         level_state = _state_level_from_entry(entry, segments_override=level_segments)
+        # When the first recursive level is entirely a physical boundary
+        # residual, the omitted L0 prefix is part of the append dependency even
+        # though the pending unit's direct provenance starts later.  Persist
+        # that conservative root closure in the compact dependency lane; keep
+        # ``final_units`` provenance untouched for public structure consumers.
+        if str(entry.get("level") or "") == "L1":
+            pending_rows = level_state.get("boundary_pending") or []
+            if any(
+                str(row.get("boundary_pending_side") or "") == "both"
+                for row in pending_rows
+                if isinstance(row, Mapping)
+            ):
+                for row in pending_rows:
+                    if isinstance(row, dict):
+                        row["root_range"] = [_ROOT_INDEX_BASE, len(rows)]
         levels[str(entry.get("level") or "")] = level_state
     core: dict[str, Any] = {
         "schema_version": _STATE_SCHEMA_VERSION,
@@ -2155,10 +2444,19 @@ def _stitch_level_entry(
     payload["final_units"] = units
     payload["fallback_repair"] = dict(tail_payload.get("fallback_repair") or {})
     payload = _refresh_stitched_fallback_audit(payload)
+    # ``next_segments`` deliberately retains unresolved terminal/watch rows so
+    # the public incremental report is structurally equivalent to a cold
+    # replay (and diagnostic consumers can still display the pending tail).
+    # Recursive projection/coverage contracts, however, are defined only over
+    # confirmed atoms: a pending row must not be counted as a formal input to
+    # the next level.  Validate the same formal projection that
+    # ``_classify_recursive_level`` uses while preserving the complete watch
+    # list in the returned entry.
+    formal_output_rows = _formal_next_segments(output_rows)
     validation = _validate_recursive_level(
         level_payload=payload,
         input_segments=input_rows,
-        next_segments=output_rows,
+        next_segments=formal_output_rows,
     )
     required = (
         "boundary_pending_only_at_edges",
@@ -2178,10 +2476,11 @@ def _stitch_level_entry(
         "level": level_name,
         "next_level": f"L{int(str(level_name).lstrip('L') or 0) + 1}",
         "input_segment_count": len(input_rows),
-        "output_segment_count": len(output_rows),
+        "output_segment_count": len(formal_output_rows),
         "validation": validation,
         "payload": payload,
         "next_segments": output_rows,
+        "formal_next_segments": formal_output_rows,
         "timings_ms": dict(tail_entry.get("timings_ms") or {}),
     }
 
@@ -2258,10 +2557,11 @@ def _stitch_incremental_report(
         payload["final_units"] = units
         payload["fallback_repair"] = dict(tail_payload.get("fallback_repair") or {})
         payload = _refresh_stitched_fallback_audit(payload)
+        formal_output_rows = _formal_next_segments(output_rows)
         validation = _validate_recursive_level(
             level_payload=payload,
             input_segments=input_rows,
-            next_segments=output_rows,
+            next_segments=formal_output_rows,
         )
         required = (
             "boundary_pending_only_at_edges",
@@ -2278,10 +2578,11 @@ def _stitch_incremental_report(
                 "level": level,
                 "next_level": f"L{level_number + 1}",
                 "input_segment_count": len(input_rows),
-                "output_segment_count": len(output_rows),
+                "output_segment_count": len(formal_output_rows),
                 "validation": validation,
                 "payload": payload,
                 "next_segments": output_rows,
+                "formal_next_segments": formal_output_rows,
                 "timings_ms": dict(tail.get("timings_ms") or {}),
             }
         )

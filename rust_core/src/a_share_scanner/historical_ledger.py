@@ -337,9 +337,7 @@ def _default_rule_epoch_components() -> dict[str, str]:
     except Exception as exc:  # pragma: no cover - maintenance-only import path
         raise LedgerIntegrityError("BSP rules revision is unavailable") from exc
     try:
-        from chan_recursive_engine.pipeline.same_level_delivery import (
-            sidepath_algorithm_revision,
-        )
+        from chan_recursive_engine.production_api import sidepath_algorithm_revision
     except Exception as exc:  # pragma: no cover - maintenance-only import path
         raise LedgerIntegrityError("sidepath algorithm revision is unavailable") from exc
     bsp_revision = str(BSP_RULES_REVISION or "").strip()
@@ -431,9 +429,7 @@ def historical_rules_fingerprint(
             raise LedgerIntegrityError("BSP rules revision is unavailable") from exc
     if not sidepath_revision:
         try:
-            from chan_recursive_engine.pipeline.same_level_delivery import (
-                sidepath_algorithm_revision,
-            )
+            from chan_recursive_engine.production_api import sidepath_algorithm_revision
 
             sidepath_revision = str(sidepath_algorithm_revision())
         except Exception as exc:

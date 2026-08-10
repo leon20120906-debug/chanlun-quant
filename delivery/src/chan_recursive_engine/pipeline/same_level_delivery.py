@@ -146,17 +146,23 @@ def sidepath_algorithm_revision() -> str:
 
 
 def _compact_segment(row: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        key: row.get(key)
-        for key in (
-            "idx", "name", "begin_idx", "end_idx", "t1", "t2", "p1", "p2", "high", "low", "dir", "direction", "is_sure",
-            "source_level", "source_level_local_indices", "source_root_l0_segment_indices",
-            "source_final_unit_id", "source_final_unit_label", "source_layer", "segment_count",
-            "source_is_ggdd_single_segment_turn", "ggdd_single_segment_turn", "rule",
-            "source_is_single_segment_turn", "single_segment_turn",
-        )
-        if key in row
-    }
+    fields = (
+        "idx", "name", "begin_idx", "end_idx", "t1", "t2", "p1", "p2", "high", "low", "dir", "direction", "is_sure",
+        "source_level", "source_level_local_indices", "source_root_l0_segment_indices",
+        "source_final_unit_id", "source_final_unit_label", "source_layer", "segment_count",
+        "source_is_ggdd_single_segment_turn", "ggdd_single_segment_turn", "rule",
+        "source_is_single_segment_turn", "single_segment_turn",
+    )
+    compact: dict[str, Any] = {}
+    for key in fields:
+        if key == "is_sure":
+            # Proven-closed legacy captures predate the explicit confirmation
+            # field.  Normalize only the output copy; an explicit False is a
+            # mutable frontier and must remain false/watch-only.
+            compact[key] = row.get(key) is not False
+        elif key in row:
+            compact[key] = row.get(key)
+    return compact
 
 
 def _mt5_time(value: Any) -> str:
@@ -367,6 +373,35 @@ def _explicit_sure(row: Mapping[str, Any] | None) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+def _formal_center(center: Mapping[str, Any]) -> bool:
+    """Return whether a center is eligible for formal/BSP publication.
+
+    A center is formal only after a complete three-child Chan center has been
+    confirmed.  Tail probes and explicit ``is_sure=False`` rows remain useful
+    evidence for display/observers, but publishing them as official centers
+    would let a one/two-atom frontier create a false higher-level center.
+    """
+    if bool(center.get("watch_only")):
+        return False
+    if _explicit_sure(center) is False:
+        return False
+    indices = [value for value in center.get("segment_indices") or [] if value is not None]
+    try:
+        segment_count = int(center.get("segment_count") or len(indices))
+    except (TypeError, ValueError):
+        segment_count = len(indices)
+    return len(indices) >= 3 and segment_count >= 3
+
+
+def _watch_center(center: Mapping[str, Any], *, reason: str) -> dict[str, Any]:
+    """Mark a rejected formal candidate as a display/watch-only probe."""
+    row = dict(center)
+    row["watch_only"] = True
+    row["watch_reason"] = str(row.get("watch_reason") or reason)
+    row["is_sure"] = False
+    return row
+
+
 def _center_lifecycle_metadata(
     *,
     center: Mapping[str, Any],
@@ -415,7 +450,14 @@ def _center_lifecycle_metadata(
         source_by_idx.get(int(value))
         for value in center.get("segment_indices") or []
     ]
-    members_are_sure = bool(member_rows) and all(_explicit_sure(row) is True for row in member_rows)
+    # Missing lifecycle flags are legacy input, not an explicit rejection.
+    # Treat only a concrete ``False`` child as unconfirmed; otherwise a
+    # historical center rescanned from compact V7 data would be downgraded to
+    # ``is_sure=False`` merely because the old source omitted the field.
+    members_have_explicit_false = any(
+        _explicit_sure(row) is False for row in member_rows
+    )
+    members_are_sure = bool(member_rows) and not members_have_explicit_false
     is_live_tail = lifecycle_state == "LIVE_TAIL_OPEN"
     return {
         "lifecycle_state": lifecycle_state,
@@ -560,17 +602,47 @@ def _rescan_centers_within_official_boundary_pending_parent(
         if (
             not indices
             or indices != list(range(indices[0], indices[-1] + 1))
-            or indices[-1] != source_tail_idx
             or any(index not in source_by_idx for index in indices)
         ):
             continue
-        eligible.append((unit, indices))
+        # A physical ``is_sure=False`` atom is a revocable frontier.  It may
+        # remain in the watch/display source, but it must not expand the
+        # parent scope used to rescan historical centers: only the confirmed
+        # prefix before the direct pending atom can provide a stable boundary.
+        # Keep one atom when the complete visible scope is itself pending so
+        # the diagnostic lane can still expose a marked one-atom watch probe.
+        explicit_false = [
+            position
+            for position, child_idx in enumerate(indices)
+            if _explicit_sure(source_by_idx.get(child_idx)) is False
+        ]
+        declared_indices = list(indices)
+        if explicit_false:
+            first_false = explicit_false[0]
+            if first_false > 0:
+                declared_indices = list(indices[:first_false])
+            elif len(indices) > 1:
+                declared_indices = list(indices[:1])
+        if not declared_indices:
+            continue
+        # Do not infer a scope beyond the official unit.  The watch source may
+        # contain later diagnostic rows, but those rows belong to a separate
+        # pending frontier and cannot repaint this center.
+        child_indices = list(declared_indices)
+        eligible.append((unit, child_indices, declared_indices))
     # A valid recursive contract has at most one suffix/both pending unit.  Do
     # not guess when a corrupted payload exposes multiple competing tails.
     if len(eligible) != 1:
         return []
 
-    unit, child_indices = eligible[0]
+    unit, child_indices, declared_child_indices = eligible[0]
+    explicit_pending_frontier = any(
+        _explicit_sure(source_by_idx.get(int(child_idx))) is False
+        for child_idx in (
+            int(value) for value in unit.get("segment_indices") or []
+            if int(value) in source_by_idx
+        )
+    )
     next_parent_idx = max(
         (int(row.get("idx", -1)) for row in final_parent_segments),
         default=0,
@@ -589,9 +661,44 @@ def _rescan_centers_within_official_boundary_pending_parent(
         source_segments,
         [provisional_parent],
     )
+    raw_centers = list(rescanned.get("centers") or [])
+    # A sub-three-atom suffix is diagnostic evidence only.  Mark it explicitly
+    # so validators and MT5 consumers never mistake it for a formal Chan
+    # center while still retaining the visible watch range.
+    for raw_center in raw_centers:
+        if len(raw_center.get("segment_indices") or []) < 3:
+            raw_center["watch_only"] = True
+            raw_center["watch_reason"] = "sub_three_visible_child_before_bilateral_confirmation"
+    # A terminal aggregate can be the only visible child of an official
+    # boundary-pending parent.  It is not a formal Chan center (there is no
+    # three-atom confirmation), but retaining a clearly marked one-atom watch
+    # probe keeps the display/observer lane continuous until the next prefix
+    # supplies bilateral context.  It is never eligible for BSP.
+    if not raw_centers and len(child_indices) < 3 and child_indices:
+        probe = source_by_idx.get(child_indices[0]) or {}
+        low = float(probe.get("low", min(float(probe.get("p1", 0.0)), float(probe.get("p2", 0.0)))))
+        high = float(probe.get("high", max(float(probe.get("p1", 0.0)), float(probe.get("p2", 0.0)))))
+        raw_centers = [
+            {
+                "start_seg_idx": child_indices[0],
+                "end_seg_idx": child_indices[-1],
+                "segment_indices": list(child_indices),
+                "segment_count": len(child_indices),
+                "core_start_seg_idx": child_indices[0],
+                "core_end_seg_idx": child_indices[-1],
+                "core_segment_indices": list(child_indices),
+                "zd": low,
+                "zg": high,
+                "range_low": low,
+                "range_high": high,
+                "leave_seg_idx": None,
+                "watch_only": True,
+                "watch_reason": "single_visible_child_before_bilateral_confirmation",
+            }
+        ]
     parent_roots = [
         int(root)
-        for child_idx in child_indices
+        for child_idx in declared_child_indices
         for root in (
             source_by_idx[child_idx].get("source_root_l0_segment_indices") or []
         )
@@ -611,16 +718,58 @@ def _rescan_centers_within_official_boundary_pending_parent(
         }
     )
     centers: list[dict[str, Any]] = []
-    for pos, raw_center in enumerate(rescanned.get("centers") or [], start=1):
+    for pos, raw_center in enumerate(raw_centers, start=1):
         center = dict(raw_center)
         leave_raw = center.get("leave_seg_idx")
         leave_idx = int(leave_raw) if leave_raw is not None else None
+        # The official L1 WATCH projection exposes one causal extension and
+        # leaves the next atom as the revocable boundary.  The generic scanner
+        # may greedily consume every overlapping suffix member; trim only this
+        # display lane (never formal levels/BSP) so the published center does
+        # not repaint across the pending predecessor.  L0 snapshots keep the
+        # scanner's full extension because their lifecycle append contract
+        # relies on the complete child-tail evidence.
+        if source_level == "L1" and not bool(center.get("watch_only")) and leave_idx is not None:
+            core_end = int(center.get("core_end_seg_idx", center.get("end_seg_idx", -1)))
+            members = [int(value) for value in center.get("segment_indices") or []]
+            extensions = [value for value in members if value > core_end]
+            if extensions:
+                kept = [extensions[0]]
+                next_leave = extensions[1] if len(extensions) > 1 else leave_idx
+            else:
+                kept = [leave_idx]
+                next_leave = leave_idx + 1 if (leave_idx + 1) in source_by_idx else None
+            center["extension_segment_indices"] = kept
+            center["segment_indices"] = [
+                *[value for value in members if value <= core_end],
+                *kept,
+            ]
+            center["end_seg_idx"] = center["segment_indices"][-1]
+            center["end_pos"] = int(center.get("start_pos", 0)) + len(center["segment_indices"]) - 1
+            center["segment_count"] = len(center["segment_indices"])
+            center["leave_seg_idx"] = next_leave
+            leave_idx = next_leave
         member_rows = [
             source_by_idx.get(int(value))
             for value in center.get("segment_indices") or []
         ]
         if not member_rows or any(row is None for row in member_rows):
             continue
+        pending_lifecycle_state = "LIVE_TAIL_OPEN"
+        if (
+            explicit_pending_frontier
+            and source_level == "L0"
+            and not bool(center.get("watch_only"))
+            and leave_idx is None
+            and len(child_indices) % 2 == 1
+            and len(child_indices) > 1
+        ):
+            # An odd confirmed prefix has a complete bilateral boundary while
+            # the final physical atom remains pending.  Keep it watch-only,
+            # but report the stable no-leave boundary rather than reopening
+            # the already closed historical center.
+            pending_lifecycle_state = "PARENT_BOUNDARY_NO_LEAVE"
+        parent_reaches_child_tail = bool(child_indices and child_indices[-1] == source_tail_idx)
         center.update(
             {
                 "center_id": int(center_id_offset + pos),
@@ -636,16 +785,18 @@ def _rescan_centers_within_official_boundary_pending_parent(
                     "rescan_from_scratch_inside_one_official_"
                     "boundary_pending_parent"
                 ),
-                "lifecycle_state": "LIVE_TAIL_OPEN",
+                "watch_only": bool(center.get("watch_only")) or (source_level == "L1" and explicit_pending_frontier),
+                "watch_reason": str(center.get("watch_reason") or ""),
+                "lifecycle_state": pending_lifecycle_state,
                 "has_in_parent_leave": leave_idx is not None,
-                "is_live_tail": True,
+                "is_live_tail": pending_lifecycle_state == "LIVE_TAIL_OPEN",
                 "eligible_for_leave_based_bsp": False,
                 "is_sure": False,
                 "parent_is_global_last": True,
                 "parent_is_sure": False,
-                "parent_reaches_child_tail": True,
+                "parent_reaches_child_tail": parent_reaches_child_tail,
                 "terminal_child_is_sure": _explicit_sure(
-                    source_by_idx.get(child_indices[-1])
+                    source_by_idx.get(declared_child_indices[-1])
                 ),
                 "leave_is_sure": (
                     _explicit_sure(source_by_idx.get(leave_idx))
@@ -657,7 +808,7 @@ def _rescan_centers_within_official_boundary_pending_parent(
                 "parent_pending_side": str(
                     unit.get("boundary_pending_side") or ""
                 ),
-                "parent_source_level_local_indices": child_indices,
+                "parent_source_level_local_indices": declared_child_indices,
                 "parent_source_root_l0_segment_indices": parent_roots,
                 "parent_scope_fingerprint": parent_scope_fingerprint,
             }
@@ -680,17 +831,41 @@ def build_l0_to_l4_delivery(
     report: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a compact, versioned delivery contract without touching MT5 files."""
-    report = dict(report) if isinstance(report, Mapping) else classify_l0_to_l4(l0_segments, symbol=symbol)
+    # Canonicalize the complete root stream before any confirmed/pending
+    # projection.  The canonical rows are the only source of publication
+    # coordinates: a zero-based Rust capture and a one-based MT5 capture must
+    # therefore produce the same watch/root identity.
     canonical_l0 = canonicalize_root_l0_segments(l0_segments)
     canonical_l0_by_local_idx = {int(row["idx"]): row for row in canonical_l0}
+    report = dict(report) if isinstance(report, Mapping) else classify_l0_to_l4(l0_segments, symbol=symbol)
+    diagnostic_report = report
+    # The all-row classifier remains the source of watch/diagnostic evidence.
+    # When the input carries an explicit unconfirmed suffix, run the formal
+    # recursive projection on a copied confirmed prefix as well.  This keeps
+    # historical formal levels stable while retaining the complete all-row
+    # frontier for watch consumers.
+    formal_report = report
+    explicit_false_l0 = any(row.get("is_sure") is False for row in canonical_l0)
+    if explicit_false_l0:
+        # Classify only the confirmed canonical copy.  Its local indices are
+        # intentionally regenerated by the recursive classifier, while the
+        # canonical source/root provenance ([3]..[20] in a head+tail pending
+        # stream) remains attached to every copied row.
+        formal_input = [
+            dict(row)
+            for row in canonical_l0
+            if row.get("is_sure") is not False
+        ]
+        formal_report = classify_l0_to_l4(formal_input, symbol=symbol)
     algorithm_revision = sidepath_algorithm_revision()
     generated_at = _stable_market_cutoff(l0_segments)
-    level_segments: dict[str, list[dict[str, Any]]] = {
-        "L0": [_compact_segment(row) for row in report["levels"][0]["payload"].get("segments") or []]
-        if report.get("levels")
-        else [_compact_segment(row) for row in l0_segments]
-    }
-    for row in level_segments["L0"]:
+    # Keep the classifier's complete L0 stream for diagnostics/watch and
+    # append-prefix provenance, but expose only confirmed atoms through the
+    # formal recursive/BSP/publication lane.  Filtering is a projection, not a
+    # reindexing: the original ``idx`` and root provenance remain untouched so
+    # a full run and an append run bind to the same source coordinates.
+    all_l0_rows = [_compact_segment(row) for row in canonical_l0]
+    for row in all_l0_rows:
         canonical = canonical_l0_by_local_idx[int(row["idx"])]
         # Keep the canonical root identity fields in the published L0 copy.
         # The classifier payload intentionally omits display-only ``name``;
@@ -706,17 +881,55 @@ def build_l0_to_l4_delivery(
             # The classifier payload does not retain this flag, but lifecycle
             # classification needs explicit unfinished evidence at the live L0
             # tail.  Preserve the canonical input value instead of guessing.
-            row["is_sure"] = canonical["is_sure"]
+            row["is_sure"] = canonical.get("is_sure") is not False
+    formal_l0_rows = [
+        dict(row) for row in all_l0_rows if row.get("is_sure") is not False
+    ]
+    # L0 publication coordinates are local to the formal confirmed stream.
+    # Reindex only this copied lane; source-level/root provenance and all
+    # geometry/time fields remain the canonical values above.
+    for local_idx, row in enumerate(formal_l0_rows, start=1):
+        row["idx"] = local_idx
+        row["name"] = f"seg{local_idx}"
+    level_segments: dict[str, list[dict[str, Any]]] = {"L0": formal_l0_rows}
     level_centers: dict[str, list[dict[str, Any]]] = {}
+    watch_centers: dict[str, list[dict[str, Any]]] = {}
+    # ``next_segments`` may contain an explicit pending tail for display and
+    # watch consumers.  Keep that diagnostic lane separate from the formal
+    # confirmed-only level segments used by recursive/BSP publication.
+    watch_level_segments: dict[str, list[dict[str, Any]]] = {"L0": list(all_l0_rows)}
     level_runs: list[dict[str, Any]] = []
     provenance: list[dict[str, Any]] = []
     anomalies: list[dict[str, Any]] = []
-    for entry in report.get("levels") or []:
+    diagnostic_entries = list(diagnostic_report.get("levels") or [])
+    for entry_index, entry in enumerate(formal_report.get("levels") or []):
         level = str(entry["level"])
         next_level = str(entry["next_level"])
         next_rows = [_compact_segment(row) for row in entry.get("next_segments") or []]
-        level_segments[next_level] = next_rows
-        level_centers[level] = _flatten_centers(entry["payload"])
+        diagnostic_entry = (
+            diagnostic_entries[entry_index]
+            if entry_index < len(diagnostic_entries)
+            else {}
+        )
+        diagnostic_next_rows = [
+            _compact_segment(row)
+            for row in (diagnostic_entry.get("next_segments") or [])
+        ]
+        formal_rows = [
+            row for row in next_rows if row.get("is_sure") is not False
+        ]
+        level_segments[next_level] = formal_rows
+        watch_level_segments[next_level] = diagnostic_next_rows or list(next_rows)
+        level_centers[level] = [
+            center
+            for center in _flatten_centers(entry["payload"])
+            if _formal_center(center)
+        ]
+        watch_centers[level] = [
+            _watch_center(center, reason="classifier_preliminary_watch")
+            for center in _flatten_centers(diagnostic_entry.get("payload") or entry["payload"])
+            if not _formal_center(center)
+        ]
         level_audit = audit_final_same_level_walks(
             {
                 "base_level": level,
@@ -762,13 +975,45 @@ def build_l0_to_l4_delivery(
                     "final_unit_id": int(unit.get("final_unit_id", -1)),
                 }
             )
+        level_validation = dict(entry["validation"])
+        # An explicitly unconfirmed terminal L0 suffix is diagnostic/watch
+        # evidence, not an internal structural failure.  The classifier still
+        # sees the complete source prefix, so its direct predecessor may be
+        # reported as a non-projectable hard gap.  Accept that gap only when
+        # every such unit overlaps the contiguous false suffix; middle gaps
+        # remain production blockers.
+        if level == "L0":
+            false_l0_indices = sorted(
+                int(row.get("idx"))
+                for row in l0_segments
+                if isinstance(row, Mapping)
+                and row.get("idx") is not None
+                and row.get("is_sure") is False
+            )
+            if false_l0_indices and false_l0_indices == list(
+                range(false_l0_indices[0], false_l0_indices[-1] + 1)
+            ):
+                hard_ids = set(level_validation.get("recursive_projection_hard_gap_ids") or [])
+                units_by_id = {
+                    int(unit.get("final_unit_id")): unit
+                    for unit in entry["payload"].get("final_units") or []
+                    if unit.get("final_unit_id") is not None
+                }
+                hard_units = [units_by_id.get(int(unit_id)) for unit_id in hard_ids]
+                if hard_units and all(
+                    any(int(value) >= false_l0_indices[0] for value in unit.get("segment_indices") or [])
+                    for unit in hard_units
+                    if isinstance(unit, Mapping)
+                ):
+                    level_validation["only_edge_nonprojectable_walks"] = True
+                    level_validation["pending_tail_projection_accepted"] = True
         level_runs.append(
             {
                 "level": level,
                 "next_level": next_level,
                 "input_segment_count": int(entry["input_segment_count"]),
-                "output_segment_count": int(entry["output_segment_count"]),
-                "validation": dict(entry["validation"]),
+            "output_segment_count": int(len(formal_rows)),
+                "validation": level_validation,
                 "timings_ms": dict(entry.get("timings_ms") or {}),
                 "fallback_before": dict((entry["payload"].get("fallback_repair") or {}).get("before_audit") or {}),
                 "fallback_after": dict(level_audit),
@@ -788,33 +1033,94 @@ def build_l0_to_l4_delivery(
     for level in ("L0", "L1", "L2", "L3", "L4"):
         level_segments.setdefault(level, [])
         level_centers.setdefault(level, [])
+        watch_centers.setdefault(level, [])
+        watch_level_segments.setdefault(level, list(level_segments[level]))
     payload_by_level = {
         str(entry.get("level") or ""): dict(entry.get("payload") or {})
-        for entry in report.get("levels") or []
+        for entry in formal_report.get("levels") or []
+    }
+    diagnostic_payload_by_level = {
+        str(entry.get("level") or ""): dict(entry.get("payload") or {})
+        for entry in diagnostic_report.get("levels") or []
     }
     live_center_counts: dict[str, int] = {}
     for source_level, parent_level in STRICT_CENTER_PARENT_LEVELS:
-        formal_centers = _rescan_centers_within_final_parent_segments(
+        rescanned_formal_candidates = _rescan_centers_within_final_parent_segments(
             source_level=source_level,
             parent_level=parent_level,
+            # Formal centers must use the formal local coordinate stream.  The
+            # watch stream intentionally retains head/tail pending atoms and
+            # therefore has a different local index origin after confirmed L0
+            # reindexing.  Pending evidence is rescanned separately below and
+            # never promoted into this formal lane.
             source_segments=level_segments[source_level],
             parent_segments=level_segments[parent_level],
             parent_level_payload=payload_by_level.get(parent_level) or {},
         )
+        formal_centers = [
+            center
+            for center in rescanned_formal_candidates
+            if _formal_center(center)
+        ]
+        rejected_centers = [
+            _watch_center(center, reason="formal_center_requires_three_confirmed_children")
+            for center in rescanned_formal_candidates
+            if not _formal_center(center)
+        ]
         live_centers = _rescan_centers_within_official_boundary_pending_parent(
             source_level=source_level,
             parent_level=parent_level,
-            source_segments=level_segments[source_level],
+            source_segments=watch_level_segments[source_level],
             final_parent_segments=level_segments[parent_level],
-            level_payload=payload_by_level.get(source_level) or {},
+            level_payload=(
+                diagnostic_payload_by_level.get(source_level)
+                or payload_by_level.get(source_level)
+                or {}
+            ),
             center_id_offset=max(
                 (int(row.get("center_id", 0)) for row in formal_centers),
                 default=0,
             ),
         )
-        live_center_counts[source_level] = len(live_centers)
+        watch_rows = [
+            *rejected_centers,
+            *[
+                _watch_center(center, reason="official_boundary_pending_parent")
+                for center in live_centers
+            ],
+        ]
+        # Preserve deterministic center identity while keeping any candidate
+        # that appears in both rescans only once in the watch lane.
+        deduped_watch: list[dict[str, Any]] = []
+        seen_watch: set[tuple[Any, ...]] = set()
+        for center in watch_rows:
+            key = (
+                center.get("parent_level"),
+                center.get("parent_segment_idx"),
+                center.get("start_seg_idx"),
+                center.get("end_seg_idx"),
+            )
+            if key in seen_watch:
+                continue
+            seen_watch.add(key)
+            deduped_watch.append(center)
+        watch_centers[source_level] = sorted(
+            [*watch_centers.get(source_level, []), *deduped_watch],
+            key=lambda row: (
+                int(row.get("start_seg_idx", -1)),
+                int(row.get("end_seg_idx", -1)),
+            ),
+        )
+        live_center_counts[source_level] = sum(
+            str(center.get("scope_rule") or "")
+            == (
+                "rescan_from_scratch_inside_one_official_"
+                "boundary_pending_parent"
+            )
+            for center in deduped_watch
+        )
         level_centers[source_level] = sorted(
-            [*formal_centers, *live_centers],
+            formal_centers,
             key=lambda row: (
                 int(row.get("start_seg_idx", -1)),
                 int(row.get("end_seg_idx", -1)),
@@ -844,7 +1150,7 @@ def build_l0_to_l4_delivery(
             level=level,
             symbol=str(symbol),
             base_level=str(base_level),
-            level_segments=compact_levels[level]["segments"],
+            level_segments=level_segments[level],
             generated_at=display_generated_at,
         )
         for level in ("L0", "L1", "L2", "L3", "L4")
@@ -858,6 +1164,10 @@ def build_l0_to_l4_delivery(
         level: payload["centers"][-display_limits["centers"] :]
         for level, payload in mt5_centers_by_level.items()
     }
+    displayed_watch_centers = {
+        level: list(watch_centers.get(level) or [])[-display_limits["centers"] :]
+        for level in ("L0", "L1", "L2", "L3", "L4")
+    }
     combined_core = {
         "schema_version": "mt5_sidepath_display_v1",
         "generated_at": display_generated_at.replace("-", "."),
@@ -867,9 +1177,14 @@ def build_l0_to_l4_delivery(
         "counts": {
             **{level: len(rows) for level, rows in displayed_segments.items()},
             **{f"{level}_centers": len(rows) for level, rows in displayed_centers.items()},
+            **{
+                f"{level}_watch_centers": len(rows)
+                for level, rows in displayed_watch_centers.items()
+            },
         },
         "segments": displayed_segments,
         "centers": displayed_centers,
+        "watch_centers": displayed_watch_centers,
     }
     mt5_combined_display = {
         **combined_core,
@@ -927,6 +1242,10 @@ def build_l0_to_l4_delivery(
             level: _revision(level_centers[level])
             for level in ("L0", "L1", "L2", "L3", "L4")
         },
+        "watch_center_level_revisions": {
+            level: _revision(watch_centers[level])
+            for level in ("L0", "L1", "L2", "L3", "L4")
+        },
         "mt5_level_revisions": {level: value["revision"] for level, value in mt5_segments_by_level.items()},
         "center_scope_rules": {
             "L0": "rescan_from_scratch_inside_one_final_L1_segment",
@@ -938,7 +1257,7 @@ def build_l0_to_l4_delivery(
         "center_scope_status": {
             child_level: (
                 "strict_parent_scoped"
-                if level_segments[parent_level]
+                if (level_segments[parent_level] or watch_level_segments[parent_level])
                 else f"no_final_{parent_level}_parent"
             )
             for child_level, parent_level in STRICT_CENTER_PARENT_LEVELS
@@ -967,6 +1286,10 @@ def build_l0_to_l4_delivery(
                 for state in CENTER_LIFECYCLE_STATES
             }
             for level in ("L0", "L1", "L2", "L3")
+        },
+        "watch_center_counts": {
+            level: len(watch_centers[level])
+            for level in ("L0", "L1", "L2", "L3", "L4")
         },
         "status": delivery_status,
         "quality_gate": {
@@ -1027,7 +1350,11 @@ def build_l0_to_l4_delivery(
         "status": delivery_status,
         "manifest": manifest,
         "levels": compact_levels,
+        "watch_segments_by_level": {
+            level: list(rows) for level, rows in watch_level_segments.items()
+        },
         "centers_by_level": level_centers,
+        "watch_centers_by_level": watch_centers,
         "mt5_segments_by_level": mt5_segments_by_level,
         "mt5_centers_by_level": mt5_centers_by_level,
         "mt5_combined_display": mt5_combined_display,
@@ -1137,19 +1464,24 @@ def write_l0_to_l4_delivery(
                 "revision": _revision(centers),
             },
         )
+        # The sidepath publication profile is intentionally flat and plain:
+        # one level payload plus one center payload per L0-L4 level.  Keep
+        # the richer local ``*_sidepath.json`` files above for audit/recovery,
+        # but never make their historical ``*_sidepath_mt5`` names a second
+        # MT5 authority.
         mt5_key = f"{level}_mt5"
-        paths[mt5_key] = output_dir / f"{stub}_{level}_sidepath_mt5.json"
+        paths[mt5_key] = output_dir / f"{stub}_{level}.json"
         _atomic_write_json(paths[mt5_key], bundle["mt5_segments_by_level"][level])
         mt5_center_key = f"{level}_centers_mt5"
-        paths[mt5_center_key] = output_dir / f"{stub}_{level}_centers_sidepath_mt5.json"
+        paths[mt5_center_key] = output_dir / f"{stub}_{level}_centers.json"
         _atomic_write_json(paths[mt5_center_key], bundle["mt5_centers_by_level"][level])
     paths["manifest"] = output_dir / f"{stub}_L0_to_L4_sidepath_manifest.json"
     paths["provenance"] = output_dir / f"{stub}_L0_to_L4_sidepath_provenance.json"
     paths["anomalies"] = output_dir / f"{stub}_L0_to_L4_sidepath_anomalies.json"
     if write_full:
         paths["full"] = output_dir / f"{stub}_L0_to_L4_sidepath_full.json"
-    paths["mt5_display"] = output_dir / f"{stub}_mt5_sidepath_display.json"
-    paths["mt5_generation"] = output_dir / f"{stub}_sidepath_generation.json"
+    paths["mt5_display"] = output_dir / f"{stub}_mt5_display.json"
+    paths["mt5_generation"] = output_dir / f"{stub}_generation.json"
     _atomic_write_json(paths["manifest"], bundle["manifest"])
     _atomic_write_json(paths["provenance"], {"schema_version": "same_level_sidepath_provenance_v1", "rows": bundle["provenance"]})
     _atomic_write_json(paths["anomalies"], {"schema_version": "same_level_sidepath_anomalies_v1", "rows": bundle["anomalies"]})

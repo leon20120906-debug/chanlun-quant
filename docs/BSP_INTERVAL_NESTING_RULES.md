@@ -2,7 +2,7 @@
 
 ## 1. 事实源与术语
 
-- 结构唯一事实源是 ver7 official same-level bundle：`levels`、`centers_by_level`、`provenance`、`manifest`。
+- 结构唯一事实源是 V8 official same-level bundle：`levels`、`centers_by_level`、`provenance`、`manifest`。
 - BSP 模块不得另算一套正式中枢后再与 official 中枢混用。
 - `target_level`：买卖点所属级别，该级别定义 BSP 类型。
 - `context_level`：目标级别之上的结构背景，只用于解释与风险分级。
@@ -45,15 +45,24 @@ MACD 是力度证据，不替代趋势、中枢和可比走势段前提。
 
 ## 3. 二类买卖点
 
-1. 必须引用同级别已确认一类点的稳定 ID；
-2. 一类点后出现反向走势，再出现第一次次级别回抽；
-3. 二类点的结构定义不要求守住一类点极值：二买可以高于、等于或低于一买；二卖可以低于、等于或高于一卖；是否守住一类点极值只作为质量、止损距离与仓位风险标签，不得否决二类点结构；
-4. 低级别区间套确认该首次回抽结束。
+正式二类点只有两条合法锚路径：
 
-独立面积×2预警只能辅助识别首回试内部的 L0 末端减弱，不改变“实时一类锚点 -> 第一笔反向离开 ->
-第一次回试”的正式结构定义，也不能替代实时一类锚点。
+A. **同级实时锚**：引用此前已经写入
+`realtime_first_class_anchor_ledger` 的同级 L1 一类点；
 
-没有一类点锚定或无法证明“第一次回抽”，不得标为二类点。
+B. **小转大工程锚**：引用前一 prefix 已确认、`ACTIVE` 且
+`is_backfilled=false` 的 `realtime_l0_trend_turn_anchor_ledger` 记录，且
+`anchor_kind=causal_l0_trend_turn_evidence`。这条锚是 L0 在已确认 L1 腿内部的
+工程定位证据，不是低级别一类点，不得写入一类账本，也不得独立发信号。
+
+无论使用哪条锚，后续都必须满足同一结构：锚之后出现相邻、已确认的反向
+departure，随后是第一次相邻、已确认的次级别 return，并由其内部 L0 证据确认
+回试结束。二买/二卖相对锚点极值可以更高、相等或更低；这只改变质量、止损和
+仓位风险，不否定二类结构。第二次、第三次回试不得替代第一次回试。
+
+MACD 面积×2 只属于独立的 `PREWATCH/WATCH` 预警层。它可以帮助定位当前
+L0 末端力度减弱，但不能替代上述任何正式锚，不能单独生成正式二类点，也不能
+把没有合法锚的形态升级为二类点。
 
 ## 4. 三类买卖点
 
@@ -194,6 +203,7 @@ signal_journal
 outbox
 historical_annotations
 realtime_first_class_anchor_ledger
+realtime_l0_trend_turn_anchor_ledger
 ```
 
 首次加载、规则升级或最终对账中新出现的旧点只能进入
@@ -211,6 +221,21 @@ realtime_first_class_anchor_ledger
   bundle cutoff，current-tail确认root必须等于cutoff；
 - L0腿只有显式 `is_sure=true` 才是已确认；当前活动末端只能作为可撤销定位证据。
 
+## 7.1 本轮一、二类规则修订与 revision 决策
+
+一类力度门槛改为已完成同向腿的方向 MACD 面积严格缩小代理：
+`strength_method=completed_leg_directional_macd_area_proxy`；DIF、DEA 和柱峰
+只保留为辅助诊断，不能单独否决一类点。二类保留同级实时一类锚路径，新增
+小转大工程路径；小转大锚不是低级别一类点，且明确
+`claims_lower_level_first_class=false`。上述语义由事件字段和
+`chan_bsp_realtime_l0_trend_turn_anchor_v1` schema 绑定，不能解释为已证明的
+原文实体等价。
+
+运行时 `BSP_RULES_REVISION` 已升为
+`chan-l1-bsp-history-all-families-current-nesting-l0-movement-v10`。v10 明确使 v9
+在线状态失效：重启时旧 setup、一类账本和 L0 转折账本会被取消或忽略，并强制
+warmup；最终快照补出的历史点不得回填成实时信号。
+
 ## 8. 验证要求
 
 - 逐前缀重算，证明确认时点不使用未来结构；
@@ -226,9 +251,19 @@ realtime_first_class_anchor_ledger
 - A formal first-class trend scope must be keyed by final-parent root
   provenance. Missing parent provenance rejects the candidate; a rolling
   `parent_trend_id` is not a production identity.
-- A second-class anchor must already exist in the persisted realtime
-  first-class ledger. A current/final-snapshot first-class event cannot be
-  merged into that ledger by the offline bundle builder.
+- Normal current-growth 2B/2S requires an ACTIVE envelope already persisted in
+  `realtime_first_class_anchor_ledger`; a current/final-snapshot first-class
+  event cannot be merged into that ledger by the offline bundle builder.
+- The additive small-to-large 2B/2S path may instead consume only an ACTIVE,
+  non-backfilled envelope from the prior prefix's
+  `realtime_l0_trend_turn_anchor_ledger`. Its event must carry
+  `anchor_kind=causal_l0_trend_turn_evidence`,
+  `schema=chan_bsp_realtime_l0_trend_turn_anchor_v1`,
+  `claims_lower_level_first_class=false`, and
+  `evidence_semantics=engineering_l0_trend_divergence_inside_confirmed_l1_leg`.
+  The candidate produced by the current prefix is appended only after formal
+  event detection and cannot feed that same prefix's 2B/2S detector. It never
+  enters the first-class ledger or emits an independent signal.
 - In `strict-bar`, every closed-bar prefix rebuilds the BSP/MACD evidence even
   if the official L0 structure did not change. The opt-in `causal-hybrid`
   path retains the same causal observation clock but may use `LIGHT` only after

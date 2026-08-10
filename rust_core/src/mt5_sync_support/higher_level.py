@@ -94,66 +94,17 @@ def canonical_market_input_revision(
     )
 
 
-def _find_repo_root(start: Path | None = None) -> Path:
-    current = (start or Path(__file__)).resolve()
-    if current.is_file():
-        current = current.parent
-    for candidate in (current, *current.parents):
-        # ver8: delivery/ + rust_core/
-        if (candidate / "rust_core").is_dir() and (candidate / "delivery").is_dir():
-            if (candidate / "delivery" / "src").is_dir():
-                return candidate
-        # legacy ver7 markers
-        if (candidate / "rust_core").is_dir() and (candidate / "ver5_delivery_layer").is_dir():
-            return candidate
-    raise RuntimeError(
-        f"unable to locate repo root containing rust_core and delivery from {current}"
-    )
-
-
-def _resolve_ver5_src(repo_root: Path) -> Path:
-    # ver8 flat delivery package
-    delivery_src = repo_root / "delivery" / "src"
-    if delivery_src.is_dir():
-        return delivery_src
-    # legacy nested release under ver5_delivery_layer
-    delivery_root = repo_root / "ver5_delivery_layer"
-    release_roots = sorted(
-        path for path in delivery_root.glob("chan.py_ver5_release_*") if path.is_dir()
-    )
-    for release_root in release_roots:
-        src = release_root / "src"
-        if src.is_dir():
-            return src
-    raise RuntimeError(f"unable to locate delivery src under {repo_root}")
-
-
-REPO_ROOT = _find_repo_root()
-VER5_SRC = _resolve_ver5_src(REPO_ROOT)
-
-
-def _prioritize_local_ver5_imports() -> None:
-    """Keep the repository delivery package ahead of any installed namesake."""
-    source = str(VER5_SRC)
-    while source in sys.path:
-        sys.path.remove(source)
-    sys.path.insert(0, source)
-    package_paths = {
-        "chan_recursive_engine": VER5_SRC / "chan_recursive_engine",
-        "chan_recursive_engine.pipeline": VER5_SRC / "chan_recursive_engine" / "pipeline",
-    }
-    for package_name, local_path in package_paths.items():
-        package = sys.modules.get(package_name)
-        search_path = getattr(package, "__path__", None)
-        if search_path is None:
-            continue
-        local = str(local_path)
-        while local in search_path:
-            search_path.remove(local)
-        search_path.insert(0, local)
-
-
-_prioritize_local_ver5_imports()
+# V8 has one flat delivery source.  The old ``VER5_*`` names remain exported
+# solely as compatibility aliases for embedding tests and operator scripts;
+# they are fixed mappings, not a legacy-tree discovery mechanism.
+REPO_ROOT = Path(__file__).resolve().parents[3]
+VER5_SRC = REPO_ROOT / "delivery" / "src"
+if not VER5_SRC.is_dir():
+    raise RuntimeError(f"V8 delivery source is missing: {VER5_SRC}")
+source = str(VER5_SRC)
+while source in sys.path:
+    sys.path.remove(source)
+sys.path.insert(0, source)
 
 from chan_bsp.macd_input import (  # noqa: E402
     KlinePrefixView,
@@ -161,36 +112,41 @@ from chan_bsp.macd_input import (  # noqa: E402
     make_macd_cache_key,
 )
 
-from chan_recursive_engine.pipeline.same_level_delivery import (  # noqa: E402
-    build_l0_to_l4_delivery,
-    write_l0_to_l4_delivery,
-)
-from chan_recursive_engine.pipeline.same_level_sidepath_contracts import (  # noqa: E402
+from chan_recursive_engine.production_api import (  # noqa: E402
     ValidatedSidepathContractProof,
-    validate_l0_to_l4_sidepath_bundle,
-)
-from chan_recursive_engine.pipeline.same_level_delivery import (  # noqa: E402
-    build_authoritative_l0_to_l4_outcome,
     audit_lifecycle_metadata,
-    sidepath_algorithm_revision,
-)
-from chan_recursive_engine.pipeline.same_level_recursive import (  # noqa: E402
-    bind_market_input_revision,
+    bind_market_context as bind_market_input_revision,
+    build_authoritative_sidepath_outcome as build_authoritative_l0_to_l4_outcome,
+    build_official_sidepath_snapshot as build_l0_to_l4_delivery,
     canonical_input_revision,
+    load_current_sidepath_bundle as _load_current_sidepath_bundle,
+    publish_official_sidepath_bundle as _publish_official_sidepath_bundle,
+    run_sidepath_job as run_l0_to_l4_sidepath_job,
+    sidepath_algorithm_revision,
+    validate_l0_to_l4_sidepath_bundle,
+    write_l0_to_l4_delivery,
 )
 from mt5_sync_support.closed_bars import select_proven_closed_rows  # noqa: E402
 from mt5_sync_support.kline_cache_store import chunk_merkle_revision  # noqa: E402
-from chan_recursive_engine.pipeline.same_level_sidepath_job import (  # noqa: E402
-    _load_current_sidepath_bundle,
-    run_l0_to_l4_sidepath_job,
+from mt5_sync_support.sidepath_observers import (  # noqa: E402
+    SidepathObserverStage,
+    observe_macd_early_warning_prefix as _observe_macd_early_warning_prefix,
+    observe_macd_prewatch_prefix as _observe_macd_prewatch_prefix,
+    observe_official_bsp_prefix as _observe_official_bsp_prefix,
 )
-
-from chan_recursive_engine.pipeline.official_same_level_delivery import (  # noqa: E402
+from mt5_sync_support.sidepath_transaction import (  # noqa: E402
+    SidepathPublicationTransaction,
+    assert_recovery_summary_clean,
+)
+from mt5_sync_support.runtime_lock import (  # noqa: E402
+    SidepathRuntimeGuard,
+)
+from chan_recursive_engine.production_api import (  # noqa: E402
     OFFICIAL_ENGINE as SIDEPATH_OFFICIAL_ENGINE,
-    _finalize_publication_journal,
+    finalize_publication_journal as _finalize_publication_journal,
     prepare_official_same_level_bundle,
-    publish_official_same_level_bundle as _publish_official_same_level_bundle,
-    _rollback_publication_journal,
+    prepare_validated_official_sidepath_bundle,
+    rollback_publication_journal as _rollback_publication_journal,
 )
 
 
@@ -205,7 +161,7 @@ def publish_official_same_level_bundle(
     signal_payloads: Mapping[str, Any] | None = None,
     contract_proof: ValidatedSidepathContractProof | None = None,
 ) -> Mapping[str, Any]:
-    return _publish_official_same_level_bundle(
+    return _publish_official_sidepath_bundle(
         bundle,
         output_dir=output_dir,
         stub=stub,
@@ -272,6 +228,7 @@ def build_sidepath_signal_payloads(
     base_level: str,
     klines: Sequence[Mapping[str, Any]] | None = None,
     first_class_anchor_ledger: Sequence[Mapping[str, Any]] | None = None,
+    l0_trend_turn_anchor_ledger: Sequence[Mapping[str, Any]] | None = None,
     expire_minutes: int = 30,
     macd_rows: Sequence[Mapping[str, Any]] | None = None,
     _closed_prefix_proven: bool = False,
@@ -363,6 +320,9 @@ def build_sidepath_signal_payloads(
                 expire_minutes=max(1, int(expire_minutes or 30)),
                 contract_validation=contract_validation,
                 first_class_anchor_ledger=list(first_class_anchor_ledger or []),
+                l0_trend_turn_anchor_ledger=list(
+                    l0_trend_turn_anchor_ledger or []
+                ),
                 macd_rows=shared_macd_rows,
                 bundle_revision=str(contract_validation.get("bundle_revision") or ""),
             )
@@ -388,421 +348,10 @@ def build_sidepath_signal_payloads(
     }
 
 
-def _observe_official_bsp_prefix(
-    *,
-    event_bundle: Mapping[str, Any],
-    symbol: str,
-    base_level: str,
-    state_path: Path,
-    klines: Sequence[Mapping[str, Any]],
-) -> dict[str, Any]:
-    """Persist one causal closed-bar observation; never publish to MT5."""
-    from chan_bsp.events import BSP_RULES_REVISION
-    from chan_bsp.online.orchestrator import OnlineBspOrchestrator
-    from mt5_sync_support.closed_bars import kline_close_time, parse_kline_open_time
-
-    observer = OnlineBspOrchestrator(
-        symbol=symbol,
-        base_level=base_level,
-        state_path=state_path,
-    )
-    previous = observer.snapshot()
-    if not klines:
-        result = observer.invalidate_nonadvancing_observation(
-            reason="no_proven_closed_kline",
-            details={
-                "event_bundle_snapshot_revision": str(
-                    event_bundle.get("snapshot_revision") or ""
-                )
-            },
-        )
-        result["observation_status"] = "blocked"
-        result["observation_reason"] = "no_proven_closed_kline"
-        return result
-    last_raw = klines[-1]
-    if not isinstance(last_raw, Mapping):
-        result = observer.invalidate_nonadvancing_observation(
-            reason="invalid_latest_proven_closed_kline",
-            details={
-                "event_bundle_snapshot_revision": str(
-                    event_bundle.get("snapshot_revision") or ""
-                )
-            },
-        )
-        result["observation_status"] = "blocked"
-        result["observation_reason"] = "invalid_latest_proven_closed_kline"
-        return result
-    last_row = last_raw
-    opened = parse_kline_open_time(
-        last_row.get("time") or last_row.get("datetime") or last_row.get("timestamp")
-    )
-    closed = kline_close_time(last_row, base_level=base_level)
-    bar_seq = int(calendar.timegm(opened.utctimetuple()))
-    previous_clock = dict(previous.get("last_clock") or {})
-    if previous_clock and bar_seq <= int(previous_clock.get("as_of_bar_seq") or -1):
-        current_revision = str(event_bundle.get("snapshot_revision") or "")
-        previous_revision = str(
-            previous_clock.get("snapshot_revision") or ""
-        )
-        current_market = event_bundle.get("market_structure_snapshot")
-        previous_market = previous.get("market_structure_snapshot")
-        same_market_identity = bool(
-            isinstance(current_market, Mapping)
-            and isinstance(previous_market, Mapping)
-            and str(current_market.get("snapshot_revision") or "")
-            and str(current_market.get("snapshot_revision") or "")
-            == str(previous_market.get("snapshot_revision") or "")
-            and str(
-                dict(current_market.get("as_of") or {}).get(
-                    "source_structure_snapshot_revision"
-                )
-                or ""
-            )
-            == current_revision
-            and str(
-                dict(previous_market.get("as_of") or {}).get(
-                    "source_structure_snapshot_revision"
-                )
-                or ""
-            )
-            == previous_revision
-        )
-        exact_duplicate = bool(
-            current_revision
-            and current_revision == previous_revision
-            and (
-                same_market_identity
-                or (
-                    current_market is None
-                    and not previous_market
-                )
-            )
-        )
-        if exact_duplicate:
-            result = deepcopy(previous)
-            result["observation_status"] = "no_new_closed_bar"
-            result["observation_reason"] = (
-                "latest_proven_closed_bar_already_observed"
-            )
-            result["current_decision"] = {"emitted": False, "signal": None}
-            return result
-        result = observer.invalidate_nonadvancing_observation(
-            reason="nonadvancing_official_snapshot_changed",
-            details={
-                "incoming_bar_seq": bar_seq,
-                "last_bar_seq": int(
-                    previous_clock.get("as_of_bar_seq") or -1
-                ),
-                "incoming_snapshot_revision": current_revision,
-                "last_snapshot_revision": previous_revision,
-                "market_snapshot_identity_equal": same_market_identity,
-            },
-        )
-        result["observation_status"] = "blocked"
-        result["observation_reason"] = (
-            "nonadvancing_official_snapshot_changed"
-        )
-        return result
-    clock = {
-        "as_of_bar_seq": bar_seq,
-        "as_of_bar_close_time": closed.strftime("%Y-%m-%d %H:%M:%S"),
-        "generation_seq": int(previous_clock.get("generation_seq") or 0) + 1,
-        "snapshot_revision": str(
-            event_bundle.get("snapshot_revision")
-            or _canonical_revision(
-                {
-                    "blocked_official_bsp_event_bundle": dict(event_bundle),
-                    "as_of_bar_seq": bar_seq,
-                }
-            )
-        ),
-        "rules_revision": BSP_RULES_REVISION,
-    }
-    if str(event_bundle.get("status") or "") != "ok":
-        blocked_reason = str(
-            event_bundle.get("reason") or "official_bsp_event_bundle_not_ok"
-        )
-        result = observer.record_blocked_observation(
-            clock=clock,
-            reason=blocked_reason,
-            details={
-                "status": str(event_bundle.get("status") or ""),
-                "reason": str(event_bundle.get("reason") or ""),
-            },
-        )
-        result["observation_status"] = "blocked"
-        result["observation_reason"] = "official_bsp_event_bundle_not_ok"
-        return result
-    previous_rules_revision = str(previous_clock.get("rules_revision") or "")
-    rules_revision_changed = bool(
-        previous_rules_revision
-        and previous_rules_revision != BSP_RULES_REVISION
-    )
-    blocked_gap_recovery = bool(previous.get("pending_blocked_gap_recovery"))
-    try:
-        result = observer.observe(
-            event_bundle=event_bundle,
-            clock=clock,
-            warmup=not bool(previous_clock) or rules_revision_changed,
-        )
-    except ValueError as exc:
-        result = observer.record_blocked_observation(
-            clock=clock,
-            reason="official_bsp_observation_contract_failed",
-            details={"error": str(exc)},
-        )
-        result["observation_status"] = "blocked"
-        result["observation_reason"] = (
-            f"official_bsp_observation_contract_failed: {exc}"
-        )
-        return result
-    if not previous_clock:
-        result["observation_status"] = "warmup"
-        result["observation_reason"] = "initial_snapshot_never_publishes_old_events"
-    elif rules_revision_changed:
-        result["observation_status"] = "rule_upgrade_warmup"
-        result["observation_reason"] = (
-            "rules_revision_changed_old_setups_cancelled_new_snapshot_never_publishes"
-        )
-    elif blocked_gap_recovery:
-        result["observation_status"] = "blocked_gap_recovery_warmup"
-        result["observation_reason"] = (
-            "previous_closed_prefix_was_blocked_recovery_never_publishes_old_events"
-        )
-    else:
-        result["observation_status"] = "observed"
-        result["observation_reason"] = "new_proven_closed_bar_observed"
-    return result
 
 
-def _observe_macd_early_warning_prefix(
-    *,
-    event_bundle: Mapping[str, Any],
-    symbol: str,
-    base_level: str,
-    state_path: Path,
-    formal_online_state: Mapping[str, Any],
-    klines: Sequence[Mapping[str, Any]] = (),
-    warning_lane: str = "watch",
-) -> dict[str, Any]:
-    """Persist the advisory MACD warning lane with the same closed-bar clock.
-
-    The observer owns an independent state file and cannot write the formal
-    BSP outbox or realtime first-class anchor ledger.
-    """
-
-    from chan_bsp.online.macd_early_warning import (
-        MACD_EARLY_WARNING_RULES_REVISION,
-        MACD_PREWATCH_WARNING_RULES_REVISION,
-    )
-    from chan_bsp.online.macd_early_warning_observer import (
-        MacdEarlyWarningObserver,
-        MacdPrewatchWarningObserver,
-    )
-
-    normalized_lane = str(warning_lane).strip().lower()
-    if normalized_lane == "watch":
-        observer_type = MacdEarlyWarningObserver
-        warning_rules_revision = MACD_EARLY_WARNING_RULES_REVISION
-        warning_diagnostics_key = "macd_early_warning_diagnostics"
-        observed_reason = "macd_early_warning_prefix_observed"
-    elif normalized_lane == "prewatch":
-        observer_type = MacdPrewatchWarningObserver
-        warning_rules_revision = MACD_PREWATCH_WARNING_RULES_REVISION
-        warning_diagnostics_key = "macd_prewatch_warning_diagnostics"
-        observed_reason = "macd_prewatch_warning_prefix_observed"
-    else:
-        raise ValueError(f"unsupported MACD warning lane: {warning_lane}")
-
-    observer = observer_type(
-        symbol=symbol,
-        base_level=base_level,
-        state_path=state_path,
-    )
-    previous = observer.snapshot()
-    formal_clock = dict(formal_online_state.get("last_clock") or {})
-    reconstructed_blocked_clock = False
-    if not formal_clock:
-        if not klines:
-            result = deepcopy(previous)
-            result["observation_status"] = "blocked"
-            result["observation_reason"] = (
-                "formal_closed_bar_clock_unavailable_state_preserved"
-            )
-            result["current_advisory"] = {
-                **dict(result.get("current_advisory") or {}),
-                "alerted": False,
-                "alert": None,
-            }
-            return result
-        from mt5_sync_support.closed_bars import (
-            kline_close_time,
-            parse_kline_open_time,
-        )
-
-        last_raw = klines[-1]
-        if not isinstance(last_raw, Mapping):
-            result = deepcopy(previous)
-            result["observation_status"] = "blocked"
-            result["observation_reason"] = (
-                "invalid_latest_proven_closed_kline"
-            )
-            result["current_advisory"] = {
-                **dict(result.get("current_advisory") or {}),
-                "alerted": False,
-                "alert": None,
-            }
-            return result
-        last_row = last_raw
-        opened = parse_kline_open_time(
-            last_row.get("time")
-            or last_row.get("datetime")
-            or last_row.get("timestamp")
-        )
-        closed = kline_close_time(last_row, base_level=base_level)
-        previous_warning_clock = dict(previous.get("last_clock") or {})
-        formal_clock = {
-            "as_of_bar_seq": int(
-                calendar.timegm(opened.utctimetuple())
-            ),
-            "as_of_bar_close_time": closed.strftime(
-                "%Y-%m-%d %H:%M:%S"
-            ),
-            "generation_seq": int(
-                previous_warning_clock.get("generation_seq") or 0
-            )
-            + 1,
-            "snapshot_revision": str(
-                event_bundle.get("snapshot_revision")
-                or _canonical_revision(
-                    {
-                        "blocked_warning_event_bundle": dict(
-                            event_bundle
-                        ),
-                        "closed_bar_time": closed.strftime(
-                            "%Y-%m-%d %H:%M:%S"
-                        ),
-                    }
-                )
-            ),
-            "rules_revision": (
-                warning_rules_revision
-            ),
-        }
-        reconstructed_blocked_clock = True
-    warning_clock = {
-        **formal_clock,
-        "rules_revision": warning_rules_revision,
-    }
-    previous_clock = dict(previous.get("last_clock") or {})
-    if previous_clock and int(warning_clock["as_of_bar_seq"]) <= int(
-        previous_clock.get("as_of_bar_seq") or -1
-    ):
-        result = deepcopy(previous)
-        result["observation_status"] = "no_new_closed_bar"
-        result["observation_reason"] = (
-            "latest_proven_closed_bar_already_observed"
-        )
-        result["current_advisory"] = {
-            **dict(result.get("current_advisory") or {}),
-            "alerted": False,
-            "alert": None,
-        }
-        return result
-    formal_status = str(
-        formal_online_state.get("observation_status") or ""
-    )
-    warning_diagnostics = dict(
-        event_bundle.get(warning_diagnostics_key) or {}
-    )
-    prospective_diagnostics = dict(
-        event_bundle.get("prospective_tail_diagnostics") or {}
-    )
-    upstream_warning_unavailable = bool(
-        str(warning_diagnostics.get("status") or "") != "ok"
-        or str(prospective_diagnostics.get("status") or "") != "ok"
-    )
-    if (
-        str(event_bundle.get("status") or "") != "ok"
-        or formal_status == "blocked"
-        or upstream_warning_unavailable
-        or reconstructed_blocked_clock
-    ):
-        blocked_reason = (
-            str(event_bundle.get("reason") or "")
-            or str(warning_diagnostics.get("reason") or "")
-            or str(prospective_diagnostics.get("reason") or "")
-            or str(formal_online_state.get("observation_reason") or "")
-            or (
-                "formal_closed_bar_clock_reconstructed_as_blocked_gap"
-                if reconstructed_blocked_clock
-                else "formal_or_warning_observation_blocked"
-            )
-        )
-        result = observer.record_blocked_observation(
-            clock=warning_clock,
-            reason=blocked_reason,
-            details={
-                "formal_observation_status": formal_status,
-                "formal_observation_reason": str(
-                    formal_online_state.get("observation_reason") or ""
-                ),
-                "macd_early_warning_diagnostics": warning_diagnostics,
-                "warning_lane": normalized_lane,
-                "prospective_tail_diagnostics": prospective_diagnostics,
-            },
-        )
-        result["observation_status"] = "blocked"
-        result["observation_reason"] = blocked_reason
-        return result
-    warmup = bool(
-        not previous_clock
-        or previous.get("pending_blocked_gap_recovery") is True
-        or formal_status
-        in {
-            "warmup",
-            "rule_upgrade_warmup",
-            "blocked_gap_recovery_warmup",
-        }
-    )
-    result = observer.observe(
-        event_bundle=event_bundle,
-        clock=warning_clock,
-        warmup=warmup,
-    )
-    if previous.get("pending_blocked_gap_recovery") is True:
-        result["observation_status"] = "blocked_gap_recovery_warmup"
-        result["observation_reason"] = (
-            "warning_gap_recovery_never_alerts_existing_prediction"
-        )
-    else:
-        result["observation_status"] = "warmup" if warmup else "observed"
-        result["observation_reason"] = (
-            "initial_or_formal_recovery_warning_warmup"
-            if warmup
-            else observed_reason
-        )
-    return result
 
 
-def _observe_macd_prewatch_prefix(
-    *,
-    event_bundle: Mapping[str, Any],
-    symbol: str,
-    base_level: str,
-    state_path: Path,
-    formal_online_state: Mapping[str, Any],
-    klines: Sequence[Mapping[str, Any]] = (),
-) -> dict[str, Any]:
-    return _observe_macd_early_warning_prefix(
-        event_bundle=event_bundle,
-        symbol=symbol,
-        base_level=base_level,
-        state_path=state_path,
-        formal_online_state=formal_online_state,
-        klines=klines,
-        warning_lane="prewatch",
-    )
 
 
 def _authoritative_engine(mode: str) -> str:
@@ -900,7 +449,7 @@ def _authoritative_same_level_outcome(
     previous_state: Mapping[str, Any] | None,
     force_full: bool,
 ) -> dict[str, Any]:
-    """Production bridge to the shared ver5 authoritative recursive entry."""
+    """Production bridge to the shared V8 authoritative recursive entry."""
     return build_authoritative_l0_to_l4_outcome(
         l0_segments,
         symbol=symbol,
@@ -1032,13 +581,15 @@ def _stage_state_path(current_path: Path, stage_dir: Path) -> Path:
 
 
 def _begin_commit_journal(root: Path, *, stub: str) -> dict[str, Any]:
-    """Create a same-volume rename journal for staged state/audit files."""
-    rollback_dir = Path(root) / f".{stub}.production_rollback.{os.getpid()}"
-    if rollback_dir.exists():
-        shutil.rmtree(rollback_dir, ignore_errors=True)
-    rollback_dir.mkdir(parents=True, exist_ok=True)
+    """Compatibility facade over the canonical sidepath transaction journal.
+
+    ``higher_level`` only coordinates staged pairs; rename/rollback/recovery
+    ownership lives in :class:`SidepathPublicationTransaction`.
+    """
+    transaction = SidepathPublicationTransaction(root, stub=stub, label="production")
     return {
-        "rollback_dir": rollback_dir,
+        "transaction": transaction,
+        "rollback_dir": transaction.rollback_dir,
         "entries": [],
         "rename_count": 0,
         "rollback_bytes_on_disk": 0,
@@ -1049,84 +600,42 @@ def _begin_commit_journal(root: Path, *, stub: str) -> dict[str, Any]:
 def _rollback_commit_journal(journal: Mapping[str, Any] | None) -> None:
     if not isinstance(journal, Mapping):
         return
-    entries = list(journal.get("entries") or [])
-    for entry in reversed(entries):
-        destination = Path(str(entry.get("destination") or ""))
-        backup = Path(str(entry.get("backup") or ""))
-        existed = bool(entry.get("existed"))
-        try:
-            if existed and backup.exists():
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(backup, destination)
-            elif not existed and destination.exists():
-                destination.unlink()
-        except OSError:
-            # Keep rolling back the remaining journal entries; the caller will
-            # surface the original publication failure and the next cache proof
-            # remains conservative if an external file lock blocks a restore.
-            pass
-    rollback_dir = Path(str(journal.get("rollback_dir") or ""))
-    if str(rollback_dir) not in {"", "."}:
-        shutil.rmtree(rollback_dir, ignore_errors=True)
+    transaction = journal.get("transaction")
+    if isinstance(transaction, SidepathPublicationTransaction):
+        transaction.abort()
     if isinstance(journal, dict):
         journal["entries"] = []
+        journal["rollback_bytes_on_disk"] = 0
 
 
 def _finalize_commit_journal(journal: Mapping[str, Any] | None) -> None:
     if not isinstance(journal, Mapping):
         return
-    rollback_dir = Path(str(journal.get("rollback_dir") or ""))
-    if str(rollback_dir) not in {"", "."}:
-        shutil.rmtree(rollback_dir, ignore_errors=True)
+    transaction = journal.get("transaction")
+    if isinstance(transaction, SidepathPublicationTransaction):
+        transaction.finalize()
 
 
 def _commit_staged_files(
     journal: dict[str, Any],
     staged_pairs: Sequence[tuple[Path, Path]],
 ) -> None:
-    """Rename staged files into place, retaining old names for rollback only."""
-    rollback_dir = Path(journal["rollback_dir"])
+    """Delegate staged renames to the canonical transaction boundary."""
+    transaction = journal.get("transaction")
+    if not isinstance(transaction, SidepathPublicationTransaction):
+        raise TypeError("commit journal is missing SidepathPublicationTransaction")
+    pairs = [
+        (Path(source), Path(destination))
+        for source, destination in staged_pairs
+        if Path(source).resolve() != Path(destination).resolve()
+    ]
+    transaction.commit(pairs)
     entries = journal.setdefault("entries", [])
-    try:
-        for index, (source_raw, destination_raw) in enumerate(staged_pairs):
-            source = Path(source_raw)
-            destination = Path(destination_raw)
-            if not source.is_file():
-                continue
-            if source.resolve() == destination.resolve():
-                # Compatibility publishers may write directly into the
-                # destination audit directory instead of a private stage.
-                # It is already committed; never rename it away from
-                # itself during the outer journal pass.
-                continue
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            backup = rollback_dir / f"{index:04d}_{destination.name}"
-            existed = destination.exists()
-            if existed:
-                # Both paths are under the same symbol volume.  This is a
-                # metadata-only rename, never a hardlink/copy of old bytes.
-                os.replace(destination, backup)
-            try:
-                os.replace(source, destination)
-            except Exception:
-                if existed and backup.exists():
-                    os.replace(backup, destination)
-                raise
-            entries.append(
-                {
-                    "source": str(source),
-                    "destination": str(destination),
-                    "backup": str(backup),
-                    "existed": existed,
-                }
-            )
-            journal["rename_count"] = int(journal.get("rename_count") or 0) + 1
-            journal["rollback_method_counts"]["rename"] = int(
-                journal["rollback_method_counts"].get("rename") or 0
-            ) + 1
-    except Exception:
-        _rollback_commit_journal(journal)
-        raise
+    for entry in transaction.entries:  # compatibility diagnostics only
+        if entry not in entries:
+            entries.append(dict(entry))
+    journal["rename_count"] = len(entries)
+    journal["rollback_method_counts"] = {"rename": len(entries)}
 
 
 def _load_json_object(path: Path) -> dict[str, Any] | None:
@@ -1579,7 +1088,7 @@ def _atomic_write_json_file(path: Path, payload: Mapping[str, Any]) -> None:
             pass
 
 
-def run_sidepath_high_level(
+def _run_sidepath_high_level_unlocked(
     l0_segments: Sequence[Mapping[str, Any]],
     *,
     symbol: str,
@@ -1848,21 +1357,15 @@ def run_sidepath_high_level(
     if not bool(validation.get("passed")):
         errors = "; ".join(str(item) for item in (validation.get("errors") or [])[:10])
         if klines:
-            # Validation failures are not publications.  Observers receive a
-            # blocked record in the same deferred workspace used by the
-            # normal transaction, then the workspace is discarded so no
-            # online/sidecar cursor advances on an uncommitted bundle.
-            blocked_stage_dir = symbol_dir / f".{stub}.blocked_state_stage.{os.getpid()}"
-            if blocked_stage_dir.exists():
-                shutil.rmtree(blocked_stage_dir, ignore_errors=True)
-            blocked_stage_dir.mkdir(parents=True, exist_ok=True)
-            blocked_online_path = _stage_state_path(
-                symbol_dir / f"{stub}_bsp_online_state.json", blocked_stage_dir
-            )
-            blocked_macd_path = _stage_state_path(
-                symbol_dir / f"{stub}_bsp_macd_early_warning_state.json",
-                blocked_stage_dir,
-            )
+            # Validation failures are not publications.  They *are* a causal
+            # continuity barrier: the closed clock and cancelled setups must
+            # survive the failed invocation so a later prefix cannot bridge
+            # across it.  Observer files are built in a private stage and the
+            # transaction commits only BSP/MACD state; no bundle, MT5 file,
+            # sidepath state, or receipt is touched.
+            online_state_path = symbol_dir / f"{stub}_bsp_online_state.json"
+            macd_state_path = symbol_dir / f"{stub}_bsp_macd_early_warning_state.json"
+            prewatch_state_path = symbol_dir / f"{stub}_bsp_prewatch_state.json"
             blocked_bundle = {
                 "schema_version": "chan_bsp_events_v1",
                 "status": "unavailable",
@@ -1880,24 +1383,66 @@ def run_sidepath_high_level(
                 "events": [],
                 "prospective_tail_setups": [],
             }
+            blocked_tx = SidepathPublicationTransaction(
+                symbol_dir, stub=stub, label="blocked_barrier"
+            )
             try:
-                blocked_online_state = _observe_official_bsp_prefix(
-                    event_bundle=blocked_bundle,
+                # Seed both private observer journals from the last committed
+                # state before observing; this preserves terminal tombstones
+                # and open-setup cancellation across the barrier.
+                blocked_online_stage = blocked_tx.stage_dir / online_state_path.name
+                blocked_macd_stage = blocked_tx.stage_dir / macd_state_path.name
+                blocked_prewatch_stage = blocked_tx.stage_dir / prewatch_state_path.name
+                if online_state_path.is_file():
+                    shutil.copyfile(online_state_path, blocked_online_stage)
+                if macd_state_path.is_file():
+                    shutil.copyfile(macd_state_path, blocked_macd_stage)
+                if prewatch_state_path.is_file():
+                    shutil.copyfile(prewatch_state_path, blocked_prewatch_stage)
+                staged_observers = SidepathObserverStage(
                     symbol=symbol,
                     base_level=base_level,
-                    state_path=blocked_online_path,
-                    klines=klines or (),
+                    online_state_path=blocked_online_stage,
+                    macd_state_path=blocked_macd_stage,
+                    prewatch_state_path=blocked_prewatch_stage,
                 )
-                _observe_macd_early_warning_prefix(
+                blocked_states = staged_observers.observe_blocked(
                     event_bundle=blocked_bundle,
-                    symbol=symbol,
-                    base_level=base_level,
-                    state_path=blocked_macd_path,
-                    formal_online_state=blocked_online_state,
                     klines=klines or (),
                 )
-            finally:
-                shutil.rmtree(blocked_stage_dir, ignore_errors=True)
+                blocked_online_state = _load_json_object(blocked_online_stage) or dict(
+                    blocked_states.get("online_state") or {}
+                )
+                blocked_macd_state = _load_json_object(blocked_macd_stage) or dict(
+                    blocked_states.get("macd_state") or {}
+                )
+                blocked_prewatch_state = _load_json_object(blocked_prewatch_stage) or dict(
+                    blocked_states.get("prewatch_state") or {}
+                )
+                # The observer owns its private state schema.  If an embedded
+                # test observer returned only a projection, do not silently
+                # commit a missing file; materialise the returned payload.
+                if not blocked_online_state:
+                    raise RuntimeError("blocked BSP observer produced no state")
+                if not blocked_macd_state:
+                    raise RuntimeError("blocked MACD observer produced no state")
+                if not blocked_prewatch_state:
+                    raise RuntimeError("blocked MACD prewatch observer produced no state")
+                blocked_tx.commit_blocked_barrier(
+                    online_state=blocked_online_state,
+                    online_state_path=online_state_path,
+                    macd_state=blocked_macd_state,
+                    macd_state_path=macd_state_path,
+                    prewatch_state=blocked_prewatch_state,
+                    prewatch_state_path=prewatch_state_path,
+                )
+            except Exception:
+                # ``commit_blocked_barrier`` already preserves rollback
+                # evidence when a rename/rollback fault occurs.  Do not issue
+                # a second abort that could erase or mask that recovery state.
+                if not blocked_tx.closed and not blocked_tx.recovery_required:
+                    blocked_tx.abort()
+                raise
         raise RuntimeError(f"sidepath contract validation failed: {errors or 'unknown validation error'}")
 
     contract_proof = ValidatedSidepathContractProof.from_validation(
@@ -1917,6 +1462,13 @@ def run_sidepath_high_level(
     )
     macd_prewatch_state_path = symbol_dir / f"{stub}_bsp_prewatch_state.json"
     macd_prewatch_stage_path = _stage_state_path(macd_prewatch_state_path, state_stage_dir)
+    observer_stage = SidepathObserverStage(
+        symbol=symbol,
+        base_level=base_level,
+        online_state_path=online_state_stage_path,
+        macd_state_path=macd_early_warning_stage_path,
+        prewatch_state_path=macd_prewatch_stage_path,
+    )
     audit_stage_dir = state_stage_dir / SIDEPATH_AUDIT_DIRNAME
     audit_started = time.perf_counter()
     try:
@@ -1936,13 +1488,6 @@ def run_sidepath_high_level(
         _record_sidepath_stage(sidepath_stage_timing, "audit_stage", audit_started)
         shutil.rmtree(state_stage_dir, ignore_errors=True)
         raise
-    from chan_bsp.online.orchestrator import OnlineBspOrchestrator
-
-    observer = OnlineBspOrchestrator(
-        symbol=symbol,
-        base_level=base_level,
-        state_path=online_state_stage_path,
-    )
     from chan_bsp.online.journal import atomic_write_state
 
     def _stage_write(path: Path, payload: Mapping[str, Any]) -> None:
@@ -1952,13 +1497,7 @@ def run_sidepath_high_level(
             shutil.rmtree(state_stage_dir, ignore_errors=True)
             raise
 
-    prior_anchor_ledger = [
-        dict(row)
-        for row in (
-            observer.snapshot().get("realtime_first_class_anchor_ledger") or []
-        )
-        if isinstance(row, Mapping)
-    ]
+    prior_anchor_ledger, prior_l0_trend_turn_anchor_ledger = observer_stage.prior_ledgers()
     try:
         signal_bundle = build_sidepath_signal_payloads(
             bundle,
@@ -1966,6 +1505,7 @@ def run_sidepath_high_level(
             base_level=base_level,
             klines=klines,
             first_class_anchor_ledger=prior_anchor_ledger,
+            l0_trend_turn_anchor_ledger=prior_l0_trend_turn_anchor_ledger,
             expire_minutes=bsp_expire_minutes,
             _closed_prefix_proven=True,
             kline_generation_revision=str(
@@ -1994,85 +1534,58 @@ def run_sidepath_high_level(
         raise
     online_observers_started = time.perf_counter()
     try:
-        online_state = _observe_official_bsp_prefix(
+        online_state = observer_stage.observe_bsp(
             event_bundle=signal_bundle["bsp_events"],
-            symbol=symbol,
-            base_level=base_level,
-            state_path=online_state_stage_path,
             klines=klines or (),
         )
-    except Exception as exc:
-        signal_bundle.setdefault("signal_failures", {})["online_observer"] = str(exc)
-        signal_bundle["signal_status"] = "warning"
-        from chan_bsp.market_structure_snapshot import (
-            build_blocked_structure_snapshot,
-        )
-
-        online_state = {
-            "schema_version": "chan_bsp_online_state_v1",
-            "scope": {"symbol": str(symbol).upper(), "base_level": str(base_level).upper()},
-            "observation_status": "blocked",
-            "observation_reason": f"online_observer_failed: {exc}",
-            "current_decision": {"emitted": False, "signal": None},
-            "market_structure_snapshot": (
-                build_blocked_structure_snapshot(
-                    symbol=symbol,
-                    base_level=base_level,
-                    clock={},
-                    reason="online_observer_failed",
-                    details={
-                        "error": f"{type(exc).__name__}: {exc}",
-                    },
-                )
-            ),
-            "open_setups": [],
-            "signal_journal": [],
-            "outbox": [],
-            "historical_annotations": [],
-            "realtime_first_class_anchor_ledger": prior_anchor_ledger,
-        }
-    # Keep the returned observer snapshot and staged on-disk state identical;
-    # the destination is committed only after publication below.
-    _stage_write(online_state_stage_path, online_state)
+    except Exception:
+        # A non-contract observer failure means this staged transaction did
+        # not produce a complete private state.  The stage path initially
+        # contains a copy of the prior state; allowing it through would commit
+        # stale setups/tombstones as if this prefix had succeeded.  Abort the
+        # publication instead, leaving the destination state untouched.
+        shutil.rmtree(state_stage_dir, ignore_errors=True)
+        raise
+    # ``_observe_official_bsp_prefix`` returns the public snapshot (which
+    # intentionally omits the internal ``setups`` mapping).  The observer has
+    # already persisted its complete journal state to this stage path.  Never
+    # overwrite that private state with the response projection: doing so
+    # drops terminal tombstones and WATCH candidates and lets a restart revive
+    # retired hypotheses.  Keep the public snapshot in memory for the caller.
+    persisted_online_state = _load_json_object(online_state_stage_path)
+    if not isinstance(persisted_online_state, Mapping):
+        # Preserve the prior failure-compatible behavior if a custom observer
+        # implementation did not write a stage file.
+        _stage_write(online_state_stage_path, online_state)
     if "macd_early_warning_observations" in signal_bundle["bsp_events"]:
+        macd_early_warning_observe_succeeded = False
         try:
-            macd_early_warning_state = _observe_macd_early_warning_prefix(
+            macd_early_warning_state = observer_stage.observe_macd_early_warning(
                 event_bundle=signal_bundle["bsp_events"],
-                symbol=symbol,
-                base_level=base_level,
-                state_path=macd_early_warning_stage_path,
                 formal_online_state=online_state,
                 klines=klines or (),
             )
+            macd_early_warning_observe_succeeded = True
         except Exception as exc:
-            signal_bundle.setdefault("signal_failures", {})[
-                "macd_early_warning_observer"
-            ] = str(exc)
-            signal_bundle["signal_status"] = "warning"
-            macd_early_warning_state = {
-                "schema_version": (
-                    "chan_bsp_macd_early_warning_state_v1"
-                ),
-                "scope": {
-                    "symbol": str(symbol).upper(),
-                    "base_level": str(base_level).upper(),
-                },
-                "observation_status": "blocked",
-                "observation_reason": (
-                    "macd_early_warning_observer_failed: "
-                    f"{type(exc).__name__}: {exc}"
-                ),
-                "last_clock": {},
-                "open_predictions": [],
-                "journal": [],
-                "alerts": [],
-                "current_advisory": {
-                    "alerted": False,
-                    "alert": None,
-                    "visible_prediction_ids": [],
-                },
-            }
-        _stage_write(macd_early_warning_stage_path, macd_early_warning_state)
+            # A failed private observer must never be represented by an empty
+            # advisory payload: that would overwrite predictions/tombstones
+            # and let a restart revive or duplicate an old hypothesis.  Fail
+            # closed and abort the outer staged publication instead.
+            shutil.rmtree(state_stage_dir, ignore_errors=True)
+            raise RuntimeError(
+                "macd_early_warning_observer_failed: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+        # The MACD observer persists its complete ``predictions`` journal and
+        # terminal episode records before returning the public ``snapshot``.
+        # Keep that private stage on successful observation.  A custom
+        # observer may only return a projection, so fall back to the public
+        # payload when no stage file was written (or when the observer failed).
+        if (
+            not macd_early_warning_observe_succeeded
+            or _load_json_object(macd_early_warning_stage_path) is None
+        ):
+            _stage_write(macd_early_warning_stage_path, macd_early_warning_state)
     else:
         macd_early_warning_state = {
             "schema_version": "chan_bsp_macd_early_warning_state_v1",
@@ -2097,43 +1610,17 @@ def run_sidepath_high_level(
     macd_prewatch_state_needs_write = False
     if "macd_prewatch_warning_observations" in signal_bundle["bsp_events"]:
         try:
-            macd_prewatch_state = _observe_macd_prewatch_prefix(
+            macd_prewatch_state = observer_stage.observe_macd_prewatch(
                 event_bundle=signal_bundle["bsp_events"],
-                symbol=symbol,
-                base_level=base_level,
-                state_path=macd_prewatch_stage_path,
                 formal_online_state=online_state,
                 klines=klines or (),
             )
         except Exception as exc:
-            signal_bundle.setdefault("signal_failures", {})[
-                "macd_prewatch_observer"
-            ] = str(exc)
-            signal_bundle["signal_status"] = "warning"
-            macd_prewatch_state = {
-                "schema_version": (
-                    "chan_bsp_macd_prewatch_warning_state_v1"
-                ),
-                "scope": {
-                    "symbol": str(symbol).upper(),
-                    "base_level": str(base_level).upper(),
-                },
-                "observation_status": "blocked",
-                "observation_reason": (
-                    "macd_prewatch_observer_failed: "
-                    f"{type(exc).__name__}: {exc}"
-                ),
-                "last_clock": {},
-                "open_predictions": [],
-                "journal": [],
-                "alerts": [],
-                "current_advisory": {
-                    "alerted": False,
-                    "alert": None,
-                    "visible_prediction_ids": [],
-                },
-            }
-            macd_prewatch_state_needs_write = True
+            shutil.rmtree(state_stage_dir, ignore_errors=True)
+            raise RuntimeError(
+                "macd_prewatch_observer_failed: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
     else:
         macd_prewatch_state = {
             "schema_version": "chan_bsp_macd_prewatch_warning_state_v1",
@@ -2356,6 +1843,83 @@ def run_sidepath_high_level(
         "sidepath_stage_timing": dict(sidepath_stage_timing),
         "contract_validation_calls": int(contract_validation_counter[0]),
     }
+
+
+def run_sidepath_high_level(
+    l0_segments: Sequence[Mapping[str, Any]],
+    *,
+    symbol: str,
+    base_level: str,
+    stub: str,
+    symbol_dir: Path | str,
+    mt5_dir: Path | str,
+    mode: object,
+    klines: Sequence[Mapping[str, Any]] | None = None,
+    bsp_expire_minutes: int = 30,
+    update_mode: str | None = None,
+    force_full: bool = False,
+    previous_state: Mapping[str, Any] | None = None,
+    kline_snapshot: Any | None = None,
+    _runtime_guard: SidepathRuntimeGuard | None = None,
+) -> dict[str, Any]:
+    """Run under a validated per-stub guard, recovering every label first."""
+
+    resolved_symbol_dir = Path(symbol_dir)
+    resolved_mt5_dir = Path(mt5_dir)
+    guard = _runtime_guard
+    owned_guard = guard is None
+    if guard is None:
+        guard = SidepathRuntimeGuard.create(resolved_symbol_dir, resolved_mt5_dir, str(stub))
+        guard.acquire()
+    else:
+        if not isinstance(guard, SidepathRuntimeGuard):
+            raise RuntimeError("invalid sidepath runtime guard")
+        guard.assert_scope(resolved_symbol_dir, str(stub))
+    primary_error: BaseException | None = None
+    try:
+        if guard.recovery_summary is None:
+            if not owned_guard:
+                raise RuntimeError(
+                    "sidepath runtime guard recovery is required before state read"
+                )
+            guard.recover_and_validate(
+                resolved_symbol_dir,
+                str(stub),
+            )
+        else:
+            assert_recovery_summary_clean(guard.recovery_summary)
+        return _run_sidepath_high_level_unlocked(
+            l0_segments,
+            symbol=symbol,
+            base_level=base_level,
+            stub=stub,
+            symbol_dir=resolved_symbol_dir,
+            mt5_dir=resolved_mt5_dir,
+            mode=mode,
+            klines=klines,
+            bsp_expire_minutes=bsp_expire_minutes,
+            update_mode=update_mode,
+            force_full=force_full,
+            previous_state=previous_state,
+            kline_snapshot=kline_snapshot,
+        )
+    except BaseException as exc:
+        primary_error = exc
+        raise
+    finally:
+        if owned_guard:
+            try:
+                guard.release()
+            except BaseException as release_error:
+                if primary_error is not None:
+                    try:
+                        primary_error.add_note(
+                            f"sidepath guard release failed: {release_error}"
+                        )
+                    except Exception:
+                        pass
+                else:
+                    raise
 
 
 __all__ = [

@@ -87,6 +87,7 @@ def _contract_structural_binding(
     str,
     tuple[tuple[str, str], ...],
     tuple[tuple[str, str, str], ...],
+    str,
 ]:
     """Return the cheap structural identity used by a process-local proof.
 
@@ -139,11 +140,22 @@ def _contract_structural_binding(
         )
         for level in sorted(set(centers_by_level) | set(mt5_centers))
     )
+    # Bind the proof to the complete prepared/published payload, not merely
+    # the files handed to the transaction.  Local builders, watch diagnostics,
+    # provenance, anomalies and the analysis report are all downstream inputs
+    # and must invalidate a proof when nested in-place mutation changes them.
+    publication_payload = {
+        str(key): value
+        for key, value in dict(bundle).items()
+        if str(key) not in {"contract_proof", "validated_contract_proof"}
+    }
+    publication_payload_digest = _revision(publication_payload)
     return (
         manifest_revision,
         generation_revision,
         level_revisions,
         center_revisions,
+        publication_payload_digest,
     )
 
 
@@ -163,6 +175,7 @@ class ValidatedSidepathContractProof:
     generation_revision: str
     level_revisions: tuple[tuple[str, str], ...]
     center_revisions: tuple[tuple[str, str, str], ...]
+    publication_payload_digest: str
     validation: Mapping[str, Any]
 
     @classmethod
@@ -178,6 +191,7 @@ class ValidatedSidepathContractProof:
             generation_revision,
             level_revisions,
             center_revisions,
+            publication_payload_digest,
         ) = _contract_structural_binding(bundle)
         return cls(
             bundle_identity=id(bundle),
@@ -186,6 +200,7 @@ class ValidatedSidepathContractProof:
             generation_revision=generation_revision,
             level_revisions=level_revisions,
             center_revisions=center_revisions,
+            publication_payload_digest=publication_payload_digest,
             validation=MappingProxyType(dict(validation)),
         )
 
@@ -197,12 +212,14 @@ class ValidatedSidepathContractProof:
             generation_revision,
             level_revisions,
             center_revisions,
+            publication_payload_digest,
         ) = _contract_structural_binding(bundle)
         return (
             manifest_revision == self.manifest_revision
             and generation_revision == self.generation_revision
             and level_revisions == self.level_revisions
             and center_revisions == self.center_revisions
+            and publication_payload_digest == self.publication_payload_digest
         )
 
     def validation_for(self, bundle: Mapping[str, Any]) -> dict[str, Any]:
@@ -253,6 +270,10 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
         errors.append("levels must contain exactly L0..L4")
     segments_by_level = {
         level: list((levels.get(level) or {}).get("segments") or [])
+        for level in expected_levels
+    }
+    watch_segments_by_level = {
+        level: list((bundle.get("watch_segments_by_level") or {}).get(level) or segments_by_level[level])
         for level in expected_levels
     }
     segment_maps = {
@@ -347,6 +368,10 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
             else:
                 if len(local_indices) != 1 or len(root_indices) != 1 or local_indices != root_indices:
                     errors.append(f"L0 segment {pos}: root atom must map to exactly one original L0 index")
+                if row.get("is_sure") is not True:
+                    errors.append(
+                        f"L0 segment {pos}: formal root atom must be explicitly confirmed"
+                    )
         previous_root_sets[level] = roots
         if level != "L0" and roots and not roots.issubset(previous_root_sets["L0"]):
             errors.append(f"{level}: root-L0 provenance escapes input range")
@@ -360,12 +385,41 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
         errors.append("L0: root provenance is not globally dense")
 
     centers_by_level = bundle.get("centers_by_level") or {}
+    watch_centers_by_level = bundle.get("watch_centers_by_level") or {}
     if set(centers_by_level) != set(expected_levels):
         errors.append("centers_by_level must contain exactly L0..L4")
+    if set(watch_centers_by_level) != set(expected_levels):
+        errors.append("watch_centers_by_level must contain exactly L0..L4")
+    for level in expected_levels:
+        for pos, center in enumerate(watch_centers_by_level.get(level) or []):
+            if not bool(center.get("watch_only")):
+                errors.append(f"{level} watch center {pos}: watch_only must be true")
+            if center.get("is_sure") is not False:
+                errors.append(f"{level} watch center {pos}: is_sure must be false")
     for level in expected_levels:
         level_segment_count = len((levels.get(level) or {}).get("segments") or [])
         level_segment_map = segment_maps[level]
         for pos, center in enumerate(centers_by_level.get(level) or []):
+            is_watch_center = (
+                str(center.get("scope_rule") or "")
+                == "rescan_from_scratch_inside_one_official_boundary_pending_parent"
+            )
+            center_rows = watch_segments_by_level[level] if is_watch_center else segments_by_level[level]
+            center_segment_count = len(center_rows)
+            center_segment_map = {
+                int(row.get("idx", -1)): row
+                for row in center_rows
+                if row.get("idx") is not None
+            }
+            # ``centers_by_level`` is the formal publication lane.  A
+            # watch/prospective probe must never cross that boundary, even if
+            # it happens to carry enough geometry to satisfy the historical
+            # center shape.  Explicitly reject unconfirmed formal rows here so
+            # the local payload, MT5 payload and validator share one rule.
+            if bool(center.get("watch_only")):
+                errors.append(f"{level} center {pos}: watch-only center cannot be formal")
+            if center.get("is_sure") is False:
+                errors.append(f"{level} center {pos}: formal center must not be is_sure=False")
             for field in ("start_seg_idx", "end_seg_idx", "zd", "zg", "dd", "gg"):
                 if center.get(field) is None:
                     errors.append(f"{level} center {pos}: missing {field}")
@@ -376,36 +430,43 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                 if float(center["dd"]) > float(center["gg"]) + 1e-10:
                     errors.append(f"{level} center {pos}: dd > gg")
             start_idx, end_idx = int(center.get("start_seg_idx") or 0), int(center.get("end_seg_idx") or 0)
-            if start_idx < 1 or end_idx < start_idx or end_idx > level_segment_count:
+            if start_idx < 1 or end_idx < start_idx or end_idx > center_segment_count:
                 errors.append(f"{level} center {pos}: segment range escapes level")
                 continue
             member_indices = [int(value) for value in center.get("segment_indices") or []]
-            if len(member_indices) < 3 or member_indices != list(range(member_indices[0], member_indices[-1] + 1)):
+            watch_probe = bool(is_watch_center and center.get("watch_only"))
+            if (
+                (len(member_indices) < 3 and not (watch_probe and len(member_indices) <= 2))
+                or member_indices != list(range(member_indices[0], member_indices[-1] + 1))
+            ):
                 errors.append(f"{level} center {pos}: member indices must be contiguous and contain at least 3 segments")
                 continue
             if member_indices[0] != start_idx or member_indices[-1] != end_idx:
                 errors.append(f"{level} center {pos}: member indices disagree with start/end")
             if int(center.get("segment_count") or 0) != len(member_indices):
                 errors.append(f"{level} center {pos}: segment_count mismatch")
-            members = [level_segment_map.get(idx) for idx in member_indices]
+            members = [center_segment_map.get(idx) for idx in member_indices]
             if any(member is None for member in members):
                 errors.append(f"{level} center {pos}: member segment is missing")
                 continue
             member_directions = [str(member.get("direction") or member.get("dir") or "").lower() for member in members if member is not None]
             if any(left == right for left, right in zip(member_directions, member_directions[1:])):
                 errors.append(f"{level} center {pos}: member directions do not alternate")
-            if level != "L0" and any(member.get("is_sure") is not True for member in members if member is not None):
+            if level != "L0" and not is_watch_center and any(member.get("is_sure") is not True for member in members if member is not None):
                 errors.append(f"{level} center {pos}: member segment is not explicitly confirmed")
             leave_idx = center.get("leave_seg_idx")
             if leave_idx is not None and int(leave_idx) != end_idx + 1:
                 errors.append(f"{level} center {pos}: leave segment must immediately follow center end")
             core_indices = [int(value) for value in center.get("core_segment_indices") or []]
             if (
-                len(core_indices) != 3
-                or core_indices != list(range(core_indices[0], core_indices[-1] + 1))
-                or core_indices[0] != int(center.get("core_start_seg_idx") or 0)
-                or core_indices[-1] != int(center.get("core_end_seg_idx") or 0)
-                or not set(core_indices).issubset(member_indices)
+                not watch_probe
+                and (
+                    len(core_indices) != 3
+                    or core_indices != list(range(core_indices[0], core_indices[-1] + 1))
+                    or core_indices[0] != int(center.get("core_start_seg_idx") or 0)
+                    or core_indices[-1] != int(center.get("core_end_seg_idx") or 0)
+                    or not set(core_indices).issubset(member_indices)
+                )
             ):
                 errors.append(f"{level} center {pos}: invalid three-segment core membership")
             zd, zg = float(center.get("zd") or 0.0), float(center.get("zg") or 0.0)
@@ -414,7 +475,7 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                 or float(member.get("low") or min(float(member.get("p1") or 0.0), float(member.get("p2") or 0.0))) > zg + 1e-10
                 for member in members
                 if member is not None
-            ):
+            ) and not bool(center.get("watch_only")):
                 errors.append(f"{level} center {pos}: member does not overlap fixed center range")
 
     analysis_levels = {
@@ -459,7 +520,12 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                     continue
         last_parent_idx = max((scope[0] for scope in parent_scopes), default=0)
         child_map = segment_maps[child_level]
-        child_tail_idx = max(child_map, default=-1)
+        watch_child_map = {
+            int(row.get("idx", -1)): row
+            for row in watch_segments_by_level[child_level]
+            if row.get("idx") is not None
+        }
+        child_tail_idx = max(watch_child_map or child_map, default=-1)
         pending_scopes: list[
             tuple[int, set[int], str, str, dict[str, Any]]
         ] = []
@@ -480,16 +546,35 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
             except (TypeError, ValueError):
                 continue
             if (
-                not _strict_contiguous(scope_values)
+                not scope_values
+                or not _strict_contiguous(scope_values)
                 or scope_values[-1] != child_tail_idx
-                or any(value not in child_map for value in scope_values)
+                or any(value not in watch_child_map for value in scope_values)
             ):
+                continue
+            # Match the producer's causal watch scope: an explicit false
+            # frontier atom is visible for diagnostics, but the stable parent
+            # scope ends immediately before it.  If the whole scope is one
+            # pending atom, retain that atom as a marked probe.
+            effective_scope = list(scope_values)
+            false_positions = [
+                position
+                for position, value in enumerate(scope_values)
+                if _explicit_sure(watch_child_map.get(value)) is False
+            ]
+            if false_positions:
+                first_false = false_positions[0]
+                if first_false > 0:
+                    effective_scope = list(scope_values[:first_false])
+                elif len(scope_values) > 1:
+                    effective_scope = [scope_values[0]]
+            if not effective_scope:
                 continue
             pending_idx = last_parent_idx + 1
             pending_scopes.append(
                 (
                     pending_idx,
-                    set(scope_values),
+                    set(effective_scope),
                     str(unit.get("direction") or "").lower(),
                     f"{parent_level}.{pending_idx - 1}",
                     dict(unit),
@@ -583,7 +668,7 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                     "scope_rule"
                 )
             leave_idx = center.get("leave_seg_idx")
-            if leave_idx is not None and int(leave_idx) not in expected_scope:
+            if leave_idx is not None and int(leave_idx) not in expected_scope and not bool(center.get("watch_only")):
                 if is_pending_parent:
                     errors.append(
                         f"{child_level} center {pos}: leave segment escapes "
@@ -604,30 +689,51 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                 )
 
             parent_tail_idx = max(expected_scope)
+            metadata_child_map = watch_child_map if is_pending_parent else child_map
             terminal_child_is_sure = _explicit_sure(
-                child_map.get(parent_tail_idx)
+                metadata_child_map.get(parent_tail_idx)
             )
             leave_is_sure = (
-                _explicit_sure(child_map.get(int(leave_idx)))
+                _explicit_sure(metadata_child_map.get(int(leave_idx)))
                 if leave_idx is not None
                 else None
             )
             member_rows = [
-                child_map.get(member_idx) for member_idx in sorted(members)
+                metadata_child_map.get(member_idx) for member_idx in sorted(members)
             ]
             members_are_sure = bool(member_rows) and all(
                 _explicit_sure(member) is True for member in member_rows
             )
             if is_pending_parent:
+                pending_frontier = any(
+                    _explicit_sure(
+                        watch_child_map.get(int(value))
+                    ) is False
+                    for value in expected_parent.get("segment_indices") or []
+                )
+                pending_state = "LIVE_TAIL_OPEN"
+                if (
+                    pending_frontier
+                    and child_level == "L0"
+                    and not bool(center.get("watch_only"))
+                    and leave_idx is None
+                    and len(expected_scope) % 2 == 1
+                    and len(expected_scope) > 1
+                ):
+                    pending_state = "PARENT_BOUNDARY_NO_LEAVE"
+                parent_reaches_child_tail = (
+                    bool(expected_scope)
+                    and max(expected_scope) == child_tail_idx
+                )
                 expected_metadata = {
-                    "lifecycle_state": "LIVE_TAIL_OPEN",
+                    "lifecycle_state": pending_state,
                     "has_in_parent_leave": leave_idx is not None,
-                    "is_live_tail": True,
+                    "is_live_tail": pending_state == "LIVE_TAIL_OPEN",
                     "eligible_for_leave_based_bsp": False,
                     "is_sure": False,
                     "parent_is_global_last": True,
                     "parent_is_sure": False,
-                    "parent_reaches_child_tail": True,
+                    "parent_reaches_child_tail": parent_reaches_child_tail,
                     "terminal_child_is_sure": terminal_child_is_sure,
                     "leave_is_sure": leave_is_sure,
                     "parent_pending": True,
@@ -642,7 +748,7 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                         int(root)
                         for child_idx in sorted(expected_scope)
                         for root in (
-                            child_map[child_idx].get(
+                            watch_child_map[child_idx].get(
                                 "source_root_l0_segment_indices"
                             )
                             or []
@@ -771,6 +877,25 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                         expected_value = float(expected_value)
                     if row.get(field) != expected_value:
                         errors.append(f"{level} MT5 center {pos}: {field} mismatch")
+                start_idx = int(source_center.get("start_seg_idx") or 0)
+                end_idx = int(source_center.get("end_seg_idx") or 0)
+                formal_start = segment_maps[level].get(start_idx)
+                formal_end = segment_maps[level].get(end_idx)
+                if formal_start is None or formal_end is None:
+                    errors.append(
+                        f"{level} MT5 center {pos}: formal segment boundary is missing"
+                    )
+                else:
+                    expected_start_time = str(formal_start.get("t1") or "").strip().replace("-", ".")
+                    expected_end_time = str(formal_end.get("t2") or "").strip().replace("-", ".")
+                    if row.get("start_time") != expected_start_time:
+                        errors.append(
+                            f"{level} MT5 center {pos}: start_time disagrees with formal segment boundary"
+                        )
+                    if row.get("end_time") != expected_end_time:
+                        errors.append(
+                            f"{level} MT5 center {pos}: end_time disagrees with formal segment boundary"
+                        )
 
     combined = bundle.get("mt5_combined_display") or {}
     combined_core = {key: value for key, value in combined.items() if key != "revision"}
@@ -781,6 +906,7 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
     limits = combined.get("limits") or {}
     combined_segments = combined.get("segments") or {}
     combined_centers = combined.get("centers") or {}
+    combined_watch_centers = combined.get("watch_centers") or {}
     combined_counts = combined.get("counts") or {}
     for level in expected_levels:
         segment_limit = int(limits.get(level) or 0)
@@ -795,6 +921,16 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
             errors.append(f"combined MT5 display: {level} count mismatch")
         if int(combined_counts.get(f"{level}_centers") or 0) != len(expected_centers):
             errors.append(f"combined MT5 display: {level} center count mismatch")
+        watch_limit = int(limits.get("centers") or 0)
+        expected_watch_centers = (
+            list(watch_centers_by_level.get(level) or [])[-watch_limit:]
+            if watch_limit
+            else []
+        )
+        if list(combined_watch_centers.get(level) or []) != expected_watch_centers:
+            errors.append(f"combined MT5 display: {level} watch centers disagree with watch payload")
+        if int(combined_counts.get(f"{level}_watch_centers") or 0) != len(expected_watch_centers):
+            errors.append(f"combined MT5 display: {level} watch center count mismatch")
 
     generation = bundle.get("mt5_generation") or {}
     generation_core = {key: value for key, value in generation.items() if key != "revision"}
@@ -817,9 +953,18 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
     if str(manifest.get("revision") or "") != _manifest_revision(manifest_core):
         errors.append("manifest revision mismatch")
     center_level_revisions = manifest.get("center_level_revisions") or {}
+    watch_center_level_revisions = manifest.get("watch_center_level_revisions") or {}
     for level in expected_levels:
         if center_level_revisions.get(level) != _revision(list(centers_by_level.get(level) or [])):
             errors.append(f"{level}: center revision mismatch")
+        if watch_center_level_revisions.get(level) != _revision(
+            list(watch_centers_by_level.get(level) or [])
+        ):
+            errors.append(f"{level}: watch center revision mismatch")
+    watch_center_counts = manifest.get("watch_center_counts") or {}
+    for level in expected_levels:
+        if int(watch_center_counts.get(level) or 0) != len(watch_centers_by_level.get(level) or []):
+            errors.append(f"{level}: watch center count mismatch")
     expected_scope_rules = {
         child_level: f"rescan_from_scratch_inside_one_final_{parent_level}_segment"
         for child_level, parent_level in STRICT_CENTER_PARENT_LEVELS
@@ -829,7 +974,7 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
     expected_scope_status = {
         child_level: (
             "strict_parent_scoped"
-            if segments_by_level[parent_level]
+            if (segments_by_level[parent_level] or watch_segments_by_level[parent_level])
             else f"no_final_{parent_level}_parent"
         )
         for child_level, parent_level in STRICT_CENTER_PARENT_LEVELS
@@ -856,7 +1001,7 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                     "rescan_from_scratch_inside_one_official_"
                     "boundary_pending_parent"
                 )
-                for center in centers_by_level.get(child_level) or []
+                for center in (bundle.get("watch_centers_by_level") or {}).get(child_level) or []
             )
             else "no_live_tail_center"
         )

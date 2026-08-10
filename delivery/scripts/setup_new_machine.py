@@ -6,13 +6,16 @@ import shutil
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-MQL_DIR = ROOT / "mql"
-SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+ROOT = Path(__file__).resolve().parents[2]
+DELIVERY_ROOT = ROOT / "delivery"
+MQL_DIR = DELIVERY_ROOT / "mql"
+SRC = DELIVERY_ROOT / "src"
+RUST_SRC = ROOT / "rust_core" / "src"
+for _source in (SRC, RUST_SRC):
+    if str(_source) not in sys.path:
+        sys.path.insert(0, str(_source))
 
-from chan_recursive_engine.cli.mt5_periodic_sync import resolve_mt5_files_dir  # noqa:E402
+from mt5_sync_support.io import resolve_mt5_files_dir  # noqa:E402
 
 
 def _parse_symbols(values: list[str] | None) -> list[str] | None:
@@ -53,6 +56,14 @@ def _copy_indicator(indicator_dir: Path) -> list[Path]:
         "DrawChanCenters.ex5",
         "DrawChanSignals.mq5",
         "DrawChanSignals.ex5",
+        "DrawChanBspSignals.mq5",
+        "DrawChanBspSignals.ex5",
+        "DrawChanEaSignal.mq5",
+        "DrawChanEaSignal.ex5",
+        "DrawChanSidepathL0L4.mq5",
+        "DrawChanSidepathL0L4.ex5",
+        "DrawChanSidepathCentersL0L4.mq5",
+        "DrawChanSidepathCentersL0L4.ex5",
         "DrawChanLinesv1.mq5",
         "DrawChanLinesv1.ex5",
     ):
@@ -66,9 +77,9 @@ def _copy_indicator(indicator_dir: Path) -> list[Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Prepare chan.py_ver4 for a new Windows/MT5 machine.")
-    parser.add_argument("--config", type=Path, default=ROOT / "config" / "mt5_sync.defaults.json")
-    parser.add_argument("--local-config", type=Path, default=ROOT / "config" / "mt5_sync.local.json")
+    parser = argparse.ArgumentParser(description="Install V8 sidepath indicators; authoritative setup is delegated to the repository root.")
+    parser.add_argument("--config", type=Path, default=ROOT / "rust_core" / "config" / "mt5_sync.defaults.json")
+    parser.add_argument("--local-config", type=Path, default=ROOT / "rust_core" / "config" / "mt5_sync.local.json")
     parser.add_argument("--mt5-files-dir", type=str, default="")
     parser.add_argument("--symbols", nargs="*")
     parser.add_argument("--install-indicator", action="store_true")
@@ -84,7 +95,12 @@ def main(argv: list[str] | None = None) -> int:
         local_payload["symbols"] = symbols
 
     args.local_config.parent.mkdir(parents=True, exist_ok=True)
-    args.local_config.write_text(json.dumps(local_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    config_created = False
+    if not args.local_config.exists():
+        args.local_config.write_text(
+            json.dumps(local_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        config_created = True
 
     copied: list[Path] = []
     indicator_dir = None
@@ -96,13 +112,14 @@ def main(argv: list[str] | None = None) -> int:
 
     print("setup_new_machine 完成")
     print(f"project_root={ROOT}")
-    print(f"local_config={args.local_config}")
+    print("authoritative_setup=root/scripts/setup_clone.ps1")
+    print(f"local_config={args.local_config} (created={config_created})")
     print(f"mt5_files_dir={mt5_files_dir}")
     if indicator_dir is not None:
         print(f"indicator_dir={indicator_dir}")
         print(f"copied_indicator_count={len(copied)}")
-    print("next_cmd_once=scripts\\run_mt5_sync_once.cmd --symbols XAUUSD")
-    print("next_cmd_daemon=scripts\\run_mt5_sync_half_hourly.cmd")
+    print("next_cmd_once=rust_core\\run_once.cmd --symbols XAUUSD")
+    print("next_cmd_daemon=rust_core\\run_half_hourly.cmd")
     return 0
 
 

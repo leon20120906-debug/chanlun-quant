@@ -7,7 +7,11 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Sequence
 
 
-BSP_RULES_REVISION = "chan-l1-bsp-history-all-families-current-nesting-l0-movement-v9"
+# v10 deliberately invalidates v9 online state.  The first/second rule
+# semantics changed (completed-leg area proxy and causal L0-turn anchors), so
+# old setup/ledger records must be cancelled or ignored and cannot be reused.
+# Persisted v9 state is recovered through the orchestrator's mandatory warmup.
+BSP_RULES_REVISION = "chan-l1-bsp-history-all-families-current-nesting-l0-movement-v10"
 
 
 def _canonical(value: Any) -> str:

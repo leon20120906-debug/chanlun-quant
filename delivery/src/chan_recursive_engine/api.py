@@ -114,3 +114,29 @@ def compute_final_level_from_klines(
         "continuity_check_passed": bool(adjacent_gap_count == 0),
         "extreme_joint_rule": "projected_group_extremes",
     }
+
+
+def build_official_l0_to_l4_from_segments(
+    segments: Iterable[Mapping[str, Any]],
+    *,
+    symbol: str = "",
+    base_level: str = "1M",
+    previous_state: Mapping[str, Any] | None = None,
+    force_full: bool = False,
+) -> dict[str, Any]:
+    """Stable authoritative L0-to-L4 entry for production callers.
+
+    ``compute_final_level_from_klines`` above intentionally remains the
+    historical L1/L2 API.  This explicitly named entry avoids silently
+    changing that legacy contract while exposing the V8 side-path outcome.
+    """
+
+    from .production_api import build_authoritative_sidepath_outcome
+
+    return build_authoritative_sidepath_outcome(
+        list(segments),
+        symbol=symbol,
+        base_level=base_level,
+        previous_state=previous_state,
+        force_full=force_full,
+    )

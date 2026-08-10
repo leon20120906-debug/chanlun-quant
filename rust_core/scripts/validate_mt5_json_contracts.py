@@ -2,16 +2,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_DELIVERY_SRC = _REPO_ROOT / "delivery" / "src"
+if str(_DELIVERY_SRC) not in sys.path:
+    sys.path.insert(0, str(_DELIVERY_SRC))
+from chan_recursive_engine.production_api import (  # noqa: E402
+    expected_mt5_output_files,
+    validate_mt5_output_contract,
+)
 
-REQUIRED_SUFFIXES = (
-    "L0",
-    "L1",
-    "L2",
-    "L1_centers",
-    "L2_centers",
+REQUIRED_SUFFIXES = tuple(
+    name[len("{stub}") + 1 : -5]
+    for name in expected_mt5_output_files("sidepath", stub="{stub}")
 )
 
 
@@ -80,34 +86,30 @@ def _discover_stubs(files_dir: Path, symbols: list[str]) -> list[str]:
     return sorted(path.name[: -len("_L0.json")] for path in files_dir.glob("*_KL_TYPE_K_1M_L0.json"))
 
 
-def validate(files_dir: Path, stubs: list[str]) -> tuple[list[str], dict[str, Any]]:
-    errors: list[str] = []
-    summary: dict[str, Any] = {"stub_count": len(stubs), "complete_count": 0, "stubs": {}}
-    for stub in stubs:
-        stub_info: dict[str, Any] = {"missing": [], "statuses": {}}
-        for suffix in REQUIRED_SUFFIXES:
-            path = files_dir / f"{stub}_{suffix}.json"
-            if not path.exists():
-                stub_info["missing"].append(suffix)
-                errors.append(f"{stub}: missing {suffix}")
-        if not stub_info["missing"]:
-            summary["complete_count"] += 1
-            for suffix in ("L0", "L1", "L2"):
-                errors.extend(_validate_segment_file(files_dir / f"{stub}_{suffix}.json"))
-            errors.extend(_validate_center_file(files_dir / f"{stub}_L1_centers.json", "L1"))
-            errors.extend(_validate_center_file(files_dir / f"{stub}_L2_centers.json", "L2"))
-        summary["stubs"][stub] = stub_info
-    return errors, summary
+def validate(
+    files_dir: Path,
+    stubs: list[str],
+    profile: str = "sidepath",
+) -> tuple[list[str], dict[str, Any]]:
+    """Delegate to the production facade's single profile source."""
+
+    return validate_mt5_output_contract(files_dir, stubs, profile=profile)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate MT5 JSON files against MQ5 consumer contracts.")
     parser.add_argument("--files-dir", required=True, type=Path)
     parser.add_argument("--symbols", nargs="*", default=[])
+    parser.add_argument(
+        "--profile",
+        choices=("sidepath", "legacy", "shadow"),
+        default="sidepath",
+        help="JSON output profile (authoritative sidepath by default)",
+    )
     args = parser.parse_args()
 
     stubs = _discover_stubs(args.files_dir, list(args.symbols))
-    errors, summary = validate(args.files_dir, stubs)
+    errors, summary = validate(args.files_dir, stubs, profile=args.profile)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     if errors:
         print("CONTRACT_ERRORS:")

@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import json
 import sys
@@ -13,6 +13,141 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from mt5_sync_support import higher_level
+from mt5_sync_support.runtime_lock import SidepathRuntimeGuard
+from chan_bsp.events import BSP_RULES_REVISION
+
+
+def test_publish_official_same_level_bundle_delegates_to_production_sidepath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[object, dict[str, object]]] = []
+    sentinel = {"status": "delegated"}
+
+    def delegate(bundle, **kwargs):  # type: ignore[no-untyped-def]
+        calls.append((bundle, kwargs))
+        return sentinel
+
+    monkeypatch.setattr(higher_level, "_publish_official_sidepath_bundle", delegate)
+    bundle = {"schema_version": "test"}
+    output_dir = tmp_path / "output"
+    mt5_dir = tmp_path / "mt5"
+    signal_payloads = {"bsp": {"status": "ok"}}
+
+    result = higher_level.publish_official_same_level_bundle(
+        bundle,
+        output_dir=output_dir,
+        stub="EURUSD_KL_TYPE_K_1M",
+        mt5_dir=mt5_dir,
+        write_full=False,
+        defer_cleanup=True,
+        signal_payloads=signal_payloads,
+    )
+
+    assert result is sentinel
+    assert calls == [
+        (
+            bundle,
+            {
+                "output_dir": output_dir,
+                "stub": "EURUSD_KL_TYPE_K_1M",
+                "mt5_dir": mt5_dir,
+                "write_full": False,
+                "defer_cleanup": True,
+                "signal_payloads": signal_payloads,
+                "contract_proof": None,
+            },
+        )
+    ]
+
+
+def test_sidepath_recovery_runs_before_state_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mt5_sync_support.sidepath_transaction as transaction_module
+
+    events: list[str] = []
+
+    def recover(*args, **kwargs):
+        events.append("recovery")
+        return {"scanned": 0}
+
+    def load_state(*args, **kwargs):
+        events.append("state")
+        return None
+
+    def stop_outcome(*args, **kwargs):
+        events.append("outcome")
+        raise RuntimeError("stop after ordering probe")
+
+    monkeypatch.setattr(transaction_module, "recover_incomplete_sidepath_transactions", recover)
+    monkeypatch.setattr(higher_level, "_load_sidepath_state", load_state)
+    monkeypatch.setattr(higher_level, "_authoritative_same_level_outcome", stop_outcome)
+    with pytest.raises(RuntimeError, match="ordering probe"):
+        higher_level.run_sidepath_high_level(
+            [],
+            symbol="XAUUSD",
+            base_level="1M",
+            stub="XAUUSD_KL_TYPE_K_1M",
+            symbol_dir=tmp_path / "symbol",
+            mt5_dir=tmp_path / "mt5",
+            mode="sidepath",
+        )
+    assert events[:2] == ["recovery", "state"]
+
+
+def test_high_level_release_failure_preserves_business_base_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        higher_level,
+        "_run_sidepath_high_level_unlocked",
+        lambda *args, **kwargs: (_ for _ in ()).throw(KeyboardInterrupt("business interrupt")),
+    )
+    original_release = SidepathRuntimeGuard.release
+
+    def release_then_fail(self: SidepathRuntimeGuard) -> None:
+        original_release(self)
+        raise OSError("high-level unlock failed")
+
+    monkeypatch.setattr(SidepathRuntimeGuard, "release", release_then_fail)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        higher_level.run_sidepath_high_level(
+            [],
+            symbol="XAUUSD",
+            base_level="1M",
+            stub="XAUUSD_KL_TYPE_K_1M",
+            symbol_dir=tmp_path / "symbol",
+            mt5_dir=tmp_path / "mt5",
+            mode="sidepath",
+        )
+    assert any("high-level unlock failed" in note for note in getattr(caught.value, "__notes__", []))
+
+
+def test_high_level_release_failure_on_normal_return_is_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        higher_level,
+        "_run_sidepath_high_level_unlocked",
+        lambda *args, **kwargs: {"status": "complete"},
+    )
+    original_release = SidepathRuntimeGuard.release
+
+    def release_then_fail(self: SidepathRuntimeGuard) -> None:
+        original_release(self)
+        raise OSError("high-level unlock failed")
+
+    monkeypatch.setattr(SidepathRuntimeGuard, "release", release_then_fail)
+    with pytest.raises(OSError, match="high-level unlock failed"):
+        higher_level.run_sidepath_high_level(
+            [],
+            symbol="XAUUSD",
+            base_level="1M",
+            stub="XAUUSD_KL_TYPE_K_1M",
+            symbol_dir=tmp_path / "symbol",
+            mt5_dir=tmp_path / "mt5",
+            mode="sidepath",
+        )
 
 
 def test_market_input_revision_excludes_unproven_open_tail() -> None:
@@ -145,16 +280,16 @@ def test_load_bundle_prefers_current_sidepath_generation_over_retained_full(
         )
         mt5_payload = {"level": level, "segments": [{"idx": f"mt5-current-{level}"}]}
         mt5_centers = {"level": level, "centers": [{"center_id": f"mt5-current-{level}"}]}
-        (audit_dir / f"{stub}_{level}_sidepath_mt5.json").write_text(
+        (audit_dir / f"{stub}_{level}.json").write_text(
             json.dumps(mt5_payload), encoding="utf-8"
         )
-        (audit_dir / f"{stub}_{level}_centers_sidepath_mt5.json").write_text(
+        (audit_dir / f"{stub}_{level}_centers.json").write_text(
             json.dumps(mt5_centers), encoding="utf-8"
         )
-    (audit_dir / f"{stub}_mt5_sidepath_display.json").write_text(
+    (audit_dir / f"{stub}_mt5_display.json").write_text(
         json.dumps({"generation": "current"}), encoding="utf-8"
     )
-    (audit_dir / f"{stub}_sidepath_generation.json").write_text(
+    (audit_dir / f"{stub}_generation.json").write_text(
         json.dumps({"revision": "sha256:current-generation"}), encoding="utf-8"
     )
     (audit_dir / f"{stub}_L0_to_L4_sidepath_provenance.json").write_text(
@@ -275,7 +410,7 @@ def _online_first_event_bundle(*, snapshot_revision: str, ready: bool) -> dict:
             "status": "LOCAL_AUDIT_PENDING" if ready else "PENDING"
         },
         "revisions": {
-            "bsp_rules_revision": "chan-l1-bsp-history-all-families-current-nesting-l0-movement-v9",
+            "bsp_rules_revision": BSP_RULES_REVISION,
             "structure_manifest_revision": "sha256:structure",
             "center_revision": "sha256:center",
             "snapshot_revision": snapshot_revision,
@@ -459,7 +594,7 @@ def test_run_sidepath_high_level_sidepath_publishes_and_keeps_audit_bundle(tmp_p
         assert set(signal_payloads) == {"bsp_events"}
         assert signal_payloads["bsp_events"]["schema_version"] == "chan_bsp_events_v1"
         mt5_dir.mkdir(parents=True, exist_ok=True)
-        files = [mt5_dir / f"{stub}_L3_sidepath_mt5.json", mt5_dir / f"{stub}_sidepath_generation.json"]
+        files = [mt5_dir / f"{stub}_L3.json", mt5_dir / f"{stub}_generation.json"]
         for path in files:
             path.write_text("{}", encoding="utf-8")
         return {
@@ -513,8 +648,8 @@ def test_run_sidepath_high_level_sidepath_publishes_and_keeps_audit_bundle(tmp_p
         "local:market_structure_snapshot": str(
             symbol_dir / f"{stub}_market_structure_snapshot.json"
         ),
-        f"mt5:{stub}_L3_sidepath_mt5": str(mt5_dir / f"{stub}_L3_sidepath_mt5.json"),
-        f"mt5:{stub}_sidepath_generation": str(mt5_dir / f"{stub}_sidepath_generation.json"),
+        f"mt5:{stub}_L3": str(mt5_dir / f"{stub}_L3.json"),
+        f"mt5:{stub}_generation": str(mt5_dir / f"{stub}_generation.json"),
     }
     assert written_manifest.is_file()
     assert result["signal_payloads"]["bsp_events"]["manifest_revision"] == prepared_bundle["manifest"]["revision"]
@@ -528,6 +663,242 @@ def test_run_sidepath_high_level_sidepath_publishes_and_keeps_audit_bundle(tmp_p
     assert set(result["signal_payloads"]) == {"bsp_events"}
 
 
+def test_run_sidepath_high_level_keeps_internal_online_tombstones_across_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The outer publisher must not replace the persisted journal with snapshot()."""
+    symbol_dir = tmp_path / "symbol"
+    mt5_dir = tmp_path / "mt5"
+    stub = "XAUUSD_KL_TYPE_K_1M"
+    bundle = _fake_bundle()
+    audit_manifest = (
+        symbol_dir
+        / higher_level.SIDEPATH_AUDIT_DIRNAME
+        / f"{stub}_L0_to_L4_sidepath_manifest.json"
+    )
+    calls = {"signals": 0}
+
+    monkeypatch.setattr(
+        higher_level,
+        "build_l0_to_l4_delivery",
+        lambda segments, **kwargs: bundle,
+    )
+    monkeypatch.setattr(
+        higher_level,
+        "validate_l0_to_l4_sidepath_bundle",
+        lambda payload: {"passed": True, "errors": [], "warnings": []},
+    )
+
+    def fake_write(payload, *, output_dir, stub):  # type: ignore[no-untyped-def]
+        output_dir.mkdir(parents=True, exist_ok=True)
+        audit_manifest.parent.mkdir(parents=True, exist_ok=True)
+        audit_manifest.write_text(json.dumps(payload["manifest"]), encoding="utf-8")
+        return {"manifest": str(audit_manifest)}
+
+    def fake_signals(payload, **kwargs):  # type: ignore[no-untyped-def]
+        calls["signals"] += 1
+        if calls["signals"] == 2:
+            event_bundle = _online_first_event_bundle(
+                snapshot_revision="sha256:restart-cancel", ready=False
+            )
+            event_bundle["events"] = []
+        else:
+            event_bundle = _online_first_event_bundle(
+                snapshot_revision=f"sha256:restart-{calls['signals']}",
+                ready=False,
+            )
+        return {
+            "signal_status": "ok",
+            "signal_failures": {},
+            "bsp_events": event_bundle,
+        }
+
+    def fake_publish(payload, *, output_dir, stub, mt5_dir, signal_payloads=None):  # type: ignore[no-untyped-def]
+        output_dir.mkdir(parents=True, exist_ok=True)
+        mt5_dir.mkdir(parents=True, exist_ok=True)
+        return {
+            "published_paths": {},
+            "mt5_published_paths": {},
+            "signal_payloads": signal_payloads or {},
+        }
+
+    monkeypatch.setattr(higher_level, "write_l0_to_l4_delivery", fake_write)
+    monkeypatch.setattr(higher_level, "build_sidepath_signal_payloads", fake_signals)
+    monkeypatch.setattr(
+        higher_level, "publish_official_same_level_bundle", fake_publish
+    )
+
+    def run(close_time: str):
+        return higher_level.run_sidepath_high_level(
+            [{"idx": 1}, {"idx": 2}],
+            symbol="XAUUSD",
+            base_level="1M",
+            stub=stub,
+            symbol_dir=symbol_dir,
+            mt5_dir=mt5_dir,
+            mode="sidepath",
+            force_full=True,
+            klines=[{"time": close_time}],
+        )
+
+    run("2026-01-01 09:00:00")
+    online_path = symbol_dir / f"{stub}_bsp_online_state.json"
+    persisted = json.loads(online_path.read_text(encoding="utf-8"))
+    assert persisted["setups"], "internal setup map must survive publication"
+    hypothesis_id = next(iter(persisted["setups"]))
+
+    run("2026-01-01 09:01:00")
+    persisted = json.loads(online_path.read_text(encoding="utf-8"))
+    assert persisted["setups"][hypothesis_id]["state"] == "CANCELLED"
+
+    # A new process/restart with the old candidate cannot reopen its tombstone.
+    run("2026-01-01 09:02:00")
+    persisted = json.loads(online_path.read_text(encoding="utf-8"))
+    assert persisted["setups"][hypothesis_id]["state"] == "CANCELLED"
+
+
+
+
+def test_run_sidepath_high_level_keeps_macd_watch_predictions_and_tombstones_across_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MACD observer state is private journal state, not its public snapshot."""
+    from test_bsp_macd_early_warning_regressions import (
+        _bundle as warning_bundle,
+        _observation,
+    )
+
+    symbol_dir = tmp_path / "symbol"
+    mt5_dir = tmp_path / "mt5"
+    stub = "XAUUSD_KL_TYPE_K_1M"
+    bundle = _fake_bundle()
+    written_manifest = (
+        symbol_dir
+        / higher_level.SIDEPATH_AUDIT_DIRNAME
+        / f"{stub}_L0_to_L4_sidepath_manifest.json"
+    )
+    calls = {"signals": 0}
+
+    monkeypatch.setattr(
+        higher_level,
+        "build_l0_to_l4_delivery",
+        lambda segments, **kwargs: bundle,
+    )
+    monkeypatch.setattr(
+        higher_level,
+        "validate_l0_to_l4_sidepath_bundle",
+        lambda payload: {"passed": True, "errors": [], "warnings": []},
+    )
+
+    def fake_write(payload, *, output_dir, stub):  # type: ignore[no-untyped-def]
+        output_dir.mkdir(parents=True, exist_ok=True)
+        written_manifest.parent.mkdir(parents=True, exist_ok=True)
+        written_manifest.write_text(
+            json.dumps(payload["manifest"]), encoding="utf-8"
+        )
+        return {"manifest": str(written_manifest)}
+
+    def fake_signals(payload, **kwargs):  # type: ignore[no-untyped-def]
+        calls["signals"] += 1
+        revision = f"sha256:macd-watch-{calls['signals']}"
+        observations = [_observation(snapshot_revision=revision)]
+        if calls["signals"] >= 2:
+            observations = []
+        event_bundle = warning_bundle(
+            observations,
+            snapshot_revision=revision,
+        )
+        event_bundle["events"] = []
+        event_bundle["triggered_events"] = []
+        return {
+            "signal_status": "ok",
+            "signal_failures": {},
+            "bsp_events": event_bundle,
+        }
+
+    def fake_publish(
+        payload,
+        *,
+        output_dir,
+        stub,
+        mt5_dir,
+        signal_payloads=None,
+    ):  # type: ignore[no-untyped-def]
+        output_dir.mkdir(parents=True, exist_ok=True)
+        mt5_dir.mkdir(parents=True, exist_ok=True)
+        return {
+            "published_paths": {},
+            "mt5_published_paths": {},
+            "signal_payloads": signal_payloads or {},
+        }
+
+    monkeypatch.setattr(higher_level, "write_l0_to_l4_delivery", fake_write)
+    monkeypatch.setattr(
+        higher_level, "build_sidepath_signal_payloads", fake_signals
+    )
+    monkeypatch.setattr(
+        higher_level, "publish_official_same_level_bundle", fake_publish
+    )
+
+    def run(close_time: str):
+        return higher_level.run_sidepath_high_level(
+            [{"idx": 1}, {"idx": 2}],
+            symbol="XAUUSD",
+            base_level="1M",
+            stub=stub,
+            symbol_dir=symbol_dir,
+            mt5_dir=mt5_dir,
+            mode="sidepath",
+            force_full=True,
+            klines=[
+                {
+                    "time": close_time,
+                    "open": 100,
+                    "high": 101,
+                    "low": 99,
+                    "close": 100,
+                    "volume": 1,
+                }
+            ],
+        )
+
+    run("2026-01-01 09:10:00")
+    warning_path = symbol_dir / f"{stub}_bsp_macd_early_warning_state.json"
+    first_state = json.loads(warning_path.read_text(encoding="utf-8"))
+    assert first_state["predictions"], (
+        "private state must retain the WATCH prediction record"
+    )
+    prediction_id = next(iter(first_state["predictions"]))
+    assert first_state["predictions"][prediction_id]["state"] == (
+        "PREDICTION_VISIBLE"
+    )
+    assert first_state["alerts"] == []
+
+    run("2026-01-01 09:11:00")
+    revoked_state = json.loads(warning_path.read_text(encoding="utf-8"))
+    assert revoked_state["predictions"][prediction_id]["state"] == (
+        "PREDICTION_REVOKED"
+    )
+    assert revoked_state["journal"][-1]["to_state"] == (
+        "PREDICTION_REVOKED"
+    )
+    assert revoked_state["alerts"] == []
+
+    # A fresh observer after restart must retain the terminal episode and not
+    # resurrect the old prediction or synthesize an alert from its snapshot.
+    restarted_result = run("2026-01-01 09:12:00")
+    restarted_state = json.loads(warning_path.read_text(encoding="utf-8"))
+    assert restarted_state["predictions"][prediction_id]["state"] == (
+        "PREDICTION_REVOKED"
+    )
+    assert all(
+        row.get("state") != "PREDICTION_VISIBLE"
+        for row in restarted_state["predictions"].values()
+    )
+    assert restarted_state["alerts"] == []
+    assert restarted_result["macd_early_warning_state"]["open_predictions"] == []
 def test_run_sidepath_high_level_exposes_local_prewatch_state_path_only(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -772,6 +1143,69 @@ def test_online_prefix_helper_persists_and_emits_realtime_first_anchor(tmp_path:
     assert [row["event_id"] for row in second["realtime_first_class_anchor_ledger"]] == [
         "bsp-first-prefix-proof"
     ]
+
+
+def test_online_prefix_persists_watch_tombstone_and_restart_does_not_revive(
+    tmp_path: Path,
+) -> None:
+    """The higher-level helper must retain internal setups across its public snapshot."""
+    from chan_bsp.events import bsp_event_revision
+
+    state_path = tmp_path / "online-state.json"
+    watch_bundle = _online_first_event_bundle(
+        snapshot_revision="sha256:watch-1",
+        ready=False,
+    )
+    watch_event = watch_bundle["events"][0]
+    watch_event["readiness"] = {"status": "WATCH_L1", "blocker": ""}
+    watch_event["event_revision"] = bsp_event_revision(watch_event)
+    first = higher_level._observe_official_bsp_prefix(
+        event_bundle=watch_bundle,
+        symbol="XAUUSD",
+        base_level="1M",
+        state_path=state_path,
+        klines=[{"time": "2026-01-01 09:00:00"}],
+    )
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted["setups"]
+    hypothesis_id = next(iter(persisted["setups"]))
+    assert persisted["setups"][hypothesis_id]["state"] == "WATCH_L1"
+    assert first["open_setups"]
+
+    cancelled_bundle = _online_first_event_bundle(
+        snapshot_revision="sha256:watch-2",
+        ready=False,
+    )
+    cancelled_bundle["events"] = []
+    cancelled = higher_level._observe_official_bsp_prefix(
+        event_bundle=cancelled_bundle,
+        symbol="XAUUSD",
+        base_level="1M",
+        state_path=state_path,
+        klines=[{"time": "2026-01-01 09:01:00"}],
+    )
+    assert cancelled["open_setups"] == []
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted["setups"][hypothesis_id]["state"] == "CANCELLED"
+
+    # A restart with the exact old shape must not recreate the cancelled setup.
+    watch_again = deepcopy(watch_bundle)
+    watch_again["snapshot_revision"] = "sha256:watch-3"
+    watch_again["events"][0]["as_of"]["snapshot_revision"] = "sha256:watch-3"
+    watch_again["events"][0]["revisions"]["snapshot_revision"] = "sha256:watch-3"
+    watch_again["events"][0]["event_revision"] = bsp_event_revision(
+        watch_again["events"][0]
+    )
+    restarted = higher_level._observe_official_bsp_prefix(
+        event_bundle=watch_again,
+        symbol="XAUUSD",
+        base_level="1M",
+        state_path=state_path,
+        klines=[{"time": "2026-01-01 09:02:00"}],
+    )
+    assert restarted["open_setups"] == []
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted["setups"][hypothesis_id]["state"] == "CANCELLED"
 
 
 def test_online_prefix_helper_reports_rule_upgrade_warmup_and_never_emits(
@@ -1242,6 +1676,180 @@ def test_run_sidepath_high_level_sidepath_validation_failure_does_not_publish(
     assert publish_called is False
 
 
+def test_run_sidepath_observer_failure_does_not_commit_prior_staged_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed observer must abort rather than publish the copied old state."""
+    bundle = _fake_bundle()
+    stub = "XAUUSD_KL_TYPE_K_1M"
+    symbol_dir = tmp_path / "symbol"
+    mt5_dir = tmp_path / "mt5"
+    symbol_dir.mkdir(parents=True)
+    state_path = symbol_dir / f"{stub}_bsp_online_state.json"
+    prior_state = {
+        "schema_version": "chan_bsp_online_state_v1",
+        "scope": {"symbol": "XAUUSD", "base_level": "1M"},
+        "last_clock": {"rules_revision": BSP_RULES_REVISION},
+        "setups": {
+            "retired-setup": {
+                "hypothesis_id": "retired-setup",
+                "state": "CANCELLED",
+                "event_id": "old-event",
+            }
+        },
+    }
+    state_path.write_text(json.dumps(prior_state), encoding="utf-8")
+    prior_bytes = state_path.read_bytes()
+
+    monkeypatch.setattr(
+        higher_level, "build_l0_to_l4_delivery", lambda *args, **kwargs: bundle
+    )
+    monkeypatch.setattr(
+        higher_level,
+        "validate_l0_to_l4_sidepath_bundle",
+        lambda payload: {"passed": True, "errors": [], "warnings": []},
+    )
+
+    def fake_write(payload, *, output_dir, stub, **kwargs):  # type: ignore[no-untyped-def]
+        output_dir.mkdir(parents=True, exist_ok=True)
+        manifest = output_dir / f"{stub}_L0_to_L4_sidepath_manifest.json"
+        manifest.write_text("{}", encoding="utf-8")
+        return {"manifest": str(manifest)}
+
+    monkeypatch.setattr(higher_level, "write_l0_to_l4_delivery", fake_write)
+    monkeypatch.setattr(
+        higher_level,
+        "build_sidepath_signal_payloads",
+        lambda *args, **kwargs: {
+            "signal_status": "ok",
+            "signal_failures": {},
+            "bsp_events": {"schema_version": "chan_bsp_events_v1", "status": "ok"},
+        },
+    )
+
+    def fail_observer(self, **kwargs):  # type: ignore[no-untyped-def]
+        raise RuntimeError("observer exploded")
+
+    # Observer implementation now lives in sidepath_observers; keep the old
+    # private name as a compatibility alias but patch the formal stage method
+    # so the failure is exercised through the production boundary.
+    monkeypatch.setattr(higher_level.SidepathObserverStage, "observe_bsp", fail_observer)
+
+    with pytest.raises(RuntimeError, match="observer exploded"):
+        higher_level.run_sidepath_high_level(
+            [{"idx": 1}, {"idx": 2}],
+            symbol="XAUUSD",
+            base_level="1M",
+            stub=stub,
+            symbol_dir=symbol_dir,
+            mt5_dir=mt5_dir,
+            mode="sidepath",
+            klines=[{"time": "2026-01-01 09:01:00"}],
+        )
+
+    assert state_path.read_bytes() == prior_bytes
+    assert not list(symbol_dir.glob(f".{stub}.production_state_stage.*"))
+
+
+@pytest.mark.parametrize(
+    ("lane_key", "method_name", "error_prefix", "state_suffix"),
+    [
+        (
+            "macd_early_warning_observations",
+            "observe_macd_early_warning",
+            "macd_early_warning_observer_failed",
+            "bsp_macd_early_warning_state.json",
+        ),
+        (
+            "macd_prewatch_warning_observations",
+            "observe_macd_prewatch",
+            "macd_prewatch_observer_failed",
+            "bsp_prewatch_state.json",
+        ),
+    ],
+)
+def test_macd_observer_failure_is_fail_closed_without_erasing_private_journal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lane_key: str,
+    method_name: str,
+    error_prefix: str,
+    state_suffix: str,
+) -> None:
+    """MACD early/prewatch failures cannot replace predictions with {}."""
+
+    bundle = _fake_bundle()
+    stub = "XAUUSD_KL_TYPE_K_1M"
+    symbol_dir = tmp_path / "symbol"
+    mt5_dir = tmp_path / "mt5"
+    symbol_dir.mkdir(parents=True)
+    state_path = symbol_dir / f"{stub}_{state_suffix}"
+    prior_state = {
+        "schema_version": "chan_bsp_macd_private_state_v1",
+        "last_clock": {"as_of_bar_seq": 7},
+        "predictions": {"prediction-1": {"state": "PREDICTION_REVOKED"}},
+        "journal": [{"to_state": "PREDICTION_REVOKED"}],
+        "tombstones": ["prediction-1"],
+    }
+    state_path.write_text(json.dumps(prior_state), encoding="utf-8")
+    prior_bytes = state_path.read_bytes()
+
+    monkeypatch.setattr(
+        higher_level, "build_l0_to_l4_delivery", lambda *args, **kwargs: bundle
+    )
+    monkeypatch.setattr(
+        higher_level,
+        "validate_l0_to_l4_sidepath_bundle",
+        lambda payload: {"passed": True, "errors": [], "warnings": []},
+    )
+
+    def fake_write(payload, *, output_dir, stub, **kwargs):  # type: ignore[no-untyped-def]
+        output_dir.mkdir(parents=True, exist_ok=True)
+        manifest = output_dir / f"{stub}_L0_to_L4_sidepath_manifest.json"
+        manifest.write_text("{}", encoding="utf-8")
+        return {"manifest": str(manifest)}
+
+    monkeypatch.setattr(higher_level, "write_l0_to_l4_delivery", fake_write)
+    monkeypatch.setattr(
+        higher_level,
+        "build_sidepath_signal_payloads",
+        lambda *args, **kwargs: {
+            "signal_status": "ok",
+            "signal_failures": {},
+            "bsp_events": {
+                "schema_version": "chan_bsp_events_v1",
+                "status": "ok",
+                lane_key: [],
+            },
+        },
+    )
+
+    def fail_macd_observer(**kwargs):  # type: ignore[no-untyped-def]
+        raise RuntimeError("private journal fault")
+
+    monkeypatch.setattr(
+        higher_level.SidepathObserverStage,
+        method_name,
+        fail_macd_observer,
+    )
+
+    with pytest.raises(RuntimeError, match=error_prefix):
+        higher_level.run_sidepath_high_level(
+            [{"idx": 1}, {"idx": 2}],
+            symbol="XAUUSD",
+            base_level="1M",
+            stub=stub,
+            symbol_dir=symbol_dir,
+            mt5_dir=mt5_dir,
+            mode="sidepath",
+            klines=[{"time": "2026-01-01 09:01:00"}],
+        )
+
+    assert state_path.read_bytes() == prior_bytes
+    assert not list(symbol_dir.glob(f".{stub}.production_state_stage.*"))
+
+
 def test_run_sidepath_validation_failure_consumes_closed_prefix_as_blocked_gap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1277,7 +1885,13 @@ def test_run_sidepath_validation_failure_consumes_closed_prefix_as_blocked_gap(
             klines=[{"time": "2026-01-01 09:01:00"}],
         )
 
-    # Validation failure is not a publication.  The blocked observer writes to
-    # a discarded stage, so no online cursor is advanced on disk.
+    # Validation failure is not a publication, but the closed-prefix causal
+    # barrier is persisted atomically so the next valid prefix must warm up.
     state_path = symbol_dir / f"{stub}_bsp_online_state.json"
-    assert not state_path.exists()
+    assert state_path.exists()
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["pending_blocked_gap_recovery"] is True
+    assert state["blocked_observations"]
+    assert state["last_clock"]["as_of_bar_seq"] > 0
+    assert (symbol_dir / f"{stub}_bsp_macd_early_warning_state.json").exists()
+    assert not (symbol_dir / f"{stub}_L0_to_L4_publication_receipt.json").exists()

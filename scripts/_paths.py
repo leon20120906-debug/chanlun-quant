@@ -16,12 +16,12 @@ def find_repo_root(start: Path | None = None) -> Path:
     if current.is_file():
         current = current.parent
     for candidate in (current, *current.parents):
-        # ver8 markers
-        if (candidate / "delivery").is_dir() and (candidate / "rust_core").is_dir():
-            if (candidate / "delivery" / "src").is_dir():
-                return candidate
-        # legacy ver7 markers (compat while migrating)
-        if (candidate / "ver5_delivery_layer").is_dir() and (candidate / "rust_core").is_dir():
+        # V8 production discovery is intentionally flat.  ``VER5_*`` below
+        # are fixed compatibility aliases, not a fallback to a V7 tree.
+        if (
+            (candidate / "delivery" / "src").is_dir()
+            and (candidate / "rust_core" / "src").is_dir()
+        ):
             return candidate
     raise RuntimeError(f"Unable to locate chan workspace root from {current}")
 
@@ -30,25 +30,13 @@ def _resolve_delivery_root(repo: Path) -> Path:
     delivery = repo / "delivery"
     if delivery.is_dir() and (delivery / "src").is_dir():
         return delivery
-    legacy = repo / "ver5_delivery_layer"
-    if legacy.is_dir():
-        matches = sorted(legacy.glob("chan.py_ver5_release_*"))
-        if matches:
-            return matches[0]
     raise RuntimeError(f"Unable to resolve delivery root under {repo}")
 
 
 def _resolve_rust_core_root(repo: Path) -> Path:
-    """Prefer flattened rust_core/ (ver8); fall back to nested chan-core-2026-final."""
+    """Resolve the flat V8 rust_core package."""
     flat = repo / "rust_core"
-    if (flat / "Cargo.toml").is_file():
-        return flat
-    nested = flat / "chan-core-2026-final"
-    if nested.is_dir() and (
-        (nested / "Cargo.toml").is_file() or (nested / "src").is_dir()
-    ):
-        return nested
-    if flat.is_dir() and (flat / "src").is_dir():
+    if flat.is_dir() and (flat / "src").is_dir() and (flat / "Cargo.toml").is_file():
         return flat
     raise RuntimeError(f"Unable to resolve rust_core under {repo}")
 

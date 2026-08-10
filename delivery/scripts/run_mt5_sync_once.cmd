@@ -1,14 +1,14 @@
 @echo off
 setlocal
 chcp 65001 >nul
-set PYTHONIOENCODING=utf-8
-cd /d "%~dp0.."
-
-set "PYTHON_CMD=python"
-if exist ".venv\Scripts\python.exe" set "PYTHON_CMD=.venv\Scripts\python.exe"
-
-set "CONFIG_PATH=config\mt5_sync.defaults.json"
-if exist "config\mt5_sync.local.json" set "CONFIG_PATH=config\mt5_sync.local.json"
-
-"%PYTHON_CMD%" scripts\run_mt5_periodic_sync.py --config "%CONFIG_PATH%" --validate-mt5-json-contracts true --run-once %*
-endlocal
+set "REPO_ROOT=%~dp0..\.."
+set "RUST_FLOW=%REPO_ROOT%\rust_core\run_once.cmd"
+if not exist "%RUST_FLOW%" (
+  echo Missing authoritative V8 runner: %RUST_FLOW%
+  exit /b 1
+)
+echo Delegating to V8 rust_core sidepath runner:
+echo %RUST_FLOW%
+call "%RUST_FLOW%" %*
+set "EXIT_CODE=%ERRORLEVEL%"
+endlocal & exit /b %EXIT_CODE%

@@ -23,16 +23,25 @@ copy_tpl() {
 
 echo "==> local config templates"
 copy_tpl rust_core/config/mt5_sync.local.template.json rust_core/config/mt5_sync.local.json
-copy_tpl delivery/config/mt5_sync.local.template.json delivery/config/mt5_sync.local.json
+# delivery/config/mt5_sync.local.json is manual/legacy-only; do not generate it.
 copy_tpl rust_core/config/a_share_production.local.template.json rust_core/config/a_share_production.local.json
 copy_tpl config/telegram.local.template.json config/telegram.local.json
 
-echo "==> pip install"
-python3 -m pip install --upgrade pip
-python3 -m pip install -r requirements.txt
+echo "==> create/use .venv and install dependencies"
+VENV_ROOT="$ROOT/.venv"
+VENV_PYTHON="$VENV_ROOT/bin/python"
+if [[ ! -x "$VENV_PYTHON" ]]; then
+  python3 -m venv "$VENV_ROOT"
+fi
+if [[ ! -x "$VENV_PYTHON" ]]; then
+  echo "Unable to create V8 virtualenv: $VENV_PYTHON" >&2
+  exit 1
+fi
+"$VENV_PYTHON" -m pip install --upgrade pip
+"$VENV_PYTHON" -m pip install -r requirements.txt
 
 export PYTHONPATH="$ROOT/delivery/src:$ROOT/rust_core/src:$ROOT/scripts${PYTHONPATH:+:$PYTHONPATH}"
-python3 - <<'PY'
+"$VENV_PYTHON" - <<'PY'
 from _paths import REPO_ROOT, add_project_paths
 add_project_paths()
 import chan_recursive_engine

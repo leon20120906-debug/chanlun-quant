@@ -1,4 +1,4 @@
-"""A-share daily scanning over the current official ver7 structure/BSP path."""
+"""A-share daily scanning over the current official V8 structure/BSP path."""
 
 from .report import write_daily_reports
 from .causal import CausalGate, CausalObserver, daily_snapshot_causal_gate

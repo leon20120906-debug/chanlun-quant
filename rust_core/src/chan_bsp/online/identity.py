@@ -149,9 +149,38 @@ def stable_signal_id(hypothesis_id: str, event: Mapping[str, Any]) -> str:
     )
 
 
+def stable_l0_trend_turn_anchor_id(
+    *,
+    symbol: str,
+    base_level: str,
+    target_level: str,
+    side: str,
+    causal_leg_source_fingerprint: str,
+    locator_source_fingerprint: str,
+) -> str:
+    """Stable identity for the causal lower-level turn evidence ledger.
+
+    The identity is content based.  It intentionally excludes rolling local
+    segment indices and all observation clocks so a restart or a window
+    renumbering cannot manufacture a second anchor.
+    """
+    return _digest(
+        "l0turn",
+        {
+            "symbol": str(symbol).strip().upper(),
+            "base_level": str(base_level).strip().upper(),
+            "target_level": str(target_level).strip().upper(),
+            "side": str(side).strip().lower(),
+            "causal_leg_source_fingerprint": str(causal_leg_source_fingerprint),
+            "locator_source_fingerprint": str(locator_source_fingerprint),
+        },
+    )
+
+
 __all__ = [
     "stable_center_content_fingerprint",
     "stable_third_center_hypothesis_fingerprint",
     "stable_hypothesis_id",
     "stable_signal_id",
+    "stable_l0_trend_turn_anchor_id",
 ]

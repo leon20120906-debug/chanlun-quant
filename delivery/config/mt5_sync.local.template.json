@@ -13,6 +13,6 @@
   "run_interval_seconds": 60,
   "signal_push_enabled": false,
   "signal_push_config_path": "mt5_signal_push.json",
-  "output_dir": "artifacts/mt5_periodic_sync",
+  "output_dir": "../artifacts/mt5_periodic_sync",
   "mt5_files_dir": "AUTO"
 }

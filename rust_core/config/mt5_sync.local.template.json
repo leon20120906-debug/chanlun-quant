@@ -13,7 +13,7 @@
   "job_timeout_seconds": 600,
   "fetch_chunk_timeout_seconds": 120,
   "auxiliary_enabled": false,
-  "output_dir": "artifacts/mt5_sync",
+  "output_dir": "../artifacts/mt5_sync",
   "mt5_files_dir": "AUTO",
   "validate_mt5_json_contracts": true,
   "center_recent_l2_count": 10,

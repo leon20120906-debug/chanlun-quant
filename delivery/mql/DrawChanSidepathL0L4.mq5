@@ -6,21 +6,21 @@
 #property indicator_plots 0
 
 input bool   ShowL0 = true;
-input string JsonFileName1 = "{SYMBOL}_KL_TYPE_K_1M_L0_sidepath_mt5.json";
+input string JsonFileName1 = "{SYMBOL}_KL_TYPE_K_1M_L0.json";
 input string Prefix1       = "sidepath_l0_";
 input color  DefaultColor1 = clrSilver;
 input int    LineWidth1    = 1;
 input ENUM_LINE_STYLE LineStyle1 = STYLE_SOLID;
 
 input bool   ShowL1 = true;
-input string JsonFileName2 = "{SYMBOL}_KL_TYPE_K_1M_L1_sidepath_mt5.json";
+input string JsonFileName2 = "{SYMBOL}_KL_TYPE_K_1M_L1.json";
 input string Prefix2       = "sidepath_l1_";
 input color  DefaultColor2 = clrYellow;
 input int    LineWidth2    = 2;
 input ENUM_LINE_STYLE LineStyle2 = STYLE_SOLID;
 
 input bool   ShowL2 = true;
-input string JsonFileName3 = "{SYMBOL}_KL_TYPE_K_1M_L2_sidepath_mt5.json";
+input string JsonFileName3 = "{SYMBOL}_KL_TYPE_K_1M_L2.json";
 input string Prefix3       = "sidepath_l2_";
 input color  DefaultColor3 = clrWhite;
 input int    LineWidth3    = 3;
@@ -28,14 +28,14 @@ input ENUM_LINE_STYLE LineStyle3 = STYLE_SOLID;
 
 
 input bool   ShowL3 = true;
-input string JsonFileName4 = "{SYMBOL}_KL_TYPE_K_1M_L3_sidepath_mt5.json";
+input string JsonFileName4 = "{SYMBOL}_KL_TYPE_K_1M_L3.json";
 input string Prefix4       = "sidepath_l3_";
 input color  DefaultColor4 = clrOrange;
 input int    LineWidth4    = 4;
 input ENUM_LINE_STYLE LineStyle4 = STYLE_SOLID;
 
 input bool   ShowL4 = true;
-input string JsonFileName5 = "{SYMBOL}_KL_TYPE_K_1M_L4_sidepath_mt5.json";
+input string JsonFileName5 = "{SYMBOL}_KL_TYPE_K_1M_L4.json";
 input string Prefix5       = "sidepath_l4_";
 input color  DefaultColor5 = clrMagenta;
 input int    LineWidth5    = 5;
@@ -71,7 +71,7 @@ input int    QuickTailReadBytes = 65536;
 // 0 disables periodic full reconciliation. Initial load remains full.
 input int    FullReconcileSeconds = 0;
 input bool   RequireGenerationConsistency = true;
-input string GenerationFileName = "{SYMBOL}_KL_TYPE_K_1M_sidepath_generation.json";
+input string GenerationFileName = "{SYMBOL}_KL_TYPE_K_1M_generation.json";
 string g_lastRevision1 = "";
 string g_lastRevision2 = "";
 string g_lastRevision3 = "";

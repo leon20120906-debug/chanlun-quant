@@ -772,7 +772,6 @@ def test_strict_and_hybrid_replays_have_same_prefix_semantics(tmp_path: Path) ->
     fixture = (
         ROOT
         / "rust_core"
-        / "chan-core-2026-final"
         / "test_data"
         / "sync_test"
         / "EURUSD_1M_klines.csv"

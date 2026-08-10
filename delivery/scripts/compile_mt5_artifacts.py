@@ -17,6 +17,10 @@ DEFAULT_TARGETS = [
     "DrawChanSegments.mq5",
     "DrawChanCenters.mq5",
     "DrawChanSignals.mq5",
+    "DrawChanBspSignals.mq5",
+    "DrawChanEaSignal.mq5",
+    "DrawChanSidepathL0L4.mq5",
+    "DrawChanSidepathCentersL0L4.mq5",
     "DrawChanLinesv1.mq5",
     "ChanAutoTraderEA.mq5",
 ]

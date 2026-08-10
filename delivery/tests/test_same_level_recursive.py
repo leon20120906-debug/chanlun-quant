@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 from pathlib import Path
 
@@ -17,6 +19,10 @@ from chan_recursive_engine.pipeline.final_walk_repair import (
     _rebuild_units,
     repair_final_same_level_walks,
 )
+from chan_recursive_engine.pipeline.final_walk_audit import (
+    audit_final_same_level_walks,
+    classify_final_walk_issue_severity,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -30,14 +36,162 @@ def _load_default_l0() -> list[dict]:
     return [dict(row) for row in payload["segments"]]
 
 
+def _load_l1_regression_fixture() -> tuple[dict, list[dict], list[dict]]:
+    fixture_path = Path(__file__).with_name("fixtures") / "same_level_l1_minor_endpoint_regression.json"
+    payload = json.loads(fixture_path.read_text(encoding="utf-8"))
+    level_payload = payload
+    canonical = json.dumps(
+        level_payload["segments"], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    assert level_payload["provenance_status"] == "unverified_legacy_capture"
+    assert level_payload["source_digest"] == "sha256:" + hashlib.sha256(canonical).hexdigest()
+    assert level_payload["slice_range"] == {"start_idx": 1, "end_idx": len(level_payload["segments"])}
+    level = {"level": "L1", "payload": level_payload}
+    return (
+        level,
+        [dict(row) for row in level_payload["segments"]],
+        [dict(row) for row in level_payload["pre_fallback_final_units"]],
+    )
+
+
+def test_l1_minor_endpoint_regression_stays_one_walk_and_projects_one_l2_atom() -> None:
+    level, segments, pre_fallback_units = _load_l1_regression_fixture()
+    before = audit_final_same_level_walks(
+        {
+            "base_level": "L1",
+            "segments": segments,
+            "final_units": pre_fallback_units,
+        }
+    )
+    source_row = next(
+        row
+        for row in before["failed_units"]
+        if int(row["start_seg_idx"]) == 1212 and int(row["end_seg_idx"]) == 1222
+    )
+    assert classify_final_walk_issue_severity(source_row, input_segment_count=len(segments)) == (
+        "minor_endpoint_deviation"
+    )
+
+    level_result = same_level_recursive_module._classify_recursive_level(
+        segments,
+        symbol="INDEX_REGRESSION",
+        level_name="L1",
+    )
+    final_units = level_result["payload"]["final_units"]
+    target_walks = [
+        row
+        for row in final_units
+        if int(row.get("start_seg_idx", -1)) == 1212
+        and int(row.get("end_seg_idx", -1)) == 1222
+    ]
+    assert len(target_walks) == 1
+    assert target_walks[0]["unit_type"] == "walk"
+    assert int(target_walks[0]["segment_count"]) == 11
+    assert not any(
+        int(row.get("start_seg_idx", -1)) == 1212
+        and int(row.get("end_seg_idx", -1)) in {1214, 1217}
+        for row in final_units
+    )
+
+    final_audit = audit_final_same_level_walks(
+        {
+            "base_level": "L1",
+            "segments": segments,
+            "final_units": final_units,
+        }
+    )
+    final_target_audit = next(
+        row
+        for row in final_audit["unit_audits"]
+        if int(row.get("start_seg_idx", -1)) == 1212
+        and int(row.get("end_seg_idx", -1)) == 1222
+    )
+    assert classify_final_walk_issue_severity(final_target_audit, input_segment_count=len(segments)) == (
+        "minor_endpoint_deviation"
+    )
+    assert not any(
+        classify_final_walk_issue_severity(row, input_segment_count=len(segments)) == "severe"
+        for row in final_audit["failed_units"]
+    )
+
+    projected = level_result["next_segments"]
+    target_l2 = [
+        row
+        for row in projected
+        if list(row.get("source_level_local_indices") or []) == list(range(1212, 1223))
+    ]
+    assert len(target_l2) == 1
+    assert float(target_l2[0]["p1"]) == 27254.7
+    assert float(target_l2[0]["p2"]) == 29947.7
+    pending = next(
+        row
+        for row in final_units
+        if int(row.get("start_seg_idx", -1)) == 1223
+        and int(row.get("end_seg_idx", -1)) == 1226
+    )
+    assert pending["unit_type"] == "boundary_pending"
+    assert not any(
+        1223 in [int(value) for value in row.get("source_level_local_indices") or []]
+        for row in projected
+    )
+
+    covered = [
+        int(value)
+        for row in final_units
+        for value in row.get("segment_indices") or []
+    ]
+    assert covered == list(range(1, len(segments) + 1))
+    walks = [row for row in final_units if row.get("unit_type") == "walk"]
+    assert all(
+        str(left.get("direction")) != str(right.get("direction"))
+        for left, right in zip(walks, walks[1:])
+    )
+    assert level_result["validation"]["confirmed_plus_pending_exactly_covers_input"] is True
+    assert level_result["validation"]["projected_count_matches_final_walks"] is True
+
+
+def test_severe_endpoint_still_enters_repartition(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, segments, pre_fallback_units = _load_l1_regression_fixture()
+    original_classifier = final_walk_repair_module.classify_final_walk_issue_severity
+
+    def force_target_severe(row: dict, input_segment_count: int | None = None) -> str:
+        if int(row.get("start_seg_idx", -1)) == 1212 and int(row.get("end_seg_idx", -1)) == 1222:
+            return "severe"
+        return original_classifier(row, input_segment_count=input_segment_count)
+
+    monkeypatch.setattr(final_walk_repair_module, "classify_final_walk_issue_severity", force_target_severe)
+    payload = {
+        "base_level": "L1",
+        "segments": [dict(row) for row in segments],
+        "final_units": copy.deepcopy(pre_fallback_units),
+    }
+    repaired = repair_final_same_level_walks(payload)
+    endpoint_repairs = [
+        row
+        for row in repaired["repairs"]
+        if row.get("repair_type") == "endpoint_repartition"
+        and [1212, 1214] in (row.get("replacement_ranges") or [])
+    ]
+    assert endpoint_repairs
+    target_ranges = endpoint_repairs[0]["replacement_ranges"]
+    assert target_ranges[:3] == [[1212, 1214], [1215, 1217], [1218, 1222]]
+
+
 def test_same_level_rules_recurse_l0_to_l4_without_mutating_l0_boundaries() -> None:
     source = _load_default_l0()
     payload = classify_same_level_recursive(source, symbol="XAUUSD", max_level=4)
 
     assert payload["schema_version"] == "same_level_recursive_l0_to_l4_v2"
     assert [row["level"] for row in payload["levels"]] == ["L0", "L1", "L2", "L3"]
-    assert [row["input_segment_count"] for row in payload["levels"]] == [500, 99, 18, 4]
-    assert [row["output_segment_count"] for row in payload["levels"]] == [99, 18, 4, 0]
+    # The physical prefix/suffix pending chain is now isolated before generic
+    # repair.  Each direct predecessor remains a white-line atom (is_sure=False)
+    # and the following level carries only the confirmed interior.
+    assert [row["input_segment_count"] for row in payload["levels"]] == [500, 98, 17, 1]
+    assert [row["output_segment_count"] for row in payload["levels"]] == [97, 16, 0, 0]
+    # ``next_segments`` remains the diagnostic classification contract,
+    # including the direct suffix pending predecessor; only
+    # ``formal_next_segments`` feed the next recursive/publication level.
+    assert [len(row["next_segments"]) for row in payload["levels"]] == [98, 17, 1, 0]
     assert payload["highest_materialized_level"] == "L3"
 
     direct_l0 = classify_l0_same_level_walks(source, symbol="XAUUSD", base_level="L0")
@@ -78,10 +232,35 @@ def test_same_level_rules_recurse_l0_to_l4_without_mutating_l0_boundaries() -> N
         for atom in l1_atoms
         for index in atom["source_root_l0_segment_indices"]
     ]
-    assert root_indices == list(range(1, 494))
+    assert root_indices == list(range(4, 494))
     singleton_atoms = [row for row in l1_atoms if row.get("source_is_ggdd_single_segment_turn")]
     assert len(singleton_atoms) == 2
     assert all(int(row["segment_count"]) == 1 for row in singleton_atoms)
+
+    for level in payload["levels"][:3]:
+        pending = [
+            row for row in level["payload"]["final_units"]
+            if row.get("unit_type") == "boundary_pending"
+        ]
+        assert pending
+        assert all(
+            int(row["start_seg_idx"]) == 1
+            or int(row["end_seg_idx"]) == int(level["input_segment_count"])
+            for row in pending
+        )
+        predecessor = next(
+            (
+                atom for atom in level["next_segments"]
+                if atom.get("source_walk_right_boundary_pending")
+            ),
+            None,
+        )
+        assert predecessor is not None
+        assert predecessor["is_sure"] is False
+        assert predecessor["confirmation_status"] == "pending"
+        assert predecessor["confirmation_state"] == "pending"
+        assert predecessor["source_all_atoms_sure"] is True
+        assert predecessor["source_followed_by_boundary_pending"] is True
 
     # Four L3 atoms are insufficient to confirm a legal L4 simple walk here;
     # the engine must stop, not fabricate a final L4 segment.
@@ -98,7 +277,7 @@ def test_stable_l0_to_l4_facade_and_level_cap() -> None:
         classify_same_level_recursive(source, max_level=5)
 
 
-def test_fallback_boundary_normalization_preserves_coverage_and_keeps_middle_singleton() -> None:
+def test_fallback_boundary_normalization_blocks_non_suffix_failure_without_internal_pending() -> None:
     segments = [{"idx": idx} for idx in range(1, 8)]
     units = [
         {
@@ -142,7 +321,11 @@ def test_fallback_boundary_normalization_preserves_coverage_and_keeps_middle_sin
         },
         input_segments=segments,
     )
-    assert normalized[0]["unit_type"] == "boundary_pending"
+    # A prefix failure that is not the physical suffix must remain a walk for
+    # local coverage/provenance; only its recursive promotion is blocked.
+    assert normalized[0]["unit_type"] == "walk"
+    assert normalized[0]["recursive_projection_blocked"] is True
+    assert normalized[0]["recursive_projection_block_reason"] == "non_suffix_audit_failure"
     assert normalized[0]["segment_indices"] == [1, 2, 3]
     assert normalized[0]["source_root_l0_segment_indices"] == [1, 2, 3]
     assert normalized[1]["unit_type"] == "walk"

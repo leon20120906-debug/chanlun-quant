@@ -7,6 +7,9 @@ from pathlib import Path as _PathForBootstrap
 _SCRIPTS_DIR = _PathForBootstrap(__file__).resolve().parents[1]
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
+_DELIVERY_SRC = _PathForBootstrap(__file__).resolve().parents[2] / "delivery" / "src"
+if str(_DELIVERY_SRC) not in sys.path:
+    sys.path.insert(0, str(_DELIVERY_SRC))
 
 """Audit the installed L0-L4 sidepath indicator and its live MT5 files."""
 
@@ -18,6 +21,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from chan_recursive_engine.production_api import expected_mt5_output_files
 
 
 def _revision(value: Any) -> str:
@@ -72,12 +77,16 @@ def main() -> None:
     symbols: list[dict[str, Any]] = []
     for symbol in args.symbols:
         stub = f"{symbol}_KL_TYPE_K_{args.base_level}"
+        # Keep the checker on the same authoritative 12-file profile as the
+        # producer, validator and MQL indicator.  Legacy/shadow compatibility
+        # names are deliberately not accepted on this production path.
+        mt5_names = expected_mt5_output_files("sidepath", stub=stub)
         level_rows: list[dict[str, Any]] = []
         segment_revisions: dict[str, str] = {}
         center_revisions: dict[str, str] = {}
         for level in range(5):
-            segment_path = files_dir / f"{stub}_L{level}_sidepath_mt5.json"
-            center_path = files_dir / f"{stub}_L{level}_centers_sidepath_mt5.json"
+            segment_path = files_dir / mt5_names[level * 2]
+            center_path = files_dir / mt5_names[level * 2 + 1]
             segment, segment_errors = _read_revision_checked(segment_path)
             center, center_errors = _read_revision_checked(center_path)
             errors.extend(segment_errors + center_errors)
@@ -100,7 +109,7 @@ def main() -> None:
                     "center_path": str(center_path),
                 }
             )
-        combined_path = files_dir / f"{stub}_mt5_sidepath_display.json"
+        combined_path = files_dir / mt5_names[-2]
         combined, combined_errors = _read_revision_checked(combined_path)
         errors.extend(combined_errors)
         if args.max_age_seconds > 0 and combined_path.is_file():
@@ -108,7 +117,7 @@ def main() -> None:
                 warnings.append(f"{combined_path.name}: older than {args.max_age_seconds}s")
         if combined and combined.get("schema_version") != "mt5_sidepath_display_v1":
             errors.append(f"{combined_path.name}: invalid combined display schema")
-        generation_path = files_dir / f"{stub}_sidepath_generation.json"
+        generation_path = files_dir / mt5_names[-1]
         generation, generation_errors = _read_revision_checked(generation_path)
         errors.extend(generation_errors)
         if args.max_age_seconds > 0 and generation_path.is_file():

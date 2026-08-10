@@ -5,16 +5,12 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .paths import build_symbol_level_stub
+from ..production_api import expected_mt5_output_files, validate_mt5_output_contract
 
 
-REQUIRED_MT5_JSON_SUFFIXES = (
-    "L0",
-    "L1",
-    "L2",
-    "L1_centers",
-    "L2_centers",
-    "bsp_flow",
-    "ea_signal",
+REQUIRED_MT5_JSON_SUFFIXES = tuple(
+    name[len("{stub}") + 1 : -5]
+    for name in expected_mt5_output_files("sidepath", stub="{stub}")
 )
 
 
@@ -116,40 +112,20 @@ def validate_mt5_json_contracts(
     files_dir: str | Path,
     symbols: Sequence[str],
     base_levels: Sequence[str],
+    profile: str = "sidepath",
 ) -> dict[str, Any]:
-    root = Path(files_dir)
-    errors: list[str] = []
     stubs = [build_symbol_level_stub(symbol, base_level) for symbol in symbols for base_level in base_levels]
-    summary: dict[str, Any] = {
+    errors, summary = validate_mt5_output_contract(
+        files_dir,
+        stubs,
+        profile=profile,
+    )
+    summary = {
         "schema_version": "mt5_json_contract_validation_v1",
-        "files_dir": str(root),
-        "stub_count": int(len(stubs)),
-        "complete_count": 0,
+        "files_dir": str(Path(files_dir)),
+        **summary,
         "errors": errors,
-        "stubs": {},
+        "ok": not errors,
+        "error_count": int(len(errors)),
     }
-    for stub in stubs:
-        stub_info: dict[str, Any] = {"missing": [], "statuses": {}}
-        for suffix in REQUIRED_MT5_JSON_SUFFIXES:
-            path = root / f"{stub}_{suffix}.json"
-            if not path.exists():
-                stub_info["missing"].append(suffix)
-                errors.append(f"{stub}: missing {suffix}")
-        if not stub_info["missing"]:
-            summary["complete_count"] += 1
-            for suffix in ("L0", "L1", "L2"):
-                errors.extend(_validate_segments(root / f"{stub}_{suffix}.json"))
-            errors.extend(_validate_centers(root / f"{stub}_L1_centers.json", "L1"))
-            errors.extend(_validate_centers(root / f"{stub}_L2_centers.json", "L2"))
-            errors.extend(_validate_bsp_flow(root / f"{stub}_bsp_flow.json"))
-            errors.extend(_validate_ea_signal(root / f"{stub}_ea_signal.json"))
-            bsp_payload = _load_json(root / f"{stub}_bsp_flow.json")
-            ea_payload = _load_json(root / f"{stub}_ea_signal.json")
-            stub_info["statuses"] = {
-                "bsp_flow": str(bsp_payload.get("status") or ""),
-                "ea_signal": str(ea_payload.get("status") or ""),
-            }
-        summary["stubs"][stub] = stub_info
-    summary["ok"] = not errors
-    summary["error_count"] = int(len(errors))
     return summary

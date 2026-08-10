@@ -1,9 +1,9 @@
 """A-share major-index 1-minute official structure daily report.
 
-This module is deliberately a thin report lane over the Ver7 official chain:
+This module is deliberately a thin report lane over the V8 official chain:
 TDX ``instrument=index`` -> closed bars -> Rust L0 -> official same-level
 L0-L4 -> official BSP.  It does not normalize index symbols as stocks and it
-does not expose the retired Ver5 buy-point rules.
+does not expose retired legacy buy-point rules.
 """
 
 from __future__ import annotations

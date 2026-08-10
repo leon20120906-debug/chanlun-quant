@@ -696,9 +696,9 @@ def _write_l0_movement_sidecar(
     upgrade_segment_count: int = 9,
 ) -> dict[str, Any]:
     try:
-        from chan_recursive_engine.pipeline.l0_movement_classifier import classify_l0_movements
+        from chan_recursive_engine.production_api import build_l0_movement_payload
 
-        payload = classify_l0_movements(
+        payload = build_l0_movement_payload(
             l0_segments,
             symbol=symbol,
             base_level=base_level,

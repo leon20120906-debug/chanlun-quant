@@ -13,6 +13,11 @@ from .promoter import promote_with_locator_confirmation
 from .triggering import trigger_confirmed_bsp_event
 from .l2_context import classify_l2_context
 from .bundle import build_ea_signal_from_official_events, build_official_bsp_event_bundle
+from .online.l0_trend_turn_anchor import (
+    append_realtime_l0_trend_turn_anchor,
+    build_realtime_l0_trend_turn_anchor_candidates,
+    validate_realtime_l0_trend_turn_anchor,
+)
 
 __all__ = [
     "BSP_RULES_REVISION",
@@ -31,4 +36,7 @@ __all__ = [
     "classify_l2_context",
     "build_official_bsp_event_bundle",
     "build_ea_signal_from_official_events",
+    "append_realtime_l0_trend_turn_anchor",
+    "build_realtime_l0_trend_turn_anchor_candidates",
+    "validate_realtime_l0_trend_turn_anchor",
 ]

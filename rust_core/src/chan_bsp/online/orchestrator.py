@@ -6,7 +6,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Mapping
 
-from ..events import bsp_event_revision
+from ..events import BSP_RULES_REVISION, bsp_event_revision
 from ..market_structure_snapshot import (
     RULES_REVISION as MARKET_STRUCTURE_RULES_REVISION,
     SCHEMA_VERSION as MARKET_STRUCTURE_SNAPSHOT_SCHEMA_VERSION,
@@ -16,6 +16,12 @@ from .anchor_ledger import append_realtime_first_class_anchor
 from .clock import validate_observation_clock
 from .identity import stable_hypothesis_id, stable_signal_id
 from .journal import append_transition, atomic_write_state
+from .l0_trend_turn_anchor import (
+    ANCHOR_KIND,
+    ANCHOR_SCHEMA,
+    append_realtime_l0_trend_turn_anchor,
+    validate_realtime_l0_trend_turn_anchor,
+)
 from .observers import observe_event_state
 
 
@@ -40,6 +46,69 @@ def _int_or_none(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _is_legacy_project_rules_revision(value: Any) -> bool:
+    text = str(value or "")
+    return bool(
+        text.startswith(
+            "chan-l1-bsp-history-all-families-current-nesting-l0-movement-v"
+        )
+        and text != BSP_RULES_REVISION
+    )
+
+
+def _persisted_state_needs_rules_upgrade(payload: Mapping[str, Any]) -> bool:
+    if _is_legacy_project_rules_revision(
+        dict(payload.get("last_clock") or {}).get("rules_revision")
+    ):
+        return True
+    for row in (
+        payload.get("realtime_first_class_anchor_ledger") or [],
+        payload.get("realtime_l0_trend_turn_anchor_ledger") or [],
+    ):
+        for record in row:
+            if not isinstance(record, Mapping):
+                continue
+            event = record.get("event")
+            record_revision = dict(record.get("revisions") or {}).get(
+                "bsp_rules_revision"
+            )
+            event_revision = (
+                dict(event.get("revisions") or {}).get("bsp_rules_revision")
+                if isinstance(event, Mapping)
+                else None
+            )
+            if _is_legacy_project_rules_revision(
+                record_revision
+            ) or _is_legacy_project_rules_revision(event_revision):
+                return True
+    return False
+
+
+def _prospective_tail_identity(event: Mapping[str, Any]) -> tuple[str, str]:
+    """Return the stable prospective tail identity used for lane replacement."""
+    tail = dict(event.get("prospective_tail") or {})
+    return (
+        str(tail.get("tail_id") or ""),
+        str(event.get("side") or "").strip().lower(),
+    )
+
+
+def _is_causal_second_event(event: Mapping[str, Any]) -> bool:
+    return bool(
+        str(event.get("bsp_family") or "") == "second"
+        and str(event.get("second_class_path") or "")
+        == "small_level_to_large_level_engineering_anchor"
+    )
+
+
+def _is_same_level_second_event(event: Mapping[str, Any]) -> bool:
+    return bool(
+        str(event.get("bsp_family") or "") == "second"
+        and str(event.get("second_class_path") or "")
+        == "same_level_realtime_first_anchor"
+    )
 
 
 class OnlineBspOrchestrator:
@@ -75,8 +144,15 @@ class OnlineBspOrchestrator:
                 raise ValueError("online state scope mismatch")
             payload.setdefault("blocked_observations", [])
             payload.setdefault("pending_blocked_gap_recovery", False)
+            # Do not let a v9 state file suppress the upgrade merely because
+            # an older writer already materialised ``pending_rules_upgrade``
+            # as false.  v10 state isolation is mandatory on every restart.
+            payload["pending_rules_upgrade"] = bool(
+                payload.get("pending_rules_upgrade")
+            ) or _persisted_state_needs_rules_upgrade(payload)
             payload.setdefault("market_structure_snapshot", {})
             payload.setdefault("last_reconciliation_clock", {})
+            payload.setdefault("realtime_l0_trend_turn_anchor_ledger", [])
             # ``snapshot()`` intentionally exports only ``open_setups`` and
             # removes the internal mapping.  Rehydrate that public list when
             # loading a state written by the previous cycle; otherwise the
@@ -103,8 +179,10 @@ class OnlineBspOrchestrator:
             "emitted_signal_ids": [],
             "historical_annotations": [],
             "realtime_first_class_anchor_ledger": [],
+            "realtime_l0_trend_turn_anchor_ledger": [],
             "blocked_observations": [],
             "pending_blocked_gap_recovery": False,
+            "pending_rules_upgrade": False,
             "current_decision": {"emitted": False, "signal": None},
             "market_structure_snapshot": {},
         }
@@ -137,6 +215,62 @@ class OnlineBspOrchestrator:
                 clock=dict(clock),
                 reason="rules_revision_changed",
             )
+        for row in self._state.get("realtime_l0_trend_turn_anchor_ledger", []):
+            if str(row.get("state") or "ACTIVE") == "ACTIVE":
+                row["state"] = "SUPERSEDED"
+                row["status"] = "SUPERSEDED"
+                row["supersede_reason"] = "rules_revision_changed"
+        for row in self._state.get("realtime_first_class_anchor_ledger", []):
+            event = row.get("event")
+            record_revision = dict(row.get("revisions") or {}).get(
+                "bsp_rules_revision"
+            )
+            event_revision = (
+                dict(event.get("revisions") or {}).get("bsp_rules_revision")
+                if isinstance(event, Mapping)
+                else None
+            )
+            if _is_legacy_project_rules_revision(
+                record_revision
+            ) or _is_legacy_project_rules_revision(event_revision):
+                row["state"] = "SUPERSEDED"
+                row["status"] = "SUPERSEDED"
+                row["supersede_reason"] = "rules_revision_changed"
+
+    def _append_current_l0_turn_anchor_candidates(
+        self,
+        *,
+        event_bundle: Mapping[str, Any],
+        clock: Mapping[str, Any],
+    ) -> None:
+        """Append candidates after event detection, never before it.
+
+        ``build_official_bsp_event_bundle`` receives the previous ledger.  The
+        append happens only after this prefix has been observed, which makes a
+        newly constructed L0 turn causally unavailable to the same-prefix
+        second-class detector.
+        """
+        candidates = event_bundle.get("realtime_l0_trend_turn_anchor_candidates") or []
+        if not isinstance(candidates, list):
+            return
+        ledger = self._state.get("realtime_l0_trend_turn_anchor_ledger", [])
+        for candidate in candidates:
+            if not isinstance(candidate, Mapping):
+                continue
+            ledger = append_realtime_l0_trend_turn_anchor(
+                ledger,
+                event=candidate,
+                clock=clock,
+            )
+        self._state["realtime_l0_trend_turn_anchor_ledger"] = ledger
+
+    def _supersede_l0_turn_anchors(self, *, reason: str) -> None:
+        for row in self._state.get("realtime_l0_trend_turn_anchor_ledger", []):
+            if str(row.get("state") or "ACTIVE") != "ACTIVE":
+                continue
+            row["state"] = "SUPERSEDED"
+            row["status"] = "SUPERSEDED"
+            row["supersede_reason"] = str(reason)
 
     def record_blocked_observation(
         self,
@@ -172,6 +306,9 @@ class OnlineBspOrchestrator:
                 reason="blocked_official_bundle_contract_failure",
             )
             cancelled_ids.append(str(hypothesis_id))
+        self._supersede_l0_turn_anchors(
+            reason="blocked_official_bundle_contract_failure"
+        )
         self._state["blocked_observations"].append(
             {
                 "schema_version": "chan_bsp_blocked_observation_v1",
@@ -227,6 +364,9 @@ class OnlineBspOrchestrator:
                     reason="nonadvancing_official_observation_invalidated",
                 )
                 cancelled_ids.append(str(hypothesis_id))
+        self._supersede_l0_turn_anchors(
+            reason="nonadvancing_official_observation_invalidated"
+        )
         self._state["blocked_observations"].append(
             {
                 "schema_version": "chan_bsp_blocked_observation_v1",
@@ -428,6 +568,56 @@ class OnlineBspOrchestrator:
                     raise ValueError(
                         "current-tail event evidence root differs from bundle cutoff"
                     )
+        candidates = event_bundle.get(
+            "realtime_l0_trend_turn_anchor_candidates"
+        ) or []
+        if not isinstance(candidates, list):
+            raise ValueError(
+                "realtime L0 trend-turn anchor candidates must be a list"
+            )
+        for candidate in candidates:
+            if not isinstance(candidate, Mapping):
+                raise ValueError(
+                    "realtime L0 trend-turn anchor candidate is invalid"
+                )
+            probe = {
+                "schema_version": "realtime_l0_trend_turn_anchor_v1",
+                "event_id": str(candidate.get("event_id") or ""),
+                "event_revision": str(candidate.get("event_revision") or ""),
+                "anchor_kind": str(candidate.get("anchor_kind") or ANCHOR_KIND),
+                "anchor_schema": str(candidate.get("anchor_schema") or ANCHOR_SCHEMA),
+                "is_backfilled": False,
+                "state": "ACTIVE",
+                "status": "ACTIVE",
+                "causal_leg_source_fingerprint": str(
+                    dict(candidate.get("causal_leg") or {}).get(
+                        "source_fingerprint"
+                    )
+                    or ""
+                ),
+                "event": dict(candidate),
+            }
+            valid, reason = validate_realtime_l0_trend_turn_anchor(
+                probe,
+                current_cutoff=bundle_cutoff,
+            )
+            if not valid:
+                raise ValueError(
+                    "realtime L0 trend-turn anchor candidate is invalid: "
+                    + str(reason)
+                )
+            candidate_as_of = dict(candidate.get("as_of") or {})
+            if candidate_as_of.get("verified") is not True:
+                raise ValueError(
+                    "realtime L0 trend-turn anchor candidate cutoff is unverified"
+                )
+            candidate_snapshot = str(
+                candidate_as_of.get("snapshot_revision") or ""
+            )
+            if candidate_snapshot and candidate_snapshot != bundle_revision:
+                raise ValueError(
+                    "realtime L0 trend-turn anchor candidate snapshot revision differs"
+                )
 
     def _validated_market_structure_snapshot(
         self,
@@ -689,6 +879,44 @@ class OnlineBspOrchestrator:
             "semantic_mapping": deepcopy(dict(event.get("semantic_mapping") or {})),
         }
 
+    def _supersede_causal_setups_replaced_by_same_level(
+        self,
+        *,
+        events: list[dict[str, Any]],
+        clock: Mapping[str, Any],
+    ) -> None:
+        """Retire a causal 2B/2S watch when a realtime same-level anchor wins.
+
+        The two lanes deliberately have different stable hypothesis identities.
+        Without this explicit semantic replacement, the old causal setup would
+        merely look absent from the next prefix and be reported as a generic
+        cancellation, obscuring that the stronger realtime-first anchor took
+        over the same prospective tail.
+        """
+        replacement_keys = {
+            _prospective_tail_identity(event)
+            for event in events
+            if _is_same_level_second_event(event)
+            and _prospective_tail_identity(event)[0]
+        }
+        if not replacement_keys:
+            return
+        for setup in self._state["setups"].values():
+            if str(setup.get("state") or "") in TERMINAL_STATES:
+                continue
+            last_event = dict(setup.get("last_event") or {})
+            if not _is_causal_second_event(last_event):
+                continue
+            if _prospective_tail_identity(last_event) not in replacement_keys:
+                continue
+            append_transition(
+                self._state,
+                setup=setup,
+                to_state="SUPERSEDED",
+                clock=dict(clock),
+                reason="same_level_realtime_anchor_replaced_causal_setup",
+            )
+
     @staticmethod
     def _deduplicate_hypotheses(
         events: list[dict[str, Any]],
@@ -739,7 +967,7 @@ class OnlineBspOrchestrator:
             previous_rules_revision
             and previous_rules_revision
             != str(normalized_clock["rules_revision"])
-        )
+        ) or bool(self._state.get("pending_rules_upgrade"))
         self._validate_causal_binding(
             event_bundle=event_bundle,
             clock=normalized_clock,
@@ -820,6 +1048,15 @@ class OnlineBspOrchestrator:
                     blocked["recovered_generation"] = int(
                         normalized_clock["generation_seq"]
                     )
+            # Warmup also performs detection, so persist any causal L0-turn
+            # candidates after detection and before returning.  They remain
+            # invisible to this prefix's second-class pass and are available
+            # only to the next prefix.
+            self._append_current_l0_turn_anchor_candidates(
+                event_bundle=event_bundle,
+                clock=normalized_clock,
+            )
+            self._state["pending_rules_upgrade"] = False
             self._state["last_clock"] = normalized_clock
             self._persist()
             return self.snapshot()
@@ -830,6 +1067,10 @@ class OnlineBspOrchestrator:
         }
         seen: set[str] = set()
         setups = self._state["setups"]
+        self._supersede_causal_setups_replaced_by_same_level(
+            events=events,
+            clock=normalized_clock,
+        )
         for event in events:
             hypothesis_id = stable_hypothesis_id(
                 event, rules_revision=str(normalized_clock["rules_revision"])
@@ -959,6 +1200,13 @@ class OnlineBspOrchestrator:
                     clock=normalized_clock,
                     reason="candidate_absent_from_next_prefix",
                 )
+        # Append independent causal L0 turn evidence only after all formal
+        # events for this prefix have been consumed.  It is therefore visible
+        # to the next bundle build, never to the current one.
+        self._append_current_l0_turn_anchor_candidates(
+            event_bundle=event_bundle,
+            clock=normalized_clock,
+        )
         self._state["last_clock"] = normalized_clock
         self._persist()
         return self.snapshot()
@@ -981,7 +1229,7 @@ class OnlineBspOrchestrator:
             previous_rules_revision
             and previous_rules_revision
             != str(normalized_clock["rules_revision"])
-        )
+        ) or bool(self._state.get("pending_rules_upgrade"))
         self._validate_causal_binding(
             event_bundle=event_bundle,
             clock=normalized_clock,
@@ -1000,6 +1248,7 @@ class OnlineBspOrchestrator:
                     reason="rule_upgrade_final_reconciliation_never_publish",
                 )
             self._state["current_decision"] = {"emitted": False, "signal": None}
+            self._state["pending_rules_upgrade"] = False
             self._state["last_reconciliation_clock"] = normalized_clock
             self._persist()
             return self.snapshot()

@@ -8,7 +8,7 @@ _SCRIPTS_DIR = _PathForBootstrap(__file__).resolve().parents[1]
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-"""Run one ver7 L0->L4 authoritative smoke from a saved L0 fixture."""
+"""Run one V8 L0→L4 authoritative smoke from a saved L0 fixture. The filename is a compatibility shim."""
 
 
 import argparse
@@ -31,7 +31,7 @@ def main() -> int:
     )
     parser.add_argument("--symbol", default="XAUUSD")
     parser.add_argument("--base-level", default="1M")
-    parser.add_argument("--output-dir", type=Path, default=REPO_ROOT / "output" / "ver7_smoke")
+    parser.add_argument("--output-dir", type=Path, default=REPO_ROOT / "output" / "v8_smoke")
     args = parser.parse_args()
 
     payload = json.loads(args.input.read_text(encoding="utf-8-sig"))

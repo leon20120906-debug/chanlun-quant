@@ -1,7 +1,7 @@
 """
-ver6 periodic MT5 sync engine — EXACT ver5 behavior.
-Full mode: multi-window overlapping fetch -> Rust L0 -> Python L1/L2
-Incremental mode: cached klines + L2 warmup -> tail fetch -> stitch
+V8 periodic MT5 sync engine.
+Full mode: multi-window overlapping fetch -> Rust L0 -> Python legacy L1/L2 or official L0→L4 sidepath.
+Incremental mode: cached klines + warmup -> tail fetch -> stitch; legacy semantics remain compatibility behavior.
 """
 from __future__ import annotations
 
@@ -41,8 +41,11 @@ from mt5_sync_support.higher_level import (
     run_sidepath_high_level,
     _load_sidepath_state,
 )
-from chan_recursive_engine.pipeline.same_level_delivery import sidepath_algorithm_revision
-from chan_recursive_engine.pipeline.same_level_recursive import canonical_input_revision
+from mt5_sync_support.runtime_lock import SidepathRuntimeGuard
+from chan_recursive_engine.production_api import (
+    canonical_input_revision,
+    sidepath_algorithm_revision,
+)
 from mt5_sync_support.job import (
     _copy_transition_cache_if_needed,
     _fetch_symbol_windows,
@@ -344,8 +347,8 @@ def _verified_stable_sidepath_cache_candidate(
 
 
 
-def process_symbol(args: dict) -> dict:
-    """Process one symbol exactly like ver5: full or incremental."""
+def _process_symbol_unlocked(args: dict) -> dict:
+    """Process one symbol using the V8 full or incremental flow."""
     symbol = args["symbol"]
     base_level = args["base_level"]
     output_dir = Path(args["output_dir"])
@@ -410,14 +413,17 @@ def process_symbol(args: dict) -> dict:
     # existing full validation path below.
     _emit_phase("fetch", request_id=f"{symbol}_{base_level}_probe")
     try:
-        receipt_noop = _try_sync_receipt_noop(
-            args=args,
-            symbol=symbol,
-            base_level=base_level,
-            symbol_dir=symbol_dir,
-            mt5_dir=mt5_dir,
-            legacy_stub=legacy_stub,
-        )
+        receipt_noop = None
+        runtime_guard = args.get("_sidepath_runtime_guard")
+        if not isinstance(runtime_guard, SidepathRuntimeGuard) or not runtime_guard.recovery_happened:
+            receipt_noop = _try_sync_receipt_noop(
+                args=args,
+                symbol=symbol,
+                base_level=base_level,
+                symbol_dir=symbol_dir,
+                mt5_dir=mt5_dir,
+                legacy_stub=legacy_stub,
+            )
     finally:
         _emit_phase("analysis")
     if receipt_noop is not None:
@@ -614,6 +620,10 @@ def process_symbol(args: dict) -> dict:
             higher_level_engine == "sidepath"
             and mode == "incremental"
             and bool(incremental_plan.get("_logical_input_unchanged"))
+            and not (
+                isinstance(args.get("_sidepath_runtime_guard"), SidepathRuntimeGuard)
+                and args["_sidepath_runtime_guard"].recovery_happened
+            )
             and _verified_stable_sidepath_cache_candidate(
                 previous_segments=previous_segments,
                 symbol=symbol,
@@ -670,7 +680,7 @@ def process_symbol(args: dict) -> dict:
                 )
                 args["_force_full"] = True
                 args["_force_full_reason"] = "sidepath_l0_stitch_continuity_gap"
-                return process_symbol(args)
+                return _process_symbol_unlocked(args)
 
             _record_stage("sidepath_l0_to_l4_start")
             stage_begin = time.monotonic()
@@ -687,6 +697,7 @@ def process_symbol(args: dict) -> dict:
                 force_full=bool(args.get("_force_full")),
                 previous_state=previous_sidepath_state,
                 kline_snapshot=incremental_plan.get("_logical_snapshot"),
+                _runtime_guard=args.get("_sidepath_runtime_guard"),
             )
             _time_stage("sidepath_l0_to_l4", stage_begin)
             counts = dict(high_level_result.get("counts") or {})
@@ -874,7 +885,7 @@ def process_symbol(args: dict) -> dict:
             print(f"  [{symbol}] WARNING: continuity gaps after incremental stitch; retrying with full recompute", flush=True)
             args["_force_full"] = True
             args["_force_full_reason"] = "stitch_continuity_gap"
-            return process_symbol(args)
+            return _process_symbol_unlocked(args)
         _time_stage("stitch_display", stage_begin)
 
         auxiliary_payloads: dict[str, dict] = {}
@@ -952,6 +963,7 @@ def process_symbol(args: dict) -> dict:
                 symbol_dir=symbol_dir,
                 mt5_dir=mt5_dir,
                 mode="shadow",
+                _runtime_guard=args.get("_sidepath_runtime_guard"),
             )
             _time_stage("sidepath_shadow", stage_begin)
 
@@ -1026,12 +1038,56 @@ def process_symbol(args: dict) -> dict:
         return failure
 
 
+def process_symbol(args: dict) -> dict:
+    """Process one symbol with recovery/lock ownership at the read boundary."""
+
+    engine = str(args.get("higher_level_engine", "sidepath") or "sidepath").strip().lower()
+    if engine not in {"sidepath", "shadow"}:
+        return _process_symbol_unlocked(args)
+    symbol = str(args["symbol"])
+    base_level = str(args["base_level"])
+    output_dir = Path(args["output_dir"])
+    mt5_dir = Path(args["mt5_dir"])
+    legacy_stub = build_symbol_level_stub(symbol, base_level)
+    symbol_dir = output_dir / legacy_stub
+    # Directory creation is not a state/cache read.  Establish the namespace
+    # before scanning it, then keep the guard through all reads, outcome work,
+    # and publication in the unlocked worker.
+    symbol_dir.mkdir(parents=True, exist_ok=True)
+    mt5_dir.mkdir(parents=True, exist_ok=True)
+    guard = SidepathRuntimeGuard.create(symbol_dir, mt5_dir, legacy_stub)
+    guard.acquire()
+    primary_error: BaseException | None = None
+    try:
+        guard.recover_and_validate(
+            symbol_dir,
+            legacy_stub,
+        )
+        guarded_args = dict(args)
+        guarded_args["_sidepath_runtime_guard"] = guard
+        return _process_symbol_unlocked(guarded_args)
+    except BaseException as exc:
+        primary_error = exc
+        raise
+    finally:
+        try:
+            guard.release()
+        except BaseException as release_error:
+            if primary_error is not None:
+                try:
+                    primary_error.add_note(f"sidepath guard release failed: {release_error}")
+                except Exception:
+                    pass
+            else:
+                raise
+
+
 # ============================================================
-# MAIN CYCLE — ver5-style ProcessPoolExecutor (no per-job kill)
+# MAIN CYCLE – compatibility ProcessPoolExecutor (no per-job kill)
 # ============================================================
 
 def _mp_worker_safe(job: dict) -> dict:
-    """ver5-style worker: call process_symbol, return result. No Queue, no shared state."""
+    """V8 worker: call process_symbol, return result. No Queue, no shared state."""
     try:
         return process_symbol(job)
     except Exception as e:
@@ -2722,6 +2778,9 @@ def run_cycle(
     })
 
     return {
+        # Stable flow protocol ID retained for downstream consumers; the
+        # historical ``ver7_mt5_sync`` value is a machine protocol name, not
+        # the implementation version.
         "flow": "ver7_mt5_sync",
         "higher_level_engine": resolve_higher_level_engine(higher_level_engine),
         "authoritative_higher_level_engine": (
@@ -2764,7 +2823,7 @@ def run_cycle(
 
 
 # ============================================================
-# REGRESSION: verify fetch_mt5_klines_chunked matches ver5 semantics
+# REGRESSION: preserve legacy-compatible fetch_mt5_klines_chunked semantics
 # (no probe, uses symbol_select, reports empty-range)
 # ============================================================
 def _regression_check_fetch_semantics() -> None:
@@ -2775,24 +2834,24 @@ def _regression_check_fetch_semantics() -> None:
     # MUST: use symbol_select (not symbol_info) as the gate before fetching
     assert "symbol_select" in src, (
         "REGRESSION: fetch_mt5_klines_chunked must use mt5.symbol_select() "
-        "to match ver5 semantics"
+        "to preserve the legacy-compatible semantics"
     )
     assert "symbol_info" not in src, (
         "REGRESSION: fetch_mt5_klines_chunked must NOT use mt5.symbol_info(); "
-        "use symbol_select() instead (ver5 compat)"
+        "use symbol_select() instead (legacy compatibility)"
     )
     # MUST NOT: have a current-time/recent probe that rejects symbols prematurely
     assert "copy_rates_from" not in src, (
         "REGRESSION: fetch_mt5_klines_chunked must NOT probe with "
         "copy_rates_from(); symbols with no recent bar must still be "
-        "allowed to fetch historical data (ver5 compat)"
+        "allowed to fetch historical data (legacy compatibility)"
     )
     # MUST: report when the range fetch yields no data
     assert "No kline data for" in src, (
         "REGRESSION: fetch_mt5_klines_chunked must raise a clear error "
         "when the requested range yields no kline data"
     )
-    print("  [regression] fetch_mt5_klines_chunked semantics: OK (ver5-compatible)")
+    print("  [regression] fetch_mt5_klines_chunked semantics: OK (legacy-compatible)")
 
 
 if __name__ == "__main__":

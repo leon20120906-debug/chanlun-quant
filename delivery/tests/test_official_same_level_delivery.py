@@ -31,28 +31,24 @@ def _bundle(count: int) -> dict:
     return bundle
 
 
-def test_cross_prefix_terminal_solution_cache_preserves_official_structure() -> None:
+def test_independent_builds_preserve_official_structure_without_cross_run_cache() -> None:
     from chan_recursive_engine.pipeline import l0_movement_classifier
 
     source = _segments(120)
-    l0_movement_classifier._TERMINAL_SOLUTION_CROSS_PREFIX_CACHE.clear()
-    warm = build_l0_to_l4_delivery(source, symbol="XAUUSD", base_level="1M")
-    assert l0_movement_classifier._TERMINAL_SOLUTION_CROSS_PREFIX_CACHE
-    cached = build_l0_to_l4_delivery(source, symbol="XAUUSD", base_level="1M")
+    assert not hasattr(l0_movement_classifier, "_TERMINAL_SOLUTION_CROSS_PREFIX_CACHE")
+    first = build_l0_to_l4_delivery(source, symbol="XAUUSD", base_level="1M")
+    second = build_l0_to_l4_delivery(source, symbol="XAUUSD", base_level="1M")
 
-    l0_movement_classifier._TERMINAL_SOLUTION_CROSS_PREFIX_CACHE.clear()
-    cold = build_l0_to_l4_delivery(source, symbol="XAUUSD", base_level="1M")
-
-    assert cached["levels"] == cold["levels"] == warm["levels"]
-    assert cached["centers_by_level"] == cold["centers_by_level"] == warm[
+    assert second["levels"] == first["levels"]
+    assert second["centers_by_level"] == first[
         "centers_by_level"
     ]
-    assert cached["mt5_segments_by_level"] == cold["mt5_segments_by_level"]
-    assert cached["mt5_centers_by_level"] == cold["mt5_centers_by_level"]
-    assert cached["manifest"]["level_revisions"] == cold["manifest"][
+    assert second["mt5_segments_by_level"] == first["mt5_segments_by_level"]
+    assert second["mt5_centers_by_level"] == first["mt5_centers_by_level"]
+    assert second["manifest"]["level_revisions"] == first["manifest"][
         "level_revisions"
     ]
-    assert cached["manifest"]["center_level_revisions"] == cold["manifest"][
+    assert second["manifest"]["center_level_revisions"] == first["manifest"][
         "center_level_revisions"
     ]
 

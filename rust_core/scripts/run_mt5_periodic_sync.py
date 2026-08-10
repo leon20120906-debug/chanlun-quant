@@ -1,12 +1,14 @@
-"""ver7 periodic MT5 sync — ver5-compatible display."""
+"""V8 periodic MT5 sync runner; legacy display helpers remain compatibility-only."""
 import sys, json, time, argparse
 from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+DELIVERY_SRC = ROOT.parent / "delivery" / "src"
+for _path in (SRC, DELIVERY_SRC):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 from mt5_sync_engine import build_symbol_level_stub, load_config, run_cycle, resolve_mt5_files_dir
 from mt5_sync_support.runtime_lock import Mt5RuntimeLock
@@ -38,7 +40,7 @@ def _normalize_rest_between_cycles_seconds(value: object) -> int:
 
 
 # ============================================================
-# VER5-COMPATIBLE DISPLAY HELPERS
+# LEGACY-COMPATIBLE DISPLAY HELPERS
 # ============================================================
 def _format_duration_text(seconds: float | int) -> str:
     total = max(0, int(round(float(seconds))))
@@ -115,7 +117,7 @@ def _run_periodically(
 # MAIN
 # ============================================================
 def main():
-    parser = argparse.ArgumentParser(description="ver7 MT5 periodic sync")
+    parser = argparse.ArgumentParser(description="V8 MT5 periodic sync")
     parser.add_argument("--config", type=Path, default=ROOT / "config" / "mt5_sync.defaults.json")
     parser.add_argument("--run-once", action="store_true")
     parser.add_argument("--rust-bin", type=str, default="target/release/seg_runner.exe")
@@ -309,7 +311,7 @@ def main():
         )
         elapsed = time.monotonic() - t0
         manifest["wall_clock_seconds"] = round(elapsed, 1)
-        manifest["periodic_runner_version"] = "ver7"
+        manifest["periodic_runner_version"] = "ver7"  # compatibility protocol field; do not rename
         manifest["higher_level_engine"] = higher_level_engine
         manifest["authoritative_higher_level_engine"] = authoritative_higher_level_engine
 
@@ -330,7 +332,7 @@ def main():
             "alert_required": bool(higher_level_engine == "sidepath" and manifest.get("failed")),
         }
 
-        # Process results through ver5-style display
+        # Process results through the legacy-compatible display lane
         results = manifest.get("results", [])
         for idx, result in enumerate(results):
             _print_job_progress(result, idx + 1, len(results))
@@ -344,7 +346,15 @@ def main():
                 build_symbol_level_stub(str(r.get("symbol")), str(r.get("base_level")))
                 for r in ok_results
             ]
-            validation_errors, validation_summary = validate_mt5_json_contracts(mt5_dir, stubs)
+            validation_errors, validation_summary = validate_mt5_json_contracts(
+                mt5_dir,
+                stubs,
+                profile=(
+                    "sidepath"
+                    if higher_level_engine == "sidepath"
+                    else higher_level_engine
+                ),
+            )
             manifest["mt5_json_contract_validation"] = validation_summary
             if validation_errors:
                 manifest["mt5_json_contract_errors"] = validation_errors

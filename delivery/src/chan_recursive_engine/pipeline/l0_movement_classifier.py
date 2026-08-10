@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import OrderedDict
 from typing import Any, Callable, Mapping, Sequence
 
 from .l0_same_level_partition_solver import (
@@ -14,12 +13,6 @@ STRUCTURE_CONNECTOR = "connector"
 RELATION_UP_NON_OVERLAP = "up_non_overlap"
 RELATION_DOWN_NON_OVERLAP = "down_non_overlap"
 RELATION_OVERLAP_OR_EXPANSION = "overlap_or_expansion"
-
-_TERMINAL_SOLUTION_CROSS_PREFIX_CACHE: OrderedDict[
-    tuple[Any, ...], dict[str, Any] | None
-] = OrderedDict()
-_TERMINAL_SOLUTION_CROSS_PREFIX_CACHE_MAX = 8192
-
 
 def _ordered_segments(source_segments: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
@@ -3597,7 +3590,7 @@ def classify_l0_same_level_walks(
             "center_core_segment_count": int(center_core_segment_count),
             "internal_center_core_segment_count": int(internal_center_core_segment_count),
             "frozen_boundary": "stage3_ggdd_red_parent_splits_are_immutable_for_later_recomposition",
-            "final_assembly": "stage1_rows_replaced_by_ggdd_splits_then_stage4_mixed_then_stage5_third_bsp_recomposition_then_short_uncovered_gap_absorption_then_one_seg_residual_neighbor_rebalance_then_terminal_real_extreme_rebalance_then_forward_endpoint_exception_recomposition",
+            "final_assembly": "stage1_rows_replaced_by_ggdd_splits_then_stage4_mixed_then_stage5_third_bsp_recomposition_then_physical_boundary_residual_isolation_then_short_uncovered_gap_absorption_then_one_seg_residual_neighbor_rebalance_then_terminal_real_extreme_rebalance_then_forward_endpoint_exception_recomposition",
             "ggdd_child_walk": "labeled_direction_must_have_positive_start_to_end_favorable_move",
             "l1_confirmation": "directly_map_l0_same_level_final_units_to_l1_ranges_without_endpoint_normalization_or_recomposition",
         },
@@ -4318,6 +4311,80 @@ def _repartition_internal_nonwalk_units(
     return units, repairs
 
 
+def _isolate_physical_boundary_residual_units(
+    final_units: Sequence[Mapping[str, Any]],
+    *,
+    segment_by_idx: Mapping[int, Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Quarantine unresolved physical edge residuals before local repair.
+
+    The generic final-assembly passes are intentionally allowed to recut only
+    the confirmed interior.  A residual at the physical first/last input atom
+    is a causal frontier, not a neighbour that may be absorbed or crossed by a
+    terminal/one-segment/short-gap solver.  Keep the original row (and all of
+    its provenance) aside, mark it as boundary-pending, repair the interior,
+    then reattach the row unchanged apart from auditable quarantine metadata.
+    """
+    units = [dict(row) for row in final_units]
+    units.sort(
+        key=lambda row: (
+            int(row.get("start_seg_idx", 0)),
+            int(row.get("end_seg_idx", 0)),
+            int(row.get("final_unit_id", 0)),
+        )
+    )
+    if not units or not segment_by_idx:
+        return units, [], []
+    first_input_idx = min(int(idx) for idx in segment_by_idx)
+    last_input_idx = max(int(idx) for idx in segment_by_idx)
+    interior: list[dict[str, Any]] = []
+    isolated: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    for row in units:
+        is_walk = str(row.get("unit_type") or "") == "walk"
+        start = int(row.get("start_seg_idx", -1))
+        end = int(row.get("end_seg_idx", -1))
+        at_prefix = start == first_input_idx
+        at_suffix = end == last_input_idx
+        if is_walk or not (at_prefix or at_suffix):
+            interior.append(row)
+            continue
+        side = "both" if at_prefix and at_suffix else ("prefix" if at_prefix else "suffix")
+        original_type = str(row.get("unit_type") or "residual")
+        original_reason = str(row.get("boundary_pending_reason") or "")
+        row.update(
+            {
+                "unit_type": "boundary_pending",
+                "is_sure": False,
+                "boundary_pending_side": side,
+                "boundary_pending_reason": (
+                    original_reason
+                    or "physical_boundary_residual_isolated_before_final_repair"
+                ),
+                "boundary_pending_original_unit_type": original_type,
+                "causal_boundary_isolated": True,
+                "causal_boundary_isolation_rule": (
+                    "physical_prefix_suffix_non_walk_residual_excluded_from_generic_repair"
+                ),
+            }
+        )
+        isolated.append(row)
+        events.append(
+            {
+                "repair_type": "causal_boundary_residual_isolation",
+                "pending_side": side,
+                "source_range": [start, end],
+                "source_final_unit_id": int(row.get("final_unit_id", -1)),
+                "source_unit_type": original_type,
+                "rule": (
+                    "physical_prefix_suffix_non_walk_residual_isolated_before_"
+                    "terminal_one_segment_and_short_gap_repairs"
+                ),
+            }
+        )
+    return interior, isolated, events
+
+
 def _rebalance_one_segment_residual_units_with_neighbors(
     final_units: Sequence[Mapping[str, Any]],
     *,
@@ -4810,57 +4877,18 @@ def _cached_terminal_extreme_solution(
         int(pre_pending_min_strict_endpoint_score),
     )
     if key not in cache:
-        geometry_key = tuple(
-            (
-                int(index),
-                float(segment_by_idx[index].get("p1") or 0.0),
-                float(segment_by_idx[index].get("p2") or 0.0),
-                (
-                    None
-                    if segment_by_idx[index].get("low") is None
-                    else float(segment_by_idx[index]["low"])
-                ),
-                (
-                    None
-                    if segment_by_idx[index].get("high") is None
-                    else float(segment_by_idx[index]["high"])
-                ),
-                str(
-                    segment_by_idx[index].get("direction")
-                    or segment_by_idx[index].get("dir")
-                    or ""
-                ).lower(),
-            )
-            for index in key[0]
-            if index in segment_by_idx
-        )
-        cross_prefix_key = (geometry_key, *key[1:])
-        if cross_prefix_key in _TERMINAL_SOLUTION_CROSS_PREFIX_CACHE:
-            _TERMINAL_SOLUTION_CROSS_PREFIX_CACHE.move_to_end(cross_prefix_key)
-            cache[key] = clone(
-                _TERMINAL_SOLUTION_CROSS_PREFIX_CACHE[cross_prefix_key]
-            )
-        else:
-            cache[key] = clone(_terminal_extreme_solution_for_domain(
-                domain_segment_indices=domain_segment_indices,
-                segment_by_idx=segment_by_idx,
-                allowed_block_lengths=allowed_block_lengths,
-                preferred_first_direction=preferred_first_direction,
-                require_strict_long_endpoints=require_strict_long_endpoints,
-                max_output_blocks=max_output_blocks,
-                allow_right_boundary_pending=allow_right_boundary_pending,
-                allowed_right_pending_lengths=allowed_right_pending_lengths,
-                pre_pending_min_endpoint_extreme_score=pre_pending_min_endpoint_extreme_score,
-                pre_pending_min_strict_endpoint_score=pre_pending_min_strict_endpoint_score,
-            ))
-            _TERMINAL_SOLUTION_CROSS_PREFIX_CACHE[cross_prefix_key] = clone(
-                cache[key]
-            )
-            if (
-                len(_TERMINAL_SOLUTION_CROSS_PREFIX_CACHE)
-                > _TERMINAL_SOLUTION_CROSS_PREFIX_CACHE_MAX
-            ):
-                _TERMINAL_SOLUTION_CROSS_PREFIX_CACHE.popitem(last=False)
+        cache[key] = clone(_terminal_extreme_solution_for_domain(
+            domain_segment_indices=domain_segment_indices,
+            segment_by_idx=segment_by_idx,
+            allowed_block_lengths=allowed_block_lengths,
+            preferred_first_direction=preferred_first_direction,
+            require_strict_long_endpoints=require_strict_long_endpoints,
+            max_output_blocks=max_output_blocks,
+            allow_right_boundary_pending=allow_right_boundary_pending,
+            allowed_right_pending_lengths=allowed_right_pending_lengths,
+            pre_pending_min_endpoint_extreme_score=pre_pending_min_endpoint_extreme_score,
+            pre_pending_min_strict_endpoint_score=pre_pending_min_strict_endpoint_score,
+        ))
     return clone(cache[key])
 
 
@@ -6650,9 +6678,19 @@ def _run_l0_same_level_final_assembly(
     顺序处理最终窗口。后续迁移时，各 phase 会逐步改为同一
     ``PartitionRuleProfile`` 求解器实现，调用方无需再知道补丁细节。
     """
-    units = [dict(row) for row in initial_units]
+    units, isolated_boundary_units, boundary_isolation_repairs = (
+        _isolate_physical_boundary_residual_units(
+            initial_units,
+            segment_by_idx=segment_by_idx,
+        )
+    )
     units.sort(key=lambda row: (int(row["start_seg_idx"]), int(row["end_seg_idx"]), int(row.get("final_unit_id", 0))))
-    units, repairs = _absorb_short_uncovered_gap_residual_units(units, segment_by_idx=segment_by_idx)
+    repairs: list[dict[str, Any]] = list(boundary_isolation_repairs)
+    units, short_gap_repairs = _absorb_short_uncovered_gap_residual_units(
+        units,
+        segment_by_idx=segment_by_idx,
+    )
+    repairs.extend(short_gap_repairs)
     units, same_direction_repairs = _merge_same_direction_walk_residual_units(units, segment_by_idx=segment_by_idx)
     repairs.extend(same_direction_repairs)
     units, one_segment_repairs = _rebalance_one_segment_residual_units_with_neighbors(units, segment_by_idx=segment_by_idx)
@@ -6679,6 +6717,16 @@ def _run_l0_same_level_final_assembly(
         segment_by_idx=segment_by_idx,
     )
     repairs.extend(boundary_pending_events)
+    # Reattach quarantined physical edges only after every interior repair has
+    # completed.  Their original segment/provenance ranges are untouched.
+    units.extend(isolated_boundary_units)
+    units.sort(
+        key=lambda row: (
+            int(row.get("start_seg_idx", 0)),
+            int(row.get("end_seg_idx", 0)),
+            int(row.get("final_unit_id", 0)),
+        )
+    )
     return units, repairs
 
 
@@ -6848,6 +6896,7 @@ def _build_l0_same_level_final_units(stage5_payload: Mapping[str, Any]) -> dict[
             "parent_boundaries": "hard_frozen",
             "source_child_boundaries": "traceable_recomposable_within_parent",
             "ordered_rules": [
+                "isolate_physical_prefix_suffix_nonwalk_residual_before_generic_repair_and_reattach_by_provenance",
                 "absorb_short_uncovered_gap_if_result_is_legal_simple_walk",
                 "merge_adjacent_same_direction_residual_if_result_is_legal_simple_walk",
                 "one_segment_residual_repartition_via_shared_solver",

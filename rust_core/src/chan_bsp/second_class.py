@@ -5,6 +5,10 @@ from typing import Any, Mapping, Sequence
 
 from .events import BSP_RULES_REVISION, bsp_event_revision, source_fingerprint, stable_second_class_event_id
 from .semantics import engineering_semantic_mapping
+from .online.l0_trend_turn_anchor import (
+    ANCHOR_KIND,
+    validate_realtime_l0_trend_turn_anchor_current_structure,
+)
 
 
 def _rows(payload: Any, key: str = "segments") -> list[dict[str, Any]]:
@@ -81,6 +85,86 @@ def _legs_are_continuous(legs: Sequence[Mapping[str, Any]]) -> bool:
     return True
 
 
+def _validated_realtime_first_event(
+    raw: Mapping[str, Any],
+    *,
+    symbol: str,
+    base_level: str,
+    current_cutoff: int,
+) -> dict[str, Any] | None:
+    """Unwrap one *validated* realtime first-class ledger row.
+
+    Only a complete persisted envelope is accepted.  A final historical event
+    or a naked event mapping cannot silently enter the realtime priority set.
+    """
+    if str(raw.get("schema_version") or "") != "realtime_first_class_anchor_v1":
+        return None
+    record_rules_revision = str(
+        dict(raw.get("revisions") or {}).get("bsp_rules_revision") or ""
+    )
+    if (
+        str(raw.get("state") or "").upper() != "ACTIVE"
+        or str(raw.get("status") or "").upper() != "ACTIVE"
+        or raw.get("is_backfilled") is not False
+        or record_rules_revision != BSP_RULES_REVISION
+        or not str(raw.get("signal_id") or "")
+        or not str(raw.get("signal_time") or "")
+        or str(raw.get("signal_time") or "")
+        != str(raw.get("decision_cutoff_time") or "")
+    ):
+        return None
+    nested = raw.get("event")
+    if not isinstance(nested, Mapping):
+        return None
+    if (
+        str(raw.get("event_id") or "") != str(nested.get("event_id") or "")
+        or str(raw.get("event_revision") or "") != str(nested.get("event_revision") or "")
+    ):
+        return None
+    event = dict(nested)
+    if str(event.get("bsp_family") or "") != "first":
+        return None
+    record_scope = dict(raw.get("scope") or {})
+    scope = dict(event.get("scope") or {})
+    if (
+        str(event.get("symbol") or scope.get("symbol") or "").strip().upper()
+        != str(symbol).strip().upper()
+        or str(record_scope.get("symbol") or "").strip().upper()
+        != str(symbol).strip().upper()
+        or str(event.get("base_level") or scope.get("base_level") or "").strip().upper()
+        != str(base_level).strip().upper()
+        or str(record_scope.get("base_level") or "").strip().upper()
+        != str(base_level).strip().upper()
+        or str(event.get("target_level") or "").strip().upper() != "L1"
+    ):
+        return None
+    if str(event.get("event_revision") or "") != bsp_event_revision(event):
+        return None
+    if event.get("is_backfilled") is not False:
+        return None
+    event_rules = str(dict(event.get("revisions") or {}).get("bsp_rules_revision") or "")
+    if event_rules != BSP_RULES_REVISION:
+        return None
+    as_of = dict(event.get("as_of") or {})
+    locator = dict(event.get("locator_confirmation") or {})
+    readiness = dict(event.get("readiness") or {})
+    try:
+        event_cutoff = int(as_of.get("root_l0_idx"))
+        top_cutoff = int(event.get("as_of_root_l0_idx"))
+    except (TypeError, ValueError):
+        return None
+    if (
+        as_of.get("verified") is not True
+        or event_cutoff != top_cutoff
+        or event_cutoff > int(current_cutoff)
+        or str(locator.get("status") or "") != "CONFIRMED"
+        or locator.get("is_current_snapshot_tail") is not True
+        or str(readiness.get("status") or "") != "NESTING_CONFIRMED"
+    ):
+        return None
+    return event
+
+
 def detect_second_class_events(
     *,
     symbol: str,
@@ -88,6 +172,7 @@ def detect_second_class_events(
     target_level: str,
     levels: Mapping[str, Any],
     first_class_events: Sequence[Mapping[str, Any]],
+    realtime_first_class_events: Sequence[Mapping[str, Any]] | None = None,
     as_of_root_l0_idx: int,
     input_snapshot_mode: str,
     structure_manifest_revision: str,
@@ -97,8 +182,15 @@ def detect_second_class_events(
     generation_revision: str = "",
     snapshot_revision: str = "",
     centers_by_level: Mapping[str, Any] | None = None,
+    l0_trend_turn_anchor_ledger: Sequence[Mapping[str, Any]] | None = None,
+    l0_trend_turn_anchors: Sequence[Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Detect the first same-level return after an eligible first-class anchor."""
+    """Detect the first return after a persisted same-level or causal anchor.
+
+    Causal L0 turn evidence is read from its independent ledger only.  The
+    builder passes the ledger from the previous prefix, so a newly constructed
+    candidate cannot feed a second-class event in the same prefix.
+    """
     level = str(target_level).strip().upper()
     if not level.startswith("L") or int(level[1:]) < 1:
         return []
@@ -117,27 +209,126 @@ def detect_second_class_events(
         if roots and all(root in l0_by_root for root in roots):
             segment_fingerprints[_idx(row)] = source_fingerprint([l0_by_root[root] for root in roots])
     events: list[dict[str, Any]] = []
+    # Historical/final structural events are still accepted as a morphology
+    # lane, but they are not proof that a same-level first anchor was observed
+    # online.  Causal L0-turn evidence may only be deduplicated against the
+    # validated realtime first-class ledger supplied separately by the caller.
+    # Keeping this set empty by default is intentional: direct callers cannot
+    # smuggle a final-snapshot shape into the realtime priority gate.
+    realtime_first_events = [
+        event
+        for raw in (realtime_first_class_events or ())
+        if isinstance(raw, Mapping)
+        for event in [
+            _validated_realtime_first_event(
+                raw,
+                symbol=normalized_symbol,
+                base_level=normalized_base,
+                current_cutoff=int(as_of_root_l0_idx),
+            )
+        ]
+        if event is not None
+    ]
+    same_level_anchor_fingerprints = {
+        str(dict(dict(raw).get("critical_leg") or {}).get("source_fingerprint") or "")
+        for raw in realtime_first_events
+        if isinstance(raw, Mapping)
+    }
+    anchor_sources: list[tuple[dict[str, Any], bool]] = [
+        (dict(raw), False)
+        for raw in first_class_events
+        if isinstance(raw, Mapping)
+    ]
+    seen_causal_anchor_keys: set[tuple[str, str]] = set()
+    for raw_record in [
+        *(l0_trend_turn_anchor_ledger or ()),
+        *(l0_trend_turn_anchors or ()),
+    ]:
+        if not isinstance(raw_record, Mapping):
+            continue
+        # Causal anchors are written only after the current prefix has been
+        # analysed.  A direct detector call must therefore consume a
+        # *strictly prior* ledger prefix; accepting ``== current_cutoff``
+        # would allow an anchor produced by this same prefix to seed its own
+        # second-class event (future-data/causal leakage).  Keep both legacy
+        # ledger parameter names on the same rule so compatibility callers
+        # cannot bypass the boundary.
+        try:
+            anchor_event = dict(raw_record.get("event") or {})
+            anchor_as_of = dict(anchor_event.get("as_of") or {})
+            record_as_of = dict(raw_record.get("as_of") or {})
+            anchor_cutoff = int(
+                anchor_as_of.get("root_l0_idx")
+                if anchor_as_of.get("root_l0_idx") is not None
+                else anchor_event.get("as_of_root_l0_idx")
+                if anchor_event.get("as_of_root_l0_idx") is not None
+                else record_as_of.get("root_l0_idx")
+                if record_as_of.get("root_l0_idx") is not None
+                else raw_record.get("as_of_root_l0_idx")
+            )
+        except (TypeError, ValueError):
+            continue
+        if anchor_cutoff >= int(as_of_root_l0_idx):
+            continue
+        valid, _ = validate_realtime_l0_trend_turn_anchor_current_structure(
+            raw_record,
+            bundle={
+                "levels": levels,
+                "centers_by_level": centers_by_level or {},
+            },
+            symbol=normalized_symbol,
+            base_level=normalized_base,
+            as_of_root_l0_idx=int(as_of_root_l0_idx),
+            target_level=level,
+        )
+        if not valid:
+            continue
+        anchor = dict(raw_record.get("event") or {})
+        causal_key = (
+            str(anchor.get("event_id") or ""),
+            str(anchor.get("event_revision") or ""),
+        )
+        if causal_key in seen_causal_anchor_keys:
+            continue
+        seen_causal_anchor_keys.add(causal_key)
+        causal_fp = str(
+            dict(anchor.get("causal_leg") or {}).get("source_fingerprint") or ""
+        )
+        if causal_fp and causal_fp in same_level_anchor_fingerprints:
+            continue
+        anchor_sources.append((anchor, True))
 
-    for raw_anchor in first_class_events:
+    for raw_anchor, is_causal_anchor in anchor_sources:
         anchor = dict(raw_anchor)
         scope = dict(anchor.get("scope") or {})
         side = str(anchor.get("side") or "").lower()
         anchor_as_of = dict(anchor.get("as_of") or {})
-        if (
-            str(scope.get("symbol") or anchor.get("symbol") or "").strip().upper() != normalized_symbol
-            or str(scope.get("base_level") or anchor.get("base_level") or "").strip().upper() != normalized_base
-            or str(anchor.get("target_level") or "").upper() != level
-            or str(anchor.get("bsp_family") or "") != "first"
-            or str(anchor.get("analysis_state") or "") not in {
+        same_level_anchor_valid = (
+            str(anchor.get("bsp_family") or "") == "first"
+            and str(anchor.get("analysis_state") or "") in {
                 "STRUCTURAL_CANDIDATE",
                 "MORPHOLOGY_CONFIRMED",
                 "NESTING_CONFIRMED",
                 "TRIGGERED",
             }
+            and str(anchor.get("event_revision") or "")
+            == bsp_event_revision(anchor)
+        )
+        causal_anchor_valid = (
+            str(anchor.get("anchor_kind") or "") == ANCHOR_KIND
+            and str(anchor.get("bsp_family") or "") == "causal_l0_trend_turn"
+            and anchor.get("claims_lower_level_first_class") is False
+            and str(anchor.get("analysis_state") or "") == "NESTING_CONFIRMED"
+        )
+        if (
+            str(scope.get("symbol") or anchor.get("symbol") or "").strip().upper() != normalized_symbol
+            or str(scope.get("base_level") or anchor.get("base_level") or "").strip().upper() != normalized_base
+            or str(anchor.get("target_level") or "").upper() != level
+            or (is_causal_anchor and not causal_anchor_valid)
+            or (not is_causal_anchor and not same_level_anchor_valid)
             or side not in {"buy", "sell"}
             or not str(anchor.get("event_id") or "")
             or not str(anchor.get("event_revision") or "")
-            or str(anchor.get("event_revision")) != bsp_event_revision(anchor)
             or anchor_as_of.get("verified") is not True
             or str(anchor_as_of.get("snapshot_mode") or "").lower() not in {"prefix_recomputed", "current_live_snapshot"}
         ):
@@ -170,9 +361,16 @@ def detect_second_class_events(
         if not _valid_three_leg_roots([anchor_roots, departure_roots, return_roots], int(as_of_root_l0_idx)):
             continue
         try:
-            first_extreme = float(dict(anchor.get("structural_candidate") or {})["first_extreme"])
+            first_extreme = float(
+                dict(anchor.get("structural_candidate") or {})["first_extreme"]
+            )
         except (KeyError, TypeError, ValueError):
-            continue
+            try:
+                first_extreme = (
+                    _low(anchor_leg) if side == "buy" else _high(anchor_leg)
+                )
+            except (TypeError, ValueError):
+                continue
         return_extreme = _low(return_leg) if side == "buy" else _high(return_leg)
         if return_extreme > first_extreme:
             relative_to_first_extreme = "above"
@@ -210,6 +408,35 @@ def detect_second_class_events(
                 "event_id": str(anchor["event_id"]), "event_revision": str(anchor["event_revision"]),
                 "bsp_code": str(anchor.get("bsp_code") or ""), "analysis_state": str(anchor.get("analysis_state") or ""),
                 "first_extreme": round(first_extreme, 8), "critical_source_fingerprint": anchor_fp,
+                "anchor_kind": ANCHOR_KIND if is_causal_anchor else "realtime_first_class",
+                "anchor_schema": str(anchor.get("anchor_schema") or ""),
+                "claims_lower_level_first_class": False if is_causal_anchor else None,
+                "evidence_semantics": str(anchor.get("evidence_semantics") or "")
+                if is_causal_anchor
+                else "",
+            },
+            # Make the causal path explicit in the public event rather than
+            # relying on consumers to infer it from ``small_to_large``.
+            # ``causal_l0_trend_turn_evidence`` is engineering evidence only;
+            # it never claims that a lower-level first-class BSP existed.
+            "second_class_path": (
+                "small_level_to_large_level_engineering_anchor"
+                if is_causal_anchor
+                else "same_level_realtime_first_anchor"
+            ),
+            "anchor_reference": {
+                "event_id": str(anchor["event_id"]),
+                "event_revision": str(anchor["event_revision"]),
+                "kind": ANCHOR_KIND if is_causal_anchor else "realtime_first_class",
+                "schema": str(anchor.get("anchor_schema") or "")
+                if is_causal_anchor
+                else "realtime_first_class_anchor_v1",
+                "claims_lower_level_first_class": False
+                if is_causal_anchor
+                else None,
+                "evidence_semantics": str(anchor.get("evidence_semantics") or "")
+                if is_causal_anchor
+                else "",
             },
             "departure_leg": {"segment_idx": _idx(departure), "root_l0_segment_indices": departure_roots, "source_fingerprint": departure_fp},
             "critical_leg": {"segment_idx": _idx(return_leg), "direction": expected_anchor_direction, "root_l0_segment_indices": return_roots, "source_fingerprint": return_fp},
@@ -228,6 +455,8 @@ def detect_second_class_events(
                 "anchor_first_event_id": str(anchor["event_id"]),
                 "departure_segment_idx": _idx(departure),
                 "first_return_segment_idx": _idx(return_leg),
+                "anchor_kind": ANCHOR_KIND if is_causal_anchor else "realtime_first_class",
+                "small_to_large": bool(is_causal_anchor),
             },
             "quality": {
                 "holds_first_extreme": holds_first_extreme,
@@ -268,7 +497,15 @@ def detect_second_class_events(
         }
         event["event_revision"] = bsp_event_revision(event)
         events.append(event)
-    return events
+    # A restart or a caller passing both compatibility ledger aliases must not
+    # duplicate one causal second event.  Keep the first deterministic result
+    # for an event identity; distinct anchors remain distinct hypotheses.
+    by_event_id: dict[str, dict[str, Any]] = {}
+    for event in events:
+        event_id = str(event.get("event_id") or "")
+        if event_id and event_id not in by_event_id:
+            by_event_id[event_id] = event
+    return list(by_event_id.values())
 
 
 __all__ = ["detect_second_class_events"]

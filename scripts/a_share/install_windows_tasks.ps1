@@ -1,7 +1,7 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [string]$TaskName = 'ChanPy_Ver7_CN_Daily_OfficialScan',
-    [string]$Repository = 'D:\trading\chan.py_ver8',
+    [string]$Repository = '',
     [string]$Python = '',
     [string]$ProductionLocal = '',
     [string]$RunAsUser = 'SYSTEM',
@@ -28,6 +28,9 @@ if ($RunAsUser -ne 'SYSTEM') {
     throw 'RunAsUser is fixed to SYSTEM for the unattended production scanner.'
 }
 
+if (-not $Repository) {
+    $Repository = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+}
 $Repository = (Get-Item -LiteralPath $Repository -ErrorAction Stop).FullName
 $script = Join-Path $Repository 'scripts\a_share\run_daily_supervised.py'
 if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Entrypoint not found: $script" }
@@ -120,7 +123,7 @@ if ($BackupTaskName) {
 }
 
 $actionArguments = ('"{0}" --production-local "{1}" --timeout-seconds 14400' -f $script, $localConfig)
-$description = 'Ver7 CN A-share official daily scan supervisor; Telegram is delivered by supervisor only. SYSTEM/service principal is required for unattended execution.'
+$description = 'V8 CN A-share official daily scan supervisor; the task name retains the Ver7 compatibility ID. Telegram is delivered by supervisor only. SYSTEM/service principal is required for unattended execution.'
 
 # Construct the task as ScheduledTasks CIM objects.  Register-ScheduledTask
 # -Force replaces the definition in one Task Scheduler operation; there is no
@@ -152,7 +155,7 @@ $principal = New-ScheduledTaskPrincipal `
     -RunLevel Highest `
     -ErrorAction Stop
 $registrationPerformed = $false
-if ($PSCmdlet.ShouldProcess($TaskName, 'register/replace disabled ver7 task definition')) {
+if ($PSCmdlet.ShouldProcess($TaskName, 'register/replace disabled V8 task definition (Ver7 task-name compatibility)')) {
     # -ErrorAction Stop is deliberate: a failed registration must terminate
     # immediately and must not fall through to readback or enablement.
     try {

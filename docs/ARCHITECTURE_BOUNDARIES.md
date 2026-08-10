@@ -8,9 +8,9 @@ This repository adds recursive L0→L4 same-level engines, Rust acceleration, MT
 
 ## Current ownership
 
-This workspace is a cleaned monorepo layout evolved from the ver7 migration package.
+This workspace is the flat V8 monorepo. The V7 migration package is historical input only; it is not discovered or imported by production code.
 
-- `delivery/`: Python delivery layer. Owns the complete deliverable path: MT5 sync helpers in-package, JSON contracts, recursive L0–L4 rules (`same_level` / sidepath), signals, notification/deployment scripts, MQL/EA under `delivery/mql/`, and machine setup material.
+- `delivery/`: Python delivery layer. Owns the complete deliverable path: the `chan_recursive_engine.production_api` L0→L4 public facade, MT5 JSON contracts, recursive sidepath rules, signals, notification/deployment scripts, MQL/EA under `delivery/mql/`, and machine setup material.
 - `rust_core/`: Rust core workspace (flattened from former `chan-core-2026-final`). Owns high-performance Chan structure computation, MT5 sync engine Python facade (`src/mt5_sync_engine.py`), A-share scanner bridge, and BSP experiments.
 - `scripts/`: repo-level orchestration entrypoints. Domain folders:
   - `scripts/sidepath/` — L0→L4 sidepath jobs, validators, smoke
@@ -25,18 +25,18 @@ This workspace is a cleaned monorepo layout evolved from the ver7 migration pack
 
 ## Path resolution
 
-- Single source of truth: `scripts/_paths.py`
+- Single source of truth: `scripts/_paths.py` (flat V8 markers only).
 - Markers for repo root: `delivery/src` + `rust_core`
-- Do **not** hardcode `ver5_delivery_layer`, timestamped release folders, or `chan-core-2026-final`
+- Do **not** hardcode nested legacy release folders, timestamped release folders, or former Rust checkout names
 - Do not hardcode `D:\trading\chan.py_verN`
 
 ## L0 to L4 recursive analysis boundary
 
-- Stable public entry: `chan_recursive_engine.pipeline.same_level_recursive.classify_l0_to_l4`.
+- Stable production entry: `chan_recursive_engine.production_api` (L0→L4 bundle construction, validation, publication, and MT5 profile contracts). `chan_recursive_engine.pipeline.same_level_recursive.classify_l0_to_l4` remains a compatibility-level algorithm API, not a production import target.
 - Supported range is intentionally capped at L4; L5+ is outside the project contract.
 - `l0_movement_classifier.py` remains the compatibility rule owner.
 - Production side-path orchestration lives in `same_level_sidepath_job.py`.
-- The periodic MT5 scheduler invokes the side-path behind `higher_level_engine` modes (`legacy` / `shadow` / `sidepath`).
+- The periodic MT5 scheduler invokes the side-path behind `higher_level_engine` modes (`legacy` / `shadow` / `sidepath`); delivery entrypoints delegate to the Rust-core runner.
 
 ## Entry-point rules
 

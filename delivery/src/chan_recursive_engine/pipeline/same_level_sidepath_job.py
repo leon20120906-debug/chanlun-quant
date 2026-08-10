@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import time
 import traceback
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -96,61 +97,225 @@ def _atomic_copy(source: Path, destination: Path) -> None:
             pass
 
 
-def _pid_alive(pid: int) -> bool:
-    if int(pid) <= 0:
-        return False
-    if os.name == "nt":
-        # os.kill(pid, 0) is not a harmless existence probe on every Windows
-        # Python build. Query the process handle directly instead.
-        import ctypes
+def _posix_process_creation_token(pid: int) -> str | None:
+    stat_path = Path("/proc") / str(pid) / "stat"
+    try:
+        text = stat_path.read_text(encoding="utf-8")
+        closing = text.rfind(")")
+        if closing < 0:
+            return None
+        fields = text[closing + 2 :].split()
+        return fields[19] if len(fields) > 19 else None
+    except (OSError, UnicodeError, IndexError):
+        return None
 
-        process_query_limited_information = 0x1000
-        handle = ctypes.windll.kernel32.OpenProcess(  # type: ignore[attr-defined]
-            process_query_limited_information,
+
+def _windows_process_identity(pid: int) -> dict[str, Any]:
+    """Probe a Windows PID without ``os.kill(pid, 0)`` side effects."""
+
+    import ctypes
+
+    process_query_limited_information = 0x1000
+    synchronize = 0x00100000
+    still_active = 259
+    wait_timeout = 0x00000102
+    handle = None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel32.OpenProcess(
+            process_query_limited_information | synchronize,
             False,
             int(pid),
         )
         if not handle:
-            return False
-        ctypes.windll.kernel32.CloseHandle(handle)  # type: ignore[attr-defined]
-        return True
-    try:
-        os.kill(int(pid), 0)
-    except (OSError, ProcessLookupError):
-        return False
-    return True
+            error = ctypes.get_last_error()
+            if error in {5, 87}:
+                return {"alive": None, "creation_token": None, "probe": f"open_process:{error}"}
+            return {"alive": False, "creation_token": None, "probe": f"open_process:{error}"}
+        exit_code = ctypes.c_uint32()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return {"alive": None, "creation_token": None, "probe": "exit_code_unknown"}
+        alive = bool(kernel32.WaitForSingleObject(handle, 0) == wait_timeout and exit_code.value == still_active)
 
+        class _FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
 
-def _acquire_lock(lock_path: Path, *, stale_lock_seconds: int) -> None:
-    payload = json.dumps(
-        {"pid": os.getpid(), "created_at": datetime.now(timezone.utc).isoformat()},
-        ensure_ascii=False,
-    ).encode("utf-8")
-    for _attempt in range(2):
-        try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            age = time.time() - lock_path.stat().st_mtime
-            if age <= int(stale_lock_seconds):
-                raise RuntimeError(f"sidepath job already locked: {lock_path}")
+        creation = _FILETIME()
+        exit_time = _FILETIME()
+        kernel_time = _FILETIME()
+        user_time = _FILETIME()
+        token: str | None = None
+        if kernel32.GetProcessTimes(
+            handle,
+            ctypes.byref(creation),
+            ctypes.byref(exit_time),
+            ctypes.byref(kernel_time),
+            ctypes.byref(user_time),
+        ):
+            token = str((int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime))
+        elif alive:
+            return {"alive": None, "creation_token": None, "probe": "creation_time_unknown"}
+        return {"alive": alive, "creation_token": token, "probe": "windows_api"}
+    except (OSError, AttributeError, TypeError):
+        return {"alive": None, "creation_token": None, "probe": "windows_api_error"}
+    finally:
+        if handle:
             try:
-                owner = json.loads(lock_path.read_text(encoding="utf-8"))
-                owner_pid = int(owner.get("pid") or 0)
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                owner_pid = 0
-            if _pid_alive(owner_pid):
-                raise RuntimeError(f"sidepath job lock owner is still alive: pid={owner_pid}")
-            try:
-                lock_path.unlink()
-            except FileNotFoundError:
+                kernel32.CloseHandle(handle)
+            except Exception:
                 pass
-            continue
+
+
+def _process_identity(pid: Any) -> dict[str, Any]:
+    try:
+        value = int(pid)
+    except (TypeError, ValueError):
+        return {"pid": None, "alive": False, "creation_token": None, "probe": "invalid_pid"}
+    if value <= 0:
+        return {"pid": value, "alive": False, "creation_token": None, "probe": "invalid_pid"}
+    if os.name == "nt":
+        result = _windows_process_identity(value)
+        result["pid"] = value
+        return result
+    try:
+        os.kill(value, 0)
+    except PermissionError:
+        return {"pid": value, "alive": None, "creation_token": None, "probe": "permission_denied"}
+    except (OSError, ProcessLookupError):
+        return {"pid": value, "alive": False, "creation_token": None, "probe": "not_found"}
+    token = _posix_process_creation_token(value)
+    return {
+        "pid": value,
+        "alive": True,
+        "creation_token": token,
+        "probe": "posix_proc" if token else "posix_no_creation_token",
+    }
+
+
+class _SidepathJobLock:
+    """Process-held advisory lock; the stable inode is never replaced/deleted."""
+
+    def __init__(self, path: Path, handle: Any, owner_token: str) -> None:
+        self.path = Path(path)
+        self.handle = handle
+        self.owner_token = str(owner_token)
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
         try:
-            os.write(fd, payload)
+            if os.name == "nt":
+                import msvcrt
+
+                self.handle.seek(0)
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl  # type: ignore[import-not-found]
+
+                fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
         finally:
-            os.close(fd)
-        return
-    raise RuntimeError(f"could not acquire sidepath job lock: {lock_path}")
+            try:
+                self.handle.close()
+            finally:
+                self._released = True
+
+    def __enter__(self) -> "_SidepathJobLock":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> bool:
+        try:
+            self.release()
+        except BaseException as release_error:
+            if exc_value is not None:
+                try:
+                    exc_value.add_note(f"sidepath job lock release failed: {release_error}")
+                except Exception:
+                    pass
+                return False
+            raise
+        return False
+
+
+def _write_lock_metadata(handle: Any, payload: bytes) -> None:
+    handle.seek(0)
+    handle.truncate()
+    handle.write(payload)
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
+def _acquire_lock(lock_path: Path, *, stale_lock_seconds: int) -> _SidepathJobLock:
+    """Acquire a stable-inode advisory lock before touching any job state.
+
+    ``stale_lock_seconds`` remains a compatibility parameter only.  An OS
+    lock has no stale-file takeover race: process exit releases it atomically.
+    Existing metadata is diagnostic and is never consulted to decide
+    ownership, so corrupt metadata cannot poison a healthy mutex.
+    """
+
+    del stale_lock_seconds
+    lock_path = Path(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            # ``msvcrt.locking`` locks a byte range starting at the current
+            # offset.  Keep one byte in the stable inode even when metadata
+            # has not yet been written.
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl  # type: ignore[import-not-found]
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError) as exc:
+        handle.close()
+        raise RuntimeError(f"sidepath job already locked: {lock_path}") from exc
+
+    owner_token = uuid.uuid4().hex
+    try:
+        try:
+            process_identity = _process_identity(os.getpid())
+        except Exception as exc:  # diagnostic only; never poison the mutex
+            process_identity = {
+                "pid": os.getpid(),
+                "alive": None,
+                "creation_token": None,
+                "probe": f"metadata_probe_error:{type(exc).__name__}",
+            }
+        payload = json.dumps(
+            {
+                "pid": os.getpid(),
+                "owner_token": owner_token,
+                "creation_token": process_identity.get("creation_token"),
+                "process_identity": process_identity,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode("utf-8")
+        _write_lock_metadata(handle, payload)
+    except BaseException:
+        _SidepathJobLock(lock_path, handle, owner_token).release()
+        raise
+    return _SidepathJobLock(lock_path, handle, owner_token)
+
+
+def _release_lock(lock_path: Path, lock_handle: Any) -> None:
+    """Release only the advisory handle owned by this process."""
+
+    del lock_path  # retained for compatibility with the old helper signature
+    if isinstance(lock_handle, _SidepathJobLock):
+        lock_handle.release()
 
 
 def _input_rows(segments: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -165,18 +330,18 @@ def _required_cached_files(output_dir: Path, stub: str) -> list[Path]:
         output_dir / f"{stub}_{level}_centers_sidepath.json"
         for level in ("L0", "L1", "L2", "L3", "L4")
     ] + [
-        output_dir / f"{stub}_{level}_sidepath_mt5.json"
+        output_dir / f"{stub}_{level}.json"
         for level in ("L0", "L1", "L2", "L3", "L4")
     ] + [
-        output_dir / f"{stub}_{level}_centers_sidepath_mt5.json"
+        output_dir / f"{stub}_{level}_centers.json"
         for level in ("L0", "L1", "L2", "L3", "L4")
     ] + [
         output_dir / f"{stub}_L0_to_L4_sidepath_full.json",
-        output_dir / f"{stub}_mt5_sidepath_display.json",
+        output_dir / f"{stub}_mt5_display.json",
         output_dir / f"{stub}_L0_to_L4_sidepath_manifest.json",
         output_dir / f"{stub}_L0_to_L4_sidepath_provenance.json",
         output_dir / f"{stub}_L0_to_L4_sidepath_anomalies.json",
-        output_dir / f"{stub}_sidepath_generation.json",
+        output_dir / f"{stub}_generation.json",
     ]
 
 
@@ -205,7 +370,7 @@ def _cached_outputs_are_valid(output_dir: Path, stub: str) -> bool:
                     expected = _structural_revision(source)
                 elif path.name.endswith("_L0_to_L4_sidepath_manifest.json"):
                     expected = _manifest_revision(source)
-                elif path.name.endswith("_mt5_sidepath_display.json"):
+                elif path.name.endswith("_mt5_display.json"):
                     expected = _display_revision(source)
                 if str(revision) != expected:
                     return False
@@ -216,16 +381,16 @@ def _cached_outputs_are_valid(output_dir: Path, stub: str) -> bool:
         for level in ("L0", "L1", "L2", "L3", "L4"):
             if payloads[f"{stub}_{level}_sidepath.json"] != (full_bundle.get("levels") or {}).get(level):
                 return False
-            if payloads[f"{stub}_{level}_sidepath_mt5.json"] != (full_bundle.get("mt5_segments_by_level") or {}).get(level):
+            if payloads[f"{stub}_{level}.json"] != (full_bundle.get("mt5_segments_by_level") or {}).get(level):
                 return False
-            if payloads[f"{stub}_{level}_centers_sidepath_mt5.json"] != (full_bundle.get("mt5_centers_by_level") or {}).get(level):
+            if payloads[f"{stub}_{level}_centers.json"] != (full_bundle.get("mt5_centers_by_level") or {}).get(level):
                 return False
             standalone_centers = payloads[f"{stub}_{level}_centers_sidepath.json"]
             if standalone_centers.get("centers") != (full_bundle.get("centers_by_level") or {}).get(level):
                 return False
-        if payloads[f"{stub}_mt5_sidepath_display.json"] != full_bundle.get("mt5_combined_display"):
+        if payloads[f"{stub}_mt5_display.json"] != full_bundle.get("mt5_combined_display"):
             return False
-        if payloads[f"{stub}_sidepath_generation.json"] != full_bundle.get("mt5_generation"):
+        if payloads[f"{stub}_generation.json"] != full_bundle.get("mt5_generation"):
             return False
         if payloads[f"{stub}_L0_to_L4_sidepath_manifest.json"] != full_bundle.get("manifest"):
             return False
@@ -266,7 +431,7 @@ def _cached_incremental_outputs_are_valid(output_dir: Path, stub: str) -> bool:
                 expected = _structural_revision(source)
             elif path.name.endswith("_L0_to_L4_sidepath_manifest.json"):
                 expected = _manifest_revision(source)
-            elif path.name.endswith("_mt5_sidepath_display.json"):
+            elif path.name.endswith("_mt5_display.json"):
                 expected = _display_revision(source)
             if str(revision) != expected:
                 return False
@@ -301,16 +466,16 @@ def _load_current_sidepath_bundle(output_dir: Path, stub: str) -> dict[str, Any]
         )
         centers[level] = list(center_payload.get("centers") or [])
         mt5_segments[level] = json.loads(
-            (output_dir / f"{stub}_{level}_sidepath_mt5.json").read_text(encoding="utf-8")
+            (output_dir / f"{stub}_{level}.json").read_text(encoding="utf-8")
         )
         mt5_centers[level] = json.loads(
-            (output_dir / f"{stub}_{level}_centers_sidepath_mt5.json").read_text(encoding="utf-8")
+            (output_dir / f"{stub}_{level}_centers.json").read_text(encoding="utf-8")
         )
     mt5_display = json.loads(
-        (output_dir / f"{stub}_mt5_sidepath_display.json").read_text(encoding="utf-8")
+        (output_dir / f"{stub}_mt5_display.json").read_text(encoding="utf-8")
     )
     mt5_generation = json.loads(
-        (output_dir / f"{stub}_sidepath_generation.json").read_text(encoding="utf-8")
+        (output_dir / f"{stub}_generation.json").read_text(encoding="utf-8")
     )
     provenance = json.loads(
         (output_dir / f"{stub}_L0_to_L4_sidepath_provenance.json").read_text(encoding="utf-8")
@@ -345,16 +510,16 @@ def _mt5_publish_sources(output_dir: Path, stub: str) -> list[Path]:
     the live terminal receives only files consumed by the sidepath indicator.
     """
     return [
-        output_dir / f"{stub}_{level}_sidepath_mt5.json"
+        output_dir / f"{stub}_{level}.json"
         for level in ("L0", "L1", "L2", "L3", "L4")
     ] + [
-        output_dir / f"{stub}_{level}_centers_sidepath_mt5.json"
+        output_dir / f"{stub}_{level}_centers.json"
         for level in ("L0", "L1", "L2", "L3", "L4")
     ] + [
-        output_dir / f"{stub}_mt5_sidepath_display.json",
+        output_dir / f"{stub}_mt5_display.json",
         # Commit marker must be copied last. The MT5 reader refuses to draw
         # until every level revision matches this generation.
-        output_dir / f"{stub}_sidepath_generation.json",
+        output_dir / f"{stub}_generation.json",
     ]
 
 
@@ -436,7 +601,7 @@ def _archive_previous_outputs(output_dir: Path, stub: str, manifest: Mapping[str
     return str(archive_dir) if copied else ""
 
 
-def run_l0_to_l4_sidepath_job(
+def _run_l0_to_l4_sidepath_job_unlocked(
     segments: Sequence[Mapping[str, Any]],
     *,
     symbol: str,
@@ -528,8 +693,6 @@ def run_l0_to_l4_sidepath_job(
             "mt5_published_paths": published_paths,
             "progress_path": str(progress_path),
         }
-
-    _acquire_lock(lock_path, stale_lock_seconds=int(stale_lock_seconds))
 
     # Re-check the cache after taking the lock.  A concurrent writer may have
     # published a valid generation between the optimistic probe above and the
@@ -788,8 +951,61 @@ def run_l0_to_l4_sidepath_job(
         _atomic_json(progress_path, {**error, "schema_version": "same_level_sidepath_progress_v1"})
         raise
     finally:
-        if lock_path.exists():
-            lock_path.unlink()
+        # The public wrapper owns the lock.  Keeping this function explicitly
+        # unlocked makes it impossible to accidentally read a manifest or
+        # publish an MT5 cache before the caller's lock scope.
+        pass
+
+
+def run_l0_to_l4_sidepath_job(
+    segments: Sequence[Mapping[str, Any]],
+    *,
+    symbol: str,
+    base_level: str,
+    stub: str,
+    output_dir: Path,
+    mt5_shadow_dir: Path | None = None,
+    mt5_publish_dir: Path | None = None,
+    force: bool = False,
+    stale_lock_seconds: int = 3600,
+    history_limit: int = 10,
+    authoritative: bool = False,
+) -> dict[str, Any]:
+    """Acquire the per-stub lock before any manifest/cache/state read."""
+
+    resolved_output_dir = Path(output_dir)
+    resolved_output_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = resolved_output_dir / f".{stub}_L0_to_L4_sidepath.lock"
+    owner_token = _acquire_lock(lock_path, stale_lock_seconds=int(stale_lock_seconds))
+    primary_error: BaseException | None = None
+    try:
+        return _run_l0_to_l4_sidepath_job_unlocked(
+            segments,
+            symbol=symbol,
+            base_level=base_level,
+            stub=stub,
+            output_dir=resolved_output_dir,
+            mt5_shadow_dir=mt5_shadow_dir,
+            mt5_publish_dir=mt5_publish_dir,
+            force=force,
+            stale_lock_seconds=stale_lock_seconds,
+            history_limit=history_limit,
+            authoritative=authoritative,
+        )
+    except BaseException as exc:
+        primary_error = exc
+        raise
+    finally:
+        try:
+            _release_lock(lock_path, owner_token)
+        except BaseException as release_error:
+            if primary_error is not None:
+                try:
+                    primary_error.add_note(f"sidepath job lock release failed: {release_error}")
+                except Exception:
+                    pass
+            else:
+                raise
 
 
 __all__ = ["run_l0_to_l4_sidepath_job"]

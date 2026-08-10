@@ -8,7 +8,7 @@ _SCRIPTS_DIR = _PathForBootstrap(__file__).resolve().parents[1]
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-"""CLI for the Ver7 A-share eight-major-index 1M structure daily report."""
+"""CLI for the V8 A-share eight-major-index 1M structure daily report."""
 
 
 import argparse

@@ -11,8 +11,14 @@ from chan_recursive_engine.pipeline.same_level_recursive import (
     classify_same_level_recursive,
     validate_same_level_state,
 )
+from chan_recursive_engine.pipeline.same_level_delivery import (
+    build_authoritative_l0_to_l4_outcome,
+)
 from chan_recursive_engine.pipeline.l0_movement_classifier import classify_l0_same_level_walks
 from mt5_sync_support.stitching import normalize_sidepath_root_l0_segments
+from chan_recursive_engine.pipeline.same_level_sidepath_contracts import (
+    validate_l0_to_l4_sidepath_bundle,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -119,6 +125,66 @@ def test_authoritative_append_with_historical_pending_uses_full_dependency_closu
             [segment.get(key) for key in segment_keys]
             for segment in expected_level["next_segments"]
         ]
+
+
+def test_head_pending_incremental_bundle_matches_force_full() -> None:
+    """A head pending frontier must not shift local/root identities on append."""
+    initial = _rows(22)
+    appended_rows = _rows(24)
+    for position, row in enumerate(initial, start=1):
+        row["idx"] = position
+        row["is_sure"] = 3 <= position <= 20
+    for position, row in enumerate(appended_rows, start=1):
+        row["idx"] = position
+        row["is_sure"] = 3 <= position <= 20
+
+    first = build_authoritative_l0_to_l4_outcome(
+        initial,
+        symbol="EURUSD",
+        base_level="1M",
+    )
+    incremental = build_authoritative_l0_to_l4_outcome(
+        appended_rows,
+        symbol="EURUSD",
+        base_level="1M",
+        previous_state=first["next_state"],
+    )
+    force_full = build_authoritative_l0_to_l4_outcome(
+        appended_rows,
+        symbol="EURUSD",
+        base_level="1M",
+        force_full=True,
+    )
+
+    assert incremental["update_mode"] == "incremental"
+    for outcome in (incremental, force_full):
+        validation = validate_l0_to_l4_sidepath_bundle(outcome["bundle"])
+        assert validation["passed"] is True, validation["errors"]
+
+    stable_bundle_keys = (
+        "schema_version",
+        "generated_at",
+        "symbol",
+        "base_level",
+        "status",
+        "levels",
+        "watch_segments_by_level",
+        "centers_by_level",
+        "watch_centers_by_level",
+        "mt5_segments_by_level",
+        "mt5_centers_by_level",
+        "mt5_combined_display",
+        "mt5_generation",
+        "provenance",
+        "anomalies",
+    )
+    assert {
+        key: incremental["bundle"][key]
+        for key in stable_bundle_keys
+    } == {
+        key: force_full["bundle"][key]
+        for key in stable_bundle_keys
+    }
 
 
 def test_authoritative_append_tail_stitches_when_frontier_is_local() -> None:

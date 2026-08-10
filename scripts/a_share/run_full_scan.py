@@ -8,7 +8,7 @@ _SCRIPTS_DIR = _PathForBootstrap(__file__).resolve().parents[1]
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-"""Full A-share market scan — ver6 (Rust L0 + new signal rules)."""
+"""Full A-share market scan — V8 (Rust L0 + official signal rules)."""
 import csv, json, sys, time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime
@@ -49,7 +49,7 @@ def do_scan(stock):
 
 def main():
     csv_path = VER5_RELEASE_ROOT / "config" / "a_share_full_universe.csv"
-    out_dir = OUTPUT_ROOT / "a_share_scan_ver6"
+    out_dir = OUTPUT_ROOT / "a_share_scan_ver6"  # legacy artifact name retained for consumer compatibility
     out_dir.mkdir(parents=True, exist_ok=True)
 
     with open(csv_path, encoding="utf-8-sig") as f:

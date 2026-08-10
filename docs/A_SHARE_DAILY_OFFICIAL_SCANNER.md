@@ -114,7 +114,7 @@ HTML 中文使用楷体，英文、数字和代码字段使用 Times New Roman�
 本次没有迁移该外部计划任务：先完成 repo 内单票、样本池和全池验收，再单独迁移任务，
 避免把未完成全池验收的新入口直接投入无人值守运行。
 
-## Ver7 production supervisor (2026)
+## V8 production supervisor (2026)
 
 Use `scripts/a_share/run_daily_supervised.py` as the only unattended entrypoint. Production invocations must pass `--production-local` explicitly; the entrypoint does not auto-discover a repository-local overlay. It reads the explicit `config/a_share_trading_calendar_2026.json` whitelist (Asia/Shanghai); `UNKNOWN` is a hard failure and `CLOSED` creates a `SKIPPED` manifest. The child scanner is always invoked with `--no-send` and a unique `--run-id/--runtime-dir`. Telegram delivery belongs to the supervisor and is durable/idempotent.
 

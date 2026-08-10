@@ -4,8 +4,17 @@ chcp 65001 >nul
 set PYTHONIOENCODING=utf-8
 cd /d "%~dp0"
 
-set "PYTHON_CMD=python"
-if exist ".venv\Scripts\python.exe" set "PYTHON_CMD=.venv\Scripts\python.exe"
+set "REPO_ROOT=%~dp0.."
+set "PYTHON_CMD=%REPO_ROOT%\.venv\Scripts\python.exe"
+if not exist "%PYTHON_CMD%" set "PYTHON_CMD=%~dp0.venv\Scripts\python.exe"
+if not exist "%PYTHON_CMD%" (
+  where python >nul 2>&1
+  if errorlevel 1 (
+    echo No Python interpreter found. Expected %REPO_ROOT%\.venv\Scripts\python.exe or rust_core\.venv\Scripts\python.exe.
+    exit /b 1
+  )
+  set "PYTHON_CMD=python"
+)
 
 set "CONFIG_PATH=config\mt5_sync.defaults.json"
 if exist "config\mt5_sync.local.json" set "CONFIG_PATH=config\mt5_sync.local.json"

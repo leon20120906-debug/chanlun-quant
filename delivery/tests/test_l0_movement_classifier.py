@@ -21,47 +21,45 @@ def _seg(idx: int, low: float, high: float, direction: str | None = None) -> dic
     }
 
 
-def test_terminal_solution_cache_reuses_identical_domain_without_sharing_mutable_output(
+def test_terminal_solution_cache_is_local_and_respects_canonical_direction(
     monkeypatch,
 ) -> None:
     from chan_recursive_engine.pipeline import l0_movement_classifier as classifier
 
     calls = 0
 
-    def fake_solver(**_kwargs):
+    def fake_solver(**kwargs):
         nonlocal calls
         calls += 1
-        return {"blocks": [{"start_seg_idx": 1, "end_seg_idx": 3}]}
+        direction = kwargs["segment_by_idx"][1].get("dir")
+        return {"blocks": [{"start_seg_idx": 1, "end_seg_idx": 3, "dir": direction}]}
 
     monkeypatch.setattr(
         classifier,
         "_terminal_extreme_solution_for_domain",
         fake_solver,
     )
-    classifier._TERMINAL_SOLUTION_CROSS_PREFIX_CACHE.clear()
-    cache = {}
+    assert not hasattr(classifier, "_TERMINAL_SOLUTION_CROSS_PREFIX_CACHE")
     kwargs = {
         "domain_segment_indices": [1, 2, 3],
-        "segment_by_idx": {1: {}, 2: {}, 3: {}},
+        "segment_by_idx": {1: {"dir": "UP"}, 2: {}, 3: {}},
         "allowed_block_lengths": (3, 5),
         "preferred_first_direction": "up",
         "require_strict_long_endpoints": True,
         "max_output_blocks": 3,
     }
 
-    first = classifier._cached_terminal_extreme_solution(cache, **kwargs)
-    second = classifier._cached_terminal_extreme_solution({}, **kwargs)
+    first = classifier._cached_terminal_extreme_solution({}, **kwargs)
+    second = classifier._cached_terminal_extreme_solution(
+        {},
+        **{
+            **kwargs,
+            "segment_by_idx": {1: {"dir": "DOWN"}, 2: {}, 3: {}},
+        },
+    )
 
-    assert first == second
-    assert first is not second
-    assert first["blocks"] is not second["blocks"]
-    assert calls == 1
-
-    changed = {
-        **kwargs,
-        "segment_by_idx": {1: {"p2": 1.0}, 2: {}, 3: {}},
-    }
-    classifier._cached_terminal_extreme_solution({}, **changed)
+    assert first["blocks"][0]["dir"] == "UP"
+    assert second["blocks"][0]["dir"] == "DOWN"
     assert calls == 2
 
 

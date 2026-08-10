@@ -218,3 +218,15 @@ def test_installer_uses_cim_disabled_registration_and_fail_fast_order() -> None:
     assert "$registered.Principal" in source
     assert "WeeksInterval" in source
     assert "DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday" in source
+
+
+def test_v8_wrappers_prefer_root_venv_and_fail_clearly_without_python() -> None:
+    for relative in ("rust_core/run_once.cmd", "rust_core/run_half_hourly.cmd"):
+        source = (ROOT / relative).read_text(encoding="utf-8")
+        assert "%REPO_ROOT%\\.venv\\Scripts\\python.exe" in source
+        assert "%~dp0.venv\\Scripts\\python.exe" in source
+        assert "where python" in source
+        assert "No Python interpreter found" in source
+    assert 'call "%~dp0rust_core\\run_half_hourly.cmd"' in (
+        (ROOT / "run_mt5_sync_half_hourly.bat").read_text(encoding="utf-8")
+    )

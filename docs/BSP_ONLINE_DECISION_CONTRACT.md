@@ -237,7 +237,9 @@ L0 尚未确认且 `locator_confirmation.is_current_snapshot_tail=true`。
 ### 4.1 正式发布门与规则升级迁移
 
 当前正式规则版本为
-`chan-l1-bsp-history-all-families-current-nesting-l0-movement-v9`。`v9` 固化以下不可绕过的在线约束：
+`chan-l1-bsp-history-all-families-current-nesting-l0-movement-v10`。v10 使 v9 持久化
+状态失效：旧 setup、一类账本和 L0 转折账本在重启时取消或忽略，并强制 warmup；
+不允许用最终快照补发旧信号。v10 固化以下不可绕过的在线约束：
 
 1. `bsp_events.events` 与 `prospective_tail_setups` 必须保留物理 source lane；
    只有 formal lane 中通过 `chan_bsp_event_v1`、有效 `event_revision`、匹配
@@ -263,8 +265,9 @@ L0 尚未确认且 `locator_confirmation.is_current_snapshot_tail=true`。
    `execution_authorization.status=BLOCKED`，不得混入正式发布分支。
 9. 历史一、二、三类买卖点统一进入 `historical_morphology`。形态检测阶段不得
    调用区间套；历史事件固定 `interval_nesting.status=NOT_REQUIRED`，不得补发。
-10. 历史二类可以引用历史一类形态锚点；当下二类仍只能引用持久化的实时一类锚点，
-    并继续经过当前关键腿的区间套和 L0 定位确认。
+10. 历史二类可以引用历史一类形态锚点；当下二类必须引用持久化的实时一类锚点，
+    或引用前一 prefix 已验证的 `causal_l0_trend_turn_evidence` 工程锚，并继续
+    经过当前关键腿的区间套和 L0 定位确认。
 11. 当下一、二、三类结构候选统一进入 `current_growth` 后才允许评估区间套；
     单个尚未形成 official L0 走势的活动尾段只能进入 `PREWATCH`。
 
@@ -344,14 +347,35 @@ MACD 只提供力度证据，不替代趋势、中枢、创新高低和可比走
 记录一买后的第一次同级别离开及第一次同级别回试，不要求 L0 区间套，且只能进入
 `historical_morphology`。
 
-当下二买只能引用 `realtime_first_class_anchor_ledger` 中此前当时真实识别的 L1 一买：
+当下二买优先引用 `realtime_first_class_anchor_ledger` 中此前当时真实识别的 L1 一买：
 
 1. 一买后第一个完整次级别上行；
 2. 随后的第一个完整次级别向下回试；
 3. 在该回试内部由 L0 确认结束；
 4. 二买低于、等于或高于一买只改变质量和风险，不改变二买结构定义。
 
-最终快照后来补出的一买不得进入实时二买锚点账本。一卖完全镜像。
+当没有同级一类锚时，允许保守的小转大工程路径，但正式观察锚只能来自**前一
+prefix 已入账且仍为 ACTIVE、`is_backfilled=false` 的
+`realtime_l0_trend_turn_anchor_v1`**。当前结构必须重新按稳定 source
+fingerprint 唯一绑定到 confirmed、同方向且仍为
+`qualify_official_leg()=QUALIFIED_PROXY/trend` 的 L1 腿；旧 locator 在新
+prefix 中不再是 current tail、或无关全局 revision 增长，都不能单独使该锚失效。
+随后只取该锚之后相邻的完整反向 departure 与**第一次**相邻 return，且 departure
+必须是当前最后一个 confirmed L1 腿。该锚的
+`anchor_kind=causal_l0_trend_turn_evidence`，不是低级别一类点，不得写入一类
+账本或独立信号。最终快照后来补出的一类点或小转大锚均不得反向补发实时二类。
+一卖完全镜像。
+
+小转大 observer 先经过同一 `prospective_tail` 的 L0 movement gate：没有
+official L0 center core 时只进入 `PREWATCH`，`readiness.status` 固定为
+`WAIT_L0_MOVEMENT_CORE`；形成 core 后才进入 `WATCH`，并复用当前 L0 locator
+readiness。MACD 面积乘二的 PREWATCH/WATCH 预警不能替代上述任一正式锚。
+
+同一 prospective tail 同时出现两种锚时，validated realtime first-class
+anchor 优先；小转大 setup 必须追加 `SUPERSEDED`（原因
+`same_level_realtime_anchor_replaced_causal_setup`），而不是伪装成新的同一
+候选。候选从后续 prefix 消失则追加 `CANCELLED`；独立 MACD warning 的撤销仍
+使用其 warning journal 的 `PREDICTION_REVOKED`，不得混入正式 BSP 状态机。
 
 正式二类锚点规则不变。对于已经存在实时正式一类锚、且第一个反向离开 L1
 已经确认、第一次回试仍为活动 L1 尾段的情况，online observer 可以使用与一类/三类
@@ -691,9 +715,17 @@ READY/TRIGGERED；正式 READY 仍要求 official L1 关键走势和其内部 L0
 - Runtime checkpoint replacement retries only transient `PermissionError`
   failures with bounded exponential backoff. Other write/serialization errors
   fail immediately, and an exhausted retry budget still fails closed.
-- Second-class detection reads first-class anchors only from the observer's
+- Normal second-class detection reads anchors only from the observer's
   persisted `realtime_first_class_anchor_ledger`. First-class events newly
   calculated in the same current/final snapshot cannot seed that ledger.
+- A separate small-to-large path reads only the prior-prefix
+  `realtime_l0_trend_turn_anchor_ledger`. Each accepted record is an ACTIVE,
+  non-backfilled `realtime_l0_trend_turn_anchor_v1` envelope with
+  `anchor_kind=causal_l0_trend_turn_evidence`,
+  `claims_lower_level_first_class=false`, and the engineering-only evidence
+  semantics. The current prefix appends its new candidate after detection, so
+  same-prefix causal feedback is impossible; the record never writes the first
+  class ledger or formal outbox.
 - Formal first-class detection fails closed when a stable final-parent root
   provenance cannot be resolved. Rolling `parent_trend_id` is test-fixture
   compatibility only.

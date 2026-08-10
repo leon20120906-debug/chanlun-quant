@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import subprocess
+import sys
+
+from chan_recursive_engine.production_api import expected_mt5_output_files
 
 
 ROOT = Path(__file__).resolve().parents[1] / "mql"
@@ -14,18 +19,35 @@ def test_sidepath_indicator_is_independent_and_reads_all_five_levels() -> None:
     source = INDICATOR.read_text(encoding="utf-8-sig")
 
     assert FORMAL_INDICATOR.is_file()
+    canonical_files = expected_mt5_output_files("sidepath", stub="{SYMBOL}_KL_TYPE_K_1M")
     for level in range(5):
         assert f"ShowL{level}" in source
-        assert f"_L{level}_sidepath_mt5.json" in source
+        assert f'"{canonical_files[level * 2]}"' in source
         assert f'"sidepath_l{level}_"' in source
     assert "g_drawStage >= 5" in source
     assert "DrawSidepathSlot" in source
     assert "Chan Sidepath L0-L4" in source
     assert "RequireGenerationConsistency = true" in source
-    assert "_sidepath_generation.json" in source
+    assert '"{SYMBOL}_KL_TYPE_K_1M_generation.json"' in source
     assert "PrepareGenerationCycle" in source
     assert "GenerationSlotReady" in source
     assert "GenerationMarkerUnchanged" in source
+
+
+def test_ea_smoke_writer_imports_formal_boundary_and_exposes_help() -> None:
+    script = Path(__file__).resolve().parents[1] / "scripts" / "write_ea_smoke_signal.py"
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    result = subprocess.run(
+        [sys.executable, str(script), "--help"],
+        cwd=str(script.parents[1]),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Write a manual mt5_ea_signal_v1" in result.stdout
 
 
 def test_sidepath_indicator_does_not_enable_formal_bsp_by_default() -> None:

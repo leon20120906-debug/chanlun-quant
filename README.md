@@ -119,7 +119,7 @@ delivery\run_once.cmd
 
 ## 路径约定（贡献代码必读）
 
-**禁止**硬编码 `D:\trading\...`、`ver5_delivery_layer`、时间戳 release 目录。
+**禁止**硬编码 `D:\trading\...`、嵌套 legacy release 目录或时间戳 release 路径；生产代码统一使用 flat V8 `delivery/src`。
 
 ```python
 from _paths import REPO_ROOT, DELIVERY_SRC, RUST_CORE_ROOT, add_project_paths
@@ -175,7 +175,7 @@ scripts/mt5/          MT5 smoke
 
 - [docs/QUICKSTART.md](docs/QUICKSTART.md) — clone 后逐步验收
 - [docs/ARCHITECTURE_BOUNDARIES.md](docs/ARCHITECTURE_BOUNDARIES.md) — 模块边界
-- [docs/VER7_MIGRATION.md](docs/VER7_MIGRATION.md) — 引擎模式与发布纪律
+- [docs/VER7_MIGRATION.md](docs/VER7_MIGRATION.md) — 历史迁移审计（只读参考）
 - [docs/SIDEPATH_OPERATIONS.md](docs/SIDEPATH_OPERATIONS.md) — sidepath 运维
 
 ---

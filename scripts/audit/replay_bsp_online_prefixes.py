@@ -550,10 +550,10 @@ def _full_bundle_activity_snapshot(bundle: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _ledger_fingerprint(ledger: Sequence[Mapping[str, Any]] | Sequence[Any]) -> str:
+def _ledger_fingerprint(ledger: Any) -> str:
     """Return the causal identity of the ledger visible at a prefix."""
 
-    return _stable_mapping_fingerprint(list(ledger))
+    return _stable_mapping_fingerprint(ledger)
 
 
 def _ledger_changed_since_full_bundle(
@@ -727,6 +727,7 @@ def _build_light_bsp_event_bundle(
         "latest_market_time": str(close_time),
         "expire_minutes": int(previous_bundle.get("expire_minutes") or 30),
         "first_class_anchor_ledger": [],
+        "realtime_l0_trend_turn_anchor_candidates": [],
         "second_class_diagnostics": {
             "historical_morphology_anchor_allowed": True,
             "current_growth_requires_realtime_first_anchor": True,
@@ -1189,6 +1190,9 @@ def build_replay_report(
         "realtime_first_class_anchor_count": len(
             state.get("realtime_first_class_anchor_ledger") or []
         ),
+        "realtime_l0_trend_turn_anchor_count": len(
+            state.get("realtime_l0_trend_turn_anchor_ledger") or []
+        ),
         "historical_annotation_count": len(historical),
         "blocked_observation_count": len(state.get("blocked_observations") or []),
         "causal_checks_run": causal_checks_run,
@@ -1230,6 +1234,9 @@ def audit_causal_snapshot(
         *list(event_bundle.get("events") or []),
         *list(event_bundle.get("prospective_tail_setups") or []),
         *list(event_bundle.get("prospective_setups") or []),
+        *list(
+            event_bundle.get("realtime_l0_trend_turn_anchor_candidates") or []
+        ),
     ]
     for event in all_events:
         if not isinstance(event, Mapping):
@@ -3165,6 +3172,7 @@ def write_online_artifacts(
         "outbox": output_dir / "outbox.jsonl",
         "historical_annotations": output_dir / "historical_annotations.json",
         "realtime_first_class_anchor_ledger": output_dir / "realtime_first_class_anchor_ledger.json",
+        "realtime_l0_trend_turn_anchor_ledger": output_dir / "realtime_l0_trend_turn_anchor_ledger.json",
         "observations": output_dir / "prefix_observations.jsonl",
         "review_snapshots": output_dir / "prefix_review_snapshots.json",
         "report": output_dir / "prefix_replay_report.json",
@@ -3196,6 +3204,7 @@ def write_online_artifacts(
         "open_setups",
         "historical_annotations",
         "realtime_first_class_anchor_ledger",
+        "realtime_l0_trend_turn_anchor_ledger",
     ):
         paths[key].write_text(
             json.dumps(
@@ -3492,6 +3501,8 @@ def replay(args: argparse.Namespace) -> dict[str, Any]:
             != len(after_restart.get("signal_journal") or [])
             or before_restart.get("realtime_first_class_anchor_ledger")
             != after_restart.get("realtime_first_class_anchor_ledger")
+            or before_restart.get("realtime_l0_trend_turn_anchor_ledger")
+            != after_restart.get("realtime_l0_trend_turn_anchor_ledger")
             or before_restart.get("market_structure_snapshot")
             != after_restart.get("market_structure_snapshot")
         ):
@@ -3680,9 +3691,20 @@ def replay(args: argparse.Namespace) -> dict[str, Any]:
             current_state_for_schedule = observer.snapshot()
             current_warning_for_schedule = warning_observer.snapshot()
             current_prewatch_for_schedule = prewatch_observer.snapshot()
-            current_ledger = current_state_for_schedule.get(
-                "realtime_first_class_anchor_ledger"
-            ) or []
+            current_ledger = {
+                "realtime_first_class_anchor_ledger": (
+                    current_state_for_schedule.get(
+                        "realtime_first_class_anchor_ledger"
+                    )
+                    or []
+                ),
+                "realtime_l0_trend_turn_anchor_ledger": (
+                    current_state_for_schedule.get(
+                        "realtime_l0_trend_turn_anchor_ledger"
+                    )
+                    or []
+                ),
+            }
             current_ledger_fingerprint = _ledger_fingerprint(current_ledger)
             ledger_changed_for_schedule = _ledger_changed_since_full_bundle(
                 current_ledger_fingerprint=current_ledger_fingerprint,
@@ -3989,6 +4011,14 @@ def replay(args: argparse.Namespace) -> dict[str, Any]:
                     or []
                     if isinstance(row, Mapping)
                 ]
+                online_l0_turn_anchors = [
+                    dict(row)
+                    for row in observer.snapshot().get(
+                        "realtime_l0_trend_turn_anchor_ledger"
+                    )
+                    or []
+                    if isinstance(row, Mapping)
+                ]
                 bsp = build_official_bsp_event_bundle(
                     bundle=official,
                     symbol=args.symbol,
@@ -3996,6 +4026,7 @@ def replay(args: argparse.Namespace) -> dict[str, Any]:
                     klines=prefix_rows,
                     contract_validation=validation,
                     first_class_anchor_ledger=online_anchors,
+                    l0_trend_turn_anchor_ledger=online_l0_turn_anchors,
                     macd_rows=prefix_macd_rows,
                 )
                 full_evaluation_count += 1

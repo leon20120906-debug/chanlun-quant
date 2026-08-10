@@ -113,7 +113,7 @@ def test_official_bundle_embeds_current_market_structure_snapshot(
 
 def test_historical_first_class_anchor_requires_prior_current_tail_ledger_proof() -> None:
     from chan_bsp.bundle import _merge_confirmed_first_anchor_ledger
-    from chan_bsp.events import bsp_event_revision
+    from chan_bsp.events import BSP_RULES_REVISION, bsp_event_revision
 
     _levels, anchors = _second_fixture("buy")
     historical_inferred = anchors[0]
@@ -126,6 +126,20 @@ def test_historical_first_class_anchor_requires_prior_current_tail_ledger_proof(
         **historical_inferred["locator_confirmation"],
         "is_current_snapshot_tail": True,
     }
+    proven["revisions"] = {
+        **dict(proven.get("revisions") or {}),
+        "bsp_rules_revision": BSP_RULES_REVISION,
+    }
+    proven["schema_version"] = "chan_bsp_event_v1"
+    proven["scope"] = {"symbol": "XAUUSD", "base_level": "1M"}
+    proven["symbol"] = "XAUUSD"
+    proven["base_level"] = "1M"
+    proven["as_of"] = {
+        **dict(proven.get("as_of") or {}),
+        "root_l0_idx": 27,
+        "verified": True,
+    }
+    proven["as_of_root_l0_idx"] = 27
     proven["event_revision"] = bsp_event_revision(proven)
     record = {
         "schema_version": "realtime_first_class_anchor_v1",
@@ -135,6 +149,10 @@ def test_historical_first_class_anchor_requires_prior_current_tail_ledger_proof(
         "signal_time": "2026-01-01 09:30:00",
         "decision_cutoff_time": "2026-01-01 09:30:00",
         "is_backfilled": False,
+        "state": "ACTIVE",
+        "status": "ACTIVE",
+        "scope": {"symbol": "XAUUSD", "base_level": "1M"},
+        "revisions": {"bsp_rules_revision": BSP_RULES_REVISION},
         "event": proven,
     }
     merged = _merge_confirmed_first_anchor_ledger([record], [historical_inferred])
@@ -598,7 +616,7 @@ def test_ea_adapter_requires_human_acceptance_and_proven_semantic_mapping():
     # Existing Telegram push collector must consume the new official EA shape
     # and use the stable BSP event ID as its idempotency identity.
     repo_root = ROOT.parents[1]
-    ver5_src = next((repo_root / "ver5_delivery_layer").glob("chan.py_ver5_release_*/src"))
+    ver5_src = repo_root / "delivery" / "src"
     if str(ver5_src) not in sys.path:
         sys.path.insert(0, str(ver5_src))
     from chan_recursive_engine.notify.mt5_signal_push import _item_from_ea_signal

@@ -1,13 +1,13 @@
-# MT5 同步与画线流程（chan.py_ver4）
+# MT5 同步与画线流程（chan.py_ver8）
 
 ## 1. 目标
 
 这套流程用于：
 
 - 从 MT5 拉取 K 线
-- 生成 `L0 / L1 / L2` JSON
+- 生成 sidepath `L0 / L1 / L2 / L3 / L4` 与各层 centers JSON
 - 把 JSON 写到 MT5 的 `MQL5\Files`
-- 在 MT5 图表上用 `DrawChanLinesv1` 直接画线
+- 在 MT5 图表上用 `DrawChanSidepathL0L4` / `DrawChanSidepathCentersL0L4` 画线（旧指标仅兼容）
 
 ---
 
@@ -50,9 +50,9 @@ stop_mt5_sync_half_hourly.bat
 
 - bat 会优先使用 `.venv\Scripts\python.exe`
 - bat 会优先读取：
-  - `config\mt5_sync.local.json`
+  - `rust_core\config\mt5_sync.local.json`
 - 如果本地配置不存在，则退回：
-  - `config\mt5_sync.defaults.json`
+  - `rust_core\config\mt5_sync.defaults.json`
 
 ---
 
@@ -60,7 +60,7 @@ stop_mt5_sync_half_hourly.bat
 
 默认配置文件：
 
-- `config\mt5_sync.defaults.json`
+- `rust_core\config\mt5_sync.defaults.json`
 
 当前默认值：
 
@@ -77,7 +77,7 @@ stop_mt5_sync_half_hourly.bat
   - `%APPDATA%\MetaQuotes\Terminal\*\MQL5\Files`
 - 如果检测失败：
   - 运行 `setup_new_machine.cmd`
-  - 或手工写 `config\mt5_sync.local.json`
+  - 或手工写 `rust_core\config\mt5_sync.local.json`
 
 ---
 
@@ -88,6 +88,8 @@ stop_mt5_sync_half_hourly.bat
 - `*_L0.json`
 - `*_L1.json`
 - `*_L2.json`
+- `*_L3.json`
+- `*_L4.json`
 - `*_L0_full.json`
 - `*_L1_full.json`
 - `*_combined.json`
@@ -112,8 +114,8 @@ stop_mt5_sync_half_hourly.bat
 
 项目自带：
 
-- `DrawChanLinesv1.mq5`
-- `DrawChanLinesv1.ex5`
+- `DrawChanSidepathL0L4.mq5`
+- `DrawChanSidepathCentersL0L4.ex5`
 
 `setup_new_machine.cmd` 默认会把它们复制到：
 
@@ -124,24 +126,28 @@ stop_mt5_sync_half_hourly.bat
 - `*_L0.json`
 - `*_L1.json`
 - `*_L2.json`
+- `*_L3.json`
+- `*_L4.json`
 
 加载 `DrawChanCenters.ex5` 后，中枢指标会读取：
 
 - `*_L1_centers.json`
 - `*_L2_centers.json`
+- `*_L3_centers.json`
+- `*_L4_centers.json`
 
 加载 `DrawChanSignals.ex5` 后，信号可视化指标会读取：
 
 - `*_bsp_flow.json`
 - `*_ea_signal.json`
 
-`DrawChanLinesv1.ex5` 保留为旧兼容指标，新开发默认使用拆分后的 `DrawChanSegments` + `DrawChanCenters` + `DrawChanSignals`。
+`DrawChanLinesv1.ex5` 保留为旧兼容指标；V8 默认使用 sidepath L0→L4 与 centers 指标。
 
 如果启用 `UseFullHistoryL0L1=true`，则：
 
 - `L0` 读取 `*_L0_full.json`
 - `L1` 读取 `*_L1_full.json`
-- `L2` 仍读取 `*_L2.json`
+- `L2` 仍读取 `*_L2.json`；L3/L4 使用同一 sidepath profile
 
 ---
 
@@ -247,4 +253,4 @@ run_mt5_sync_half_hourly.bat --symbols XAUUSD
 4. 运行：
    - `run_mt5_sync_once.bat --symbols XAUUSD`
 5. 打开 MT5 图表并加载：
-   - `DrawChanLinesv1.ex5`
+   - `DrawChanSidepathCentersL0L4.ex5`

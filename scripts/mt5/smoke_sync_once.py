@@ -16,11 +16,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _paths import RUST_CORE_ROOT  # noqa: E402
+from _paths import DELIVERY_SRC, RUST_CORE_ROOT  # noqa: E402
 
 SRC = RUST_CORE_ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+for _path in (DELIVERY_SRC, SRC):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 import mt5_sync_engine  # noqa: E402
 
@@ -32,19 +33,39 @@ def main() -> int:
     parser.add_argument("--days", type=int, default=3)
     parser.add_argument("--output-dir", type=Path, default=None, help="Local output dir; defaults to a temp directory.")
     parser.add_argument("--mt5-dir", type=Path, default=None, help="MT5 Files output dir; defaults to a temp directory, not the real terminal dir.")
-    parser.add_argument("--rust-bin", type=Path, default=RUST_CORE_ROOT / "target" / "debug" / "seg_runner.exe")
+    parser.add_argument(
+        "--rust-bin",
+        type=Path,
+        default=None,
+        help="Optional explicit seg_runner; otherwise release then debug is selected.",
+    )
     parser.add_argument("--auxiliary", action="store_true", help="Also build auxiliary BSP/EA exports.")
     args = parser.parse_args()
 
-    rust_bin = args.rust_bin.resolve()
-    cache_filter = rust_bin.parent / "cache_filter.exe"
-    if not rust_bin.exists() or not cache_filter.exists():
+    if args.rust_bin is not None:
+        candidates = [args.rust_bin]
+    else:
+        candidates = [
+            RUST_CORE_ROOT / "target" / "release" / "seg_runner.exe",
+            RUST_CORE_ROOT / "target" / "release" / "seg_runner",
+            RUST_CORE_ROOT / "target" / "debug" / "seg_runner.exe",
+            RUST_CORE_ROOT / "target" / "debug" / "seg_runner",
+        ]
+    rust_bin = next((path.resolve() for path in candidates if path.exists()), None)
+    cache_filter = (
+        rust_bin.parent
+        / ("cache_filter.exe" if rust_bin.suffix.lower() == ".exe" else "cache_filter")
+        if rust_bin
+        else None
+    )
+    if rust_bin is None or cache_filter is None or not cache_filter.exists():
         print(
             json.dumps(
                 {
                     "status": "failed",
                     "reason": "missing_rust_bins",
-                    "required": [str(rust_bin), str(cache_filter)],
+                    "required": [str(path) for path in candidates]
+                    + ([str(cache_filter)] if cache_filter else []),
                     "fix": f"cargo build --manifest-path {RUST_CORE_ROOT / 'Cargo.toml'} --workspace --bins",
                 },
                 ensure_ascii=False,

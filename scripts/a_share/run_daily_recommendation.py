@@ -8,7 +8,7 @@ _SCRIPTS_DIR = _PathForBootstrap(__file__).resolve().parents[1]
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-"""Repo-level A-share daily scanner using the current official ver7 rules.
+"""Repo-level A-share daily scanner using the current official V8 rules.
 
 The legacy A-share module remains the data adapter for universe/TDX/cache only.
 Structure and BSP analysis are owned by ``a_share_scanner``:
@@ -290,7 +290,7 @@ def resolve_daily_config(
         resolved.get("base_level") or "5M"
     ).upper()
     # Data cache and Telegram credentials intentionally stay on the existing
-    # delivery-data roots; the strategy and binary are resolved from ver7.
+    # delivery-data roots; the strategy and binary are resolved from the V8 flat layout.
     resolved["cache_root"] = _resolve_path(
         resolved.get("cache_root"),
         base=VER5_RELEASE_ROOT,

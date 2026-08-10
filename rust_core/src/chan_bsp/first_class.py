@@ -1,4 +1,9 @@
-"""Strict trend-divergence first-class BSP candidates from official structures."""
+"""Original-style first-class BSP candidates from official structures.
+
+The completed target-level leg area comparison is the first-class strength
+proxy.  DIF/DEA/peak diagnostics remain auxiliary evidence; the shared strict
+locator helper is intentionally left untouched for other BSP families.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -6,7 +11,7 @@ import json
 from typing import Any, Mapping, Sequence
 
 from .events import BSP_RULES_REVISION, bsp_event_revision, source_fingerprint, stable_bsp_event_id
-from .macd import strict_segment_macd_divergence
+from .macd import completed_leg_directional_macd_area_proxy
 from .semantics import engineering_semantic_mapping
 
 
@@ -367,7 +372,11 @@ def detect_first_class_events(
         entry_metric, exit_metric = metrics.get(entry_idx, {}), metrics.get(exit_idx, {})
         if not _metric_matches_leg(entry_metric, entry_leg, macd_revision=macd_revision) or not _metric_matches_leg(exit_metric, exit_leg, macd_revision=macd_revision):
             continue
-        macd = strict_segment_macd_divergence(entry_metric, exit_metric, direction=trend_direction)
+        macd = completed_leg_directional_macd_area_proxy(
+            entry_metric,
+            exit_metric,
+            direction=trend_direction,
+        )
         if not price_extreme_break or not macd.get("strict_macd_divergence"):
             continue
         side = "sell" if trend_direction == "up" else "buy"
@@ -444,6 +453,7 @@ def detect_first_class_events(
             "side": side,
             "state": analysis_state,
             "analysis_state": analysis_state,
+            "is_backfilled": False,
             "event_time": str(exit_leg.get("t2") or ""),
             "structure_time": str(exit_leg.get("t2") or ""),
             "observed_at": observed_at,
@@ -477,9 +487,11 @@ def detect_first_class_events(
             },
             "structure_evidence": {
                 "status": "MORPHOLOGY_CONFIRMED",
-                "rule": "target_level_two_center_trend_strict_divergence",
+                "rule": "target_level_two_center_trend_completed_leg_area_proxy",
                 "price_extreme_break": True,
                 "strict_macd_divergence": True,
+                "strength_method": "completed_leg_directional_macd_area_proxy",
+                "macd_is_auxiliary_evidence": True,
                 "comparison_leg_segment_idx": entry_idx,
                 "terminal_leg_segment_idx": exit_idx,
             },

@@ -1,15 +1,16 @@
 @echo off
 setlocal
 chcp 65001 >nul
-set PYTHONIOENCODING=utf-8
-cd /d "%~dp0"
+set "REPO_ROOT=%~dp0.."
+cd /d "%REPO_ROOT%"
 
-if not exist ".venv\Scripts\python.exe" (
-  py -3.11 -m venv .venv 2>nul || python -m venv .venv
-)
-".venv\Scripts\python.exe" -m pip install --no-index --find-links "wheelhouse" --upgrade pip setuptools wheel
-".venv\Scripts\python.exe" -m pip install --no-index --find-links "wheelhouse" -e .
-".venv\Scripts\python.exe" scripts\setup_new_machine.py --install-indicator %*
-echo.
-echo OK. Next: run_once.cmd --symbols XAUUSD
-endlocal
+rem V8 has one authoritative clone/bootstrap path.  This delivery wrapper is
+rem retained for old operator bookmarks and delegates runtime setup to root.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%REPO_ROOT%\scripts\setup_clone.ps1"
+if errorlevel 1 exit /b %ERRORLEVEL%
+
+set "V8_PYTHON=%REPO_ROOT%\.venv\Scripts\python.exe"
+if not exist "%V8_PYTHON%" set "V8_PYTHON=python"
+"%V8_PYTHON%" "%REPO_ROOT%\delivery\scripts\setup_new_machine.py" --install-indicator %*
+set "EXIT_CODE=%ERRORLEVEL%"
+endlocal & exit /b %EXIT_CODE%

@@ -4,8 +4,17 @@ from __future__ import annotations
 from typing import Any, Mapping, Sequence
 
 from ..events import BSP_RULES_REVISION, bsp_event_revision, source_fingerprint
+from .l0_trend_turn_anchor import (
+    ANCHOR_KIND,
+    ANCHOR_SCHEMA,
+    EVIDENCE_SEMANTICS,
+    validate_realtime_l0_trend_turn_anchor_current_structure,
+)
 from .tail_locator import strict_tail_l0_divergence_evidence
-from .tail_projection import project_active_l1_tail
+from .tail_projection import (
+    evaluate_tail_l0_movement_watch_eligibility,
+    project_active_l1_tail,
+)
 
 
 def _rows(payload: Any, key: str = "segments") -> list[dict[str, Any]]:
@@ -35,6 +44,104 @@ def _direction(row: Mapping[str, Any]) -> str:
     return value if value in {"up", "down"} else ""
 
 
+def _confirmed(row: Mapping[str, Any]) -> bool:
+    return (
+        row.get("is_sure") is True
+        and str(row.get("unit_type") or "").strip().lower()
+        != "boundary_pending"
+    )
+
+
+def _causal_anchor_reference(anchor: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "event_id": str(anchor.get("event_id") or ""),
+        "event_revision": str(anchor.get("event_revision") or ""),
+        "kind": ANCHOR_KIND,
+        "schema": str(anchor.get("anchor_schema") or ANCHOR_SCHEMA),
+        "claims_lower_level_first_class": False,
+        "evidence_semantics": str(
+            anchor.get("evidence_semantics") or EVIDENCE_SEMANTICS
+        ),
+    }
+
+
+def _same_level_anchor_event(
+    raw: Mapping[str, Any],
+    *,
+    symbol: str,
+    base_level: str,
+    as_of_root_l0_idx: int,
+) -> dict[str, Any] | None:
+    """Unwrap one complete, validated realtime-first ledger envelope.
+
+    A final-snapshot event or a naked event mapping is not evidence that the
+    first point was observed online.  Keep this gate fail-closed here as well
+    as in the bundle ledger merger because callers can invoke the observer
+    directly.
+    """
+    if str(raw.get("schema_version") or "") != "realtime_first_class_anchor_v1":
+        return None
+    record_revisions = dict(raw.get("revisions") or {})
+    if (
+        raw.get("is_backfilled") is not False
+        or str(raw.get("state") or "").upper() != "ACTIVE"
+        or str(raw.get("status") or "").upper() != "ACTIVE"
+        or str(record_revisions.get("bsp_rules_revision") or "")
+        != BSP_RULES_REVISION
+        or not str(raw.get("signal_id") or "")
+        or not str(raw.get("signal_time") or "")
+        or str(raw.get("signal_time") or "")
+        != str(raw.get("decision_cutoff_time") or "")
+    ):
+        return None
+    nested = raw.get("event")
+    if not isinstance(nested, Mapping):
+        return None
+    event = dict(nested)
+    record_scope = dict(raw.get("scope") or {})
+    event_scope = dict(event.get("scope") or {})
+    event_revisions = dict(event.get("revisions") or {})
+    event_as_of = dict(event.get("as_of") or {})
+    locator = dict(event.get("locator_confirmation") or {})
+    readiness = dict(event.get("readiness") or {})
+    try:
+        event_cutoff = int(event_as_of.get("root_l0_idx"))
+        top_cutoff = int(event.get("as_of_root_l0_idx"))
+    except (TypeError, ValueError):
+        return None
+    if (
+        str(raw.get("event_id") or "") != str(event.get("event_id") or "")
+        or str(raw.get("event_revision") or "")
+        != str(event.get("event_revision") or "")
+        or str(event.get("event_revision") or "") != bsp_event_revision(event)
+        or str(event.get("bsp_family") or "") != "first"
+        or str(event.get("target_level") or "").upper() != "L1"
+        or str(event.get("symbol") or event_scope.get("symbol") or "")
+        .strip()
+        .upper()
+        != str(symbol).strip().upper()
+        or str(record_scope.get("symbol") or "").strip().upper()
+        != str(symbol).strip().upper()
+        or str(event.get("base_level") or event_scope.get("base_level") or "")
+        .strip()
+        .upper()
+        != str(base_level).strip().upper()
+        or str(record_scope.get("base_level") or "").strip().upper()
+        != str(base_level).strip().upper()
+        or event.get("is_backfilled") is not False
+        or str(event_revisions.get("bsp_rules_revision") or "")
+        != BSP_RULES_REVISION
+        or event_as_of.get("verified") is not True
+        or event_cutoff != top_cutoff
+        or event_cutoff > int(as_of_root_l0_idx)
+        or str(locator.get("status") or "") != "CONFIRMED"
+        or locator.get("is_current_snapshot_tail") is not True
+        or str(readiness.get("status") or "") != "NESTING_CONFIRMED"
+    ):
+        return None
+    return event
+
+
 def observe_prospective_second_class_setups(
     *,
     bundle: Mapping[str, Any],
@@ -44,8 +151,15 @@ def observe_prospective_second_class_setups(
     as_of_root_l0_idx: int,
     snapshot_revision: str,
     l0_macd_metrics_by_idx: Mapping[int, Mapping[str, Any]] | None = None,
+    l0_trend_turn_anchor_ledger: Sequence[Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Watch the first unresolved return after an official first-class shape."""
+    """Watch the first unresolved return after a causal or formal anchor.
+
+    ``first_class_events`` is the already validated same-level realtime lane.
+    Causal L0-turn evidence is read only from ``l0_trend_turn_anchor_ledger``;
+    the bundle builder supplies the ledger from the previous prefix and never
+    the candidates created by the current prefix.
+    """
     tail = project_active_l1_tail(bundle=bundle, as_of_root_l0_idx=as_of_root_l0_idx)
     if tail is None:
         return []
@@ -60,15 +174,78 @@ def observe_prospective_second_class_setups(
         for row in l1
         if _roots(row) and all(root in l0_by_root for root in _roots(row))
     }
-    events: list[dict[str, Any]] = []
+    confirmed_l1 = [row for row in l1 if _confirmed(row) and _roots(row)]
+    last_confirmed_l1 = (
+        max(confirmed_l1, key=lambda row: max(_roots(row)))
+        if confirmed_l1
+        else None
+    )
+
+    # Same-level realtime anchors are intentionally considered first.  A
+    # causal L0-turn anchor may coexist with one and must not create a second
+    # hypothesis for the same prospective tail.
+    anchor_sources: list[tuple[dict[str, Any], str]] = []
     for raw_anchor in first_class_events:
-        anchor = dict(raw_anchor)
+        if not isinstance(raw_anchor, Mapping):
+            continue
+        anchor = _same_level_anchor_event(
+            raw_anchor,
+            symbol=symbol,
+            base_level=base_level,
+            as_of_root_l0_idx=int(as_of_root_l0_idx),
+        )
+        if anchor is None:
+            continue
         side = str(anchor.get("side") or "").lower()
         if (
-            side not in {"buy", "sell"}
-            or str(anchor.get("bsp_family") or "") != "first"
-            or str(anchor.get("target_level") or "").upper() != "L1"
+            side in {"buy", "sell"}
+            and str(anchor.get("bsp_family") or "") == "first"
+            and str(anchor.get("target_level") or "").upper() == "L1"
         ):
+            anchor_sources.append((anchor, "same_level_realtime_first"))
+
+    causal_seen: set[tuple[str, str]] = set()
+    for raw_record in l0_trend_turn_anchor_ledger or ():
+        if not isinstance(raw_record, Mapping):
+            continue
+        valid, _ = validate_realtime_l0_trend_turn_anchor_current_structure(
+            raw_record,
+            bundle=bundle,
+            symbol=symbol,
+            base_level=base_level,
+            as_of_root_l0_idx=int(as_of_root_l0_idx),
+            target_level="L1",
+        )
+        if not valid:
+            continue
+        anchor = raw_record.get("event")
+        if not isinstance(anchor, Mapping):
+            continue
+        anchor = dict(anchor)
+        anchor_as_of = dict(anchor.get("as_of") or {})
+        try:
+            anchor_cutoff = int(anchor_as_of.get("root_l0_idx"))
+        except (TypeError, ValueError):
+            continue
+        # Prior-prefix isolation is strict.  An anchor observed on this
+        # cutoff cannot feed this observer until the next prefix.
+        if anchor_cutoff >= int(as_of_root_l0_idx):
+            continue
+        key = (
+            str(anchor.get("event_id") or ""),
+            str(anchor.get("event_revision") or ""),
+        )
+        if not key[0] or key in causal_seen:
+            continue
+        causal_seen.add(key)
+        anchor_sources.append((anchor, "small_level_to_large_level_engineering"))
+
+    events: list[dict[str, Any]] = []
+    emitted_tail_keys: set[tuple[str, str]] = set()
+    for anchor, anchor_path in anchor_sources:
+        side = str(anchor.get("side") or "").lower()
+        is_causal = anchor_path.startswith("small_level")
+        if side not in {"buy", "sell"}:
             continue
         anchor_fp = str(dict(anchor.get("critical_leg") or {}).get("source_fingerprint") or "")
         matches = [
@@ -101,6 +278,15 @@ def observe_prospective_second_class_setups(
             or abs(float(departure.get("p2") or 0.0) - float(tail.get("p1") or 0.0)) > 1e-10
         ):
             continue
+        if is_causal:
+            # The first reverse departure must be the current last confirmed
+            # L1 leg.  If another confirmed leg already follows it, the
+            # historical anchor is no longer the active setup.
+            if (
+                last_confirmed_l1 is None
+                or _idx(departure) != _idx(last_confirmed_l1)
+            ):
+                continue
         departure_fp = fingerprints.get(_idx(departure), "")
         if not departure_fp:
             continue
@@ -128,6 +314,32 @@ def observe_prospective_second_class_setups(
             if positioning_wait
             else "PROSPECTIVE_TAIL_WATCH"
         )
+        watch_eligibility = (
+            evaluate_tail_l0_movement_watch_eligibility(
+                bundle=bundle,
+                tail=tail,
+            )
+            if is_causal
+            else {}
+        )
+        if is_causal and str(watch_eligibility.get("status") or "") == "PREWATCH":
+            readiness_status = "WAIT_L0_MOVEMENT_CORE"
+        tail_key = (str(tail.get("tail_id") or ""), side)
+        if tail_key in emitted_tail_keys:
+            continue
+        emitted_tail_keys.add(tail_key)
+        anchor_reference = (
+            _causal_anchor_reference(anchor)
+            if is_causal
+            else {
+                "event_id": str(anchor.get("event_id") or ""),
+                "event_revision": str(anchor.get("event_revision") or ""),
+                "kind": "realtime_first_class",
+                "schema": "realtime_first_class_anchor_v1",
+                "claims_lower_level_first_class": None,
+                "evidence_semantics": "",
+            }
+        )
         event = {
             "schema_version": "chan_bsp_prospective_setup_v1",
             "event_id": str(tail["tail_id"]),
@@ -153,7 +365,27 @@ def observe_prospective_second_class_setups(
                 "event_revision": str(anchor.get("event_revision") or ""),
                 "bsp_code": str(anchor.get("bsp_code") or ""),
                 "critical_source_fingerprint": anchor_fp,
+                "anchor_kind": ANCHOR_KIND if is_causal else "realtime_first_class",
+                "anchor_schema": str(anchor.get("anchor_schema") or "")
+                if is_causal
+                else "realtime_first_class_anchor_v1",
+                "claims_lower_level_first_class": False if is_causal else None,
+                "evidence_semantics": str(anchor.get("evidence_semantics") or "")
+                if is_causal
+                else "",
             },
+            "second_class_path": (
+                "small_level_to_large_level_engineering_anchor"
+                if is_causal
+                else "same_level_realtime_first_anchor"
+            ),
+            "anchor_reference": anchor_reference,
+            "claims_lower_level_first_class": False if is_causal else None,
+            "evidence_semantics": (
+                str(anchor.get("evidence_semantics") or EVIDENCE_SEMANTICS)
+                if is_causal
+                else ""
+            ),
             "departure_leg": {
                 "segment_idx": _idx(departure),
                 "direction": expected_departure_direction,
@@ -173,10 +405,18 @@ def observe_prospective_second_class_setups(
                 "blocker": (
                     ""
                     if positioning_ready
+                    and not (
+                        is_causal
+                        and str(watch_eligibility.get("status") or "") == "PREWATCH"
+                    )
+                    else "official_l0_movement_core_not_formed"
+                    if is_causal
+                    and str(watch_eligibility.get("status") or "") == "PREWATCH"
                     else str(locator.get("reason") or "")
                     or "official_l1_first_return_not_confirmed"
                 ),
             },
+            "watch_stage_eligibility": watch_eligibility,
             "locator_confirmation": locator,
             "early_positioning": {
                 "status": "READY" if positioning_ready else "PENDING",
@@ -196,9 +436,19 @@ def observe_prospective_second_class_setups(
                 ),
             },
             "actionability": {
-                "status": "RESEARCH_ONLY" if positioning_ready else "WATCH_ONLY",
+                "status": (
+                    "WATCH_ONLY"
+                    if is_causal
+                    and str(watch_eligibility.get("status") or "") == "PREWATCH"
+                    else "RESEARCH_ONLY"
+                    if positioning_ready
+                    else "WATCH_ONLY"
+                ),
                 "reason": (
-                    "early_l0_positioning_requires_confirmed_official_l1_first_return"
+                    "official_l0_movement_core_not_formed"
+                    if is_causal
+                    and str(watch_eligibility.get("status") or "") == "PREWATCH"
+                    else "early_l0_positioning_requires_confirmed_official_l1_first_return"
                     if positioning_ready
                     else "revocable_first_return"
                 ),
@@ -223,6 +473,12 @@ def observe_prospective_second_class_setups(
             "as_of_root_l0_idx": int(as_of_root_l0_idx),
             "input_snapshot_mode": "current_live_snapshot",
         }
+        if is_causal and str(watch_eligibility.get("status") or "") == "PREWATCH":
+            event["analysis_lane"] = "current_prewatch"
+            event["analysis_state"] = event["state"] = "PREWATCH"
+            event["readiness"]["blocker"] = "official_l0_movement_core_not_formed"
+        else:
+            event["analysis_lane"] = "current_growth"
         event["event_revision"] = bsp_event_revision(event)
         events.append(event)
     return events

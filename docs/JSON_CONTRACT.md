@@ -59,6 +59,7 @@ The online causal layer is local-audit-only and writes:
 - `outbox.jsonl`
 - `historical_annotations.json`
 - `realtime_first_class_anchor_ledger.json`
+- `realtime_l0_trend_turn_anchor_ledger.json`
 - `macd_early_warning_state.json`
 - `macd_early_warning_journal.jsonl`
 - `macd_early_warning_alerts.jsonl`
@@ -185,8 +186,21 @@ that are already behind the current root cutoff. These rows use
 `interval_nesting.status=NOT_REQUIRED`. They never backfill a realtime trigger.
 The lane covers first-, second-, and third-class morphology. A second-class
 historical event may use a historical first-class shape as its anchor; a
-current-growth second-class event still requires a persisted realtime
-first-class anchor before interval-nesting promotion.
+current-growth second-class event requires either a persisted realtime
+first-class anchor or a validated prior-prefix causal L0-turn anchor. The latter
+is an engineering-only path and must expose
+`anchor_kind=causal_l0_trend_turn_evidence`,
+`schema_version=chan_bsp_realtime_l0_trend_turn_anchor_v1`,
+`claims_lower_level_first_class=false`, and
+`second_class_path=small_level_to_large_level_engineering_anchor`; its event
+also contains `anchor_reference` and `evidence_semantics`, and it cannot be
+backfilled into a live signal or first-class ledger. The observer reads only the
+incoming/prior causal ledger; a candidate generated at the current cutoff is
+appended after event detection and cannot feed that same prefix. If the official
+L0 movement core is absent, the event is kept in `prewatch_tail_setups` with
+`readiness.status=WAIT_L0_MOVEMENT_CORE`; once the core exists it moves to
+`prospective_tail_setups` with the locator readiness reused. A same-level
+validated realtime first anchor wins when both paths bind one tail.
 
 `bsp_events.prewatch_tail_setups` contains revocable current tails for which
 the accepted same-level classifier has not yet produced an official L0
@@ -353,7 +367,15 @@ bundle builder never merges newly calculated current/final-snapshot
 first-class events into it.
 Each row is a `realtime_first_class_anchor_v1` envelope. Naked events,
 backfilled rows, missing signal IDs, mismatched event revisions, or unequal
-`signal_time`/`decision_cutoff_time` are rejected.
+`signal_time`/`decision_cutoff_time` are rejected. The separate
+`realtime_l0_trend_turn_anchor_ledger.json` contains only
+`realtime_l0_trend_turn_anchor_v1` envelopes; these records have no signal ID,
+`signal_time` is empty, `is_backfilled=false`, and carry structure/MACD/center/
+event revisions. Both the envelope and its nested event carry an explicit
+ACTIVE lifecycle (`state/status` on the envelope and `online_state=ACTIVE` on
+the event); stable content fingerprints and root cutoffs must agree. They are
+valid only when ACTIVE and only for the next prefix's small-to-large 2B/2S
+path. Rebinding validates symbol/level, a unique stable source fingerprint, confirmed leg direction, and continued trend qualification; unrelated global revision changes and an historical locator no longer being the current tail do not by themselves invalidate the prior anchor.
 
 `prefix_replay_report.json` records `causal_checks_run`,
 `future_function_violations`, and `restart_idempotency_verified`. A completed
@@ -419,13 +441,16 @@ These are additive outputs. Existing MT5 and stock consumers must not depend on 
 
 ## L0 to L4 side-path delivery
 
-Additive files only; these do not replace current MT5 L0/L1/L2 contracts:
+The authoritative V8 MT5 publication profile is flat and replaces the former
+sidepath filename family. Legacy/shadow readers retain their separate
+five-file compatibility profile.
 
 - `<stub>_L0_sidepath.json` through `<stub>_L4_sidepath.json`
 - `<stub>_L0_centers_sidepath.json` through `<stub>_L4_centers_sidepath.json`
-- `<stub>_L0_sidepath_mt5.json` through `<stub>_L4_sidepath_mt5.json` (MT5 segment contract)
-- `<stub>_L0_centers_sidepath_mt5.json` through `<stub>_L4_centers_sidepath_mt5.json`
-- `<stub>_mt5_sidepath_display.json` (`mt5_sidepath_display_v1`, recent-data combined display)
+- `<stub>_L0.json` through `<stub>_L4.json` (MT5 segment contract)
+- `<stub>_L0_centers.json` through `<stub>_L4_centers.json`
+- `<stub>_mt5_display.json` (`mt5_sidepath_display_v1`, recent-data combined display)
+- `<stub>_generation.json` (`sidepath_mt5_generation_v1`, commit marker)
 - `<stub>_L0_to_L4_sidepath_manifest.json`
 - `<stub>_L0_to_L4_sidepath_provenance.json`
 - `<stub>_L0_to_L4_sidepath_anomalies.json`
@@ -434,8 +459,8 @@ Additive files only; these do not replace current MT5 L0/L1/L2 contracts:
 Each level file uses `schema_version=same_level_sidepath_segments_v1` and contains a SHA-256 revision.
 The manifest uses `schema_version=same_level_l0_to_l4_sidepath_manifest_v1`. Its quality gate must be
 checked before promotion: `promotable_to_main_flow=false` whenever any recursive level still has an
-unresolved fallback audit failure. Writes are atomic and filenames are deliberately isolated by the
-`_sidepath` suffix.
+unresolved fallback audit failure. Writes are atomic. The local audit files
+keep the `_sidepath` suffix, but they are not a second MT5 authority.
 
 Official centers are materialized only for L0-L3. A formal center is rescanned
 inside exactly one final parent segment (L0→L1, L1→L2, L2→L3, L3→L4); it never

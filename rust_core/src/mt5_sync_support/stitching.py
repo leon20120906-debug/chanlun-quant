@@ -91,7 +91,7 @@ def canonicalize_sidepath_root_l0_indices(
     return output
 
 def _stitch_segments(previous_segments: Sequence[dict], new_segments: Sequence[dict], replace_start_dt: datetime) -> list[dict]:
-    """Ver5-style stitch: replace by recomputed tail, preserve a bridge if needed."""
+    """Compatibility stitch: replace by recomputed tail, preserve a bridge if needed."""
     if not new_segments:
         return [dict(item) for item in previous_segments]
 

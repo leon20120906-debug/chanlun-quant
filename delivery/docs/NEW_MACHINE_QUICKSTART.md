@@ -17,7 +17,7 @@
 
 进入：
 
-`chan.py_ver4`
+`chan.py_ver8`
 
 ---
 
@@ -30,7 +30,7 @@ setup_new_machine.cmd
 完成后会得到：
 
 - `.venv`
-- `config\mt5_sync.local.json`
+- `rust_core\config\mt5_sync.local.json`（权威配置，已存在时不覆盖）
 - MT5 指标已复制到 `Indicators\Free Indicators`
 
 ---
@@ -53,7 +53,7 @@ run_mt5_sync_once.bat --symbols XAUUSD
 
 - `XAUUSD_KL_TYPE_K_1M_L0.json`
 - `XAUUSD_KL_TYPE_K_1M_L1.json`
-- `XAUUSD_KL_TYPE_K_1M_L2.json`
+- `XAUUSD_KL_TYPE_K_1M_L2.json`、`XAUUSD_KL_TYPE_K_1M_L3.json`、`XAUUSD_KL_TYPE_K_1M_L4.json`
 
 ---
 
@@ -61,7 +61,7 @@ run_mt5_sync_once.bat --symbols XAUUSD
 
 打开 MT5 图表，加载：
 
-- `DrawChanLinesv1.ex5`
+- `DrawChanSidepathL0L4.ex5`、`DrawChanSidepathCentersL0L4.ex5`（`DrawChanLinesv1` 仅兼容）
 
 即可读取刚生成的 JSON 画线。
 
@@ -76,7 +76,7 @@ run_mt5_sync_half_hourly.bat --symbols XAUUSD
 停止：
 
 ```bat
-stop_mt5_sync_half_hourly.bat
+在运行窗口按 `Ctrl+C` 停止前台 half-hourly runner（没有独立的 stop 脚本）。
 ```
 
 ---
@@ -85,7 +85,7 @@ stop_mt5_sync_half_hourly.bat
 
 手工编辑：
 
-`config\mt5_sync.local.json`
+`rust_core\config\mt5_sync.local.json`
 
 把：
 

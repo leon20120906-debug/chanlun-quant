@@ -13,8 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+RUST_SRC = ROOT.parent / "rust_core" / "src"
+if str(RUST_SRC) not in sys.path:
+    sys.path.insert(0, str(RUST_SRC))
 
-from chan_recursive_engine.cli.mt5_periodic_sync import build_symbol_level_stub, resolve_mt5_files_dir  # noqa:E402
+from mt5_sync_support.io import resolve_mt5_files_dir  # noqa:E402
+from mt5_sync_support.naming import build_symbol_level_stub  # noqa:E402
 
 
 def _load_config(path: Path) -> dict[str, Any]:

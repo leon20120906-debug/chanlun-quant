@@ -9,13 +9,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
-MQL_DIR = ROOT / "mql"
-SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+ROOT = Path(__file__).resolve().parents[2]
+DELIVERY_ROOT = ROOT / "delivery"
+MQL_DIR = DELIVERY_ROOT / "mql"
+SRC = DELIVERY_ROOT / "src"
+RUST_SRC = ROOT / "rust_core" / "src"
+for _source in (SRC, RUST_SRC):
+    if str(_source) not in sys.path:
+        sys.path.insert(0, str(_source))
 
-from chan_recursive_engine.cli.mt5_periodic_sync import resolve_mt5_files_dir  # noqa:E402
+from mt5_sync_support.io import resolve_mt5_files_dir  # noqa:E402
 
 
 def _load_config(path: Path) -> dict[str, Any]:
@@ -99,7 +102,11 @@ def compile_with_metaeditor(*, metaeditor: Path, mq5_path: Path, log_path: Path)
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Install ChanAutoTraderEA into the configured MT5 Experts directory.")
-    parser.add_argument("--config", type=Path, default=ROOT / "config" / "mt5_sync.local.json")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=ROOT / "rust_core" / "config" / "mt5_sync.local.json",
+    )
     parser.add_argument("--mt5-files-dir", type=str, default="", help="override config mt5_files_dir")
     parser.add_argument("--experts-subdir", type=str, default="Chan")
     parser.add_argument("--no-copy-ex5", action="store_true")

@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "OpenAI Codex" }]
 dependencies = [
-  "MetaTrader5>=5.0",
+  "MetaTrader5>=5.0; sys_platform == 'win32'",
   "pandas>=2.0",
   "yfinance>=0.2",
   "baostock>=0.8",

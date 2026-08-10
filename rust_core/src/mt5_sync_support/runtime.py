@@ -57,10 +57,8 @@ def run_cache_filter(
         return json.load(f)
 
 def run_python_l1l2(segments: list[dict], symbol: str, base_level: str, max_depth: int) -> dict:
-    from chan_recursive_engine.pipeline.alternating_group_flow import (
-        run_alternating_group_flow_from_l0_segments,
-    )
-    return run_alternating_group_flow_from_l0_segments(
+    from chan_recursive_engine.production_api import run_legacy_l1_l2_flow
+    return run_legacy_l1_l2_flow(
         source_segments=cast(list[Mapping[str, Any]], [dict(item) for item in segments]),
         ab_min_run_len=1,
         ab_confirm_opposite_len=1,

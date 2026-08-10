@@ -19,6 +19,11 @@ jobs:
           python -m pip install -r requirements.txt
       - name: verify_clone
         run: python scripts/verify_clone.py
+      - name: architecture contracts
+        run: |
+          python -m pytest -q `
+            delivery/tests/test_production_api.py `
+            tests/test_ver8_repository_contract.py
       - name: offline pytest subset
         run: |
           python -m pytest -q `

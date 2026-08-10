@@ -1,4 +1,8 @@
-"""Sync code changes from chan.py_ver7 into chan.py_ver8 layout.
+"""MAINTENANCE/ARCHIVE TOOL — never part of the V8 production path.
+
+This one-way migration helper is retained only for an explicitly supervised
+historical recovery.  Normal setup, path discovery and production runners
+must never import or execute it.
 
 Preserves ver8 path conventions:
   - delivery/  (not ver5_delivery_layer/...)
@@ -7,6 +11,8 @@ Preserves ver8 path conventions:
   - higher_level.py delivery-aware root resolution
 """
 from __future__ import annotations
+
+MAINTENANCE_ONLY = True
 
 import hashlib
 import re

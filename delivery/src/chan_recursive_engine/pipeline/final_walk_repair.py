@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
-from .final_walk_audit import audit_final_same_level_walks
+from .final_walk_audit import (
+    audit_final_same_level_walks,
+    classify_final_walk_issue_severity,
+)
 from .l0_movement_classifier import (
     _block_to_final_unit,
     _candidate_favorable_move,
@@ -1122,6 +1125,11 @@ def repair_final_same_level_walks(
             {"endpoint_not_at_required_extremes", "net_direction_mismatch"}
         )
         and bool(row.get("issue_types"))
+        and classify_final_walk_issue_severity(
+            row,
+            input_segment_count=len(segments),
+        )
+        == "severe"
     ]
     for target_start, target_end in sorted(endpoint_fail_ranges, reverse=True):
         pos = next(
@@ -1386,8 +1394,15 @@ def repair_final_same_level_walks(
         return sum(
             bool(
                 STRUCTURAL_ISSUES.intersection(row.get("issue_types") or [])
-                or set(row.get("issue_types") or []).intersection(
-                    {"endpoint_not_at_required_extremes", "net_direction_mismatch"}
+                or (
+                    set(row.get("issue_types") or []).intersection(
+                        {"endpoint_not_at_required_extremes", "net_direction_mismatch"}
+                    )
+                    and classify_final_walk_issue_severity(
+                        row,
+                        input_segment_count=segment_count,
+                    )
+                    == "severe"
                 )
             )
             and int(row.get("start_seg_idx", -1)) > 1

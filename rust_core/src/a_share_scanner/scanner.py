@@ -28,13 +28,9 @@ from chan_recursive_engine.io.data_sources import (
     TdxProviderDataError,
     TdxTransportError,
 )
-from chan_recursive_engine.pipeline.official_same_level_delivery import (
+from chan_recursive_engine.production_api import (
+    build_official_sidepath_snapshot as build_l0_to_l4_delivery,
     prepare_official_same_level_bundle,
-)
-from chan_recursive_engine.pipeline.same_level_delivery import (
-    build_l0_to_l4_delivery,
-)
-from chan_recursive_engine.pipeline.same_level_sidepath_contracts import (
     validate_l0_to_l4_sidepath_bundle,
 )
 from mt5_sync_support.closed_bars import period_delta

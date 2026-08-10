@@ -1,11 +1,11 @@
-# chan.py_ver4
+# chan.py_ver8 delivery
 
 这是当前可直接交付的新机器定稿版。目标是：
 
 - 在新电脑上完成环境初始化
 - 从 MT5 获取 1 分钟数据
-- 跑通 L0 → L1 → L2 全流程
-- 直接生成 MT5 可读的 `L0/L1/L2` JSON
+- 跑通 Rust L0 → Python L1→L4 正式 sidepath 全流程
+- 直接生成 MT5 可读的 L0→L4、各层 centers、display/generation JSON（sidepath profile）
 - 可选把 `DrawChanSegments` / `DrawChanCenters` 指标复制到 MT5 指标目录
 
 ---
@@ -31,7 +31,7 @@
 
 ### 2. 一键初始化
 
-在项目根目录执行：
+在仓库根目录执行（delivery 入口只做兼容委托）：
 
 ```bat
 setup_new_machine.cmd
@@ -42,7 +42,7 @@ setup_new_machine.cmd
 - 创建 `.venv`
 - 安装项目依赖
 - 自动识别 `MQL5\Files`
-- 生成 `config\mt5_sync.local.json`
+- 只生成权威 `rust_core\config\mt5_sync.local.json`（已存在时不覆盖）
 - 默认把 `DrawChanSegments` / `DrawChanCenters` / `DrawChanSignals` / `ChanMt5Common.mqh` 复制到 MT5 的 `Indicators\Free Indicators`
 
 ### 3. 单次生成 JSON
@@ -60,7 +60,7 @@ run_mt5_sync_half_hourly.bat --symbols XAUUSD
 停止常驻：
 
 ```bat
-stop_mt5_sync_half_hourly.bat
+在运行窗口按 `Ctrl+C` 停止前台 half-hourly runner（没有独立的 stop 脚本）。
 ```
 
 ---
@@ -76,14 +76,10 @@ stop_mt5_sync_half_hourly.bat
 
 关键文件：
 
-- `*_L0.json`
-- `*_L1.json`
-- `*_L2.json`
-- `*_L0_full.json`
-- `*_L1_full.json`
-- `*_combined.json`
-- `*_combined_full.json`
-- `*_sync_manifest.json`
+- `*_L0.json` … `*_L4.json`
+- `*_L0_centers.json` … `*_L4_centers.json`
+- `*_mt5_display.json`
+- `*_generation.json`
 
 ---
 
@@ -167,7 +163,7 @@ level0 = compute_level0_from_front_half_snapshot(
 
 ## 备注
 
-- 当前 MT5 增量同步已经内置连续性修复：
-  - 如果 stitched `L0/L1/L2` 中任意一层出现断口
+- 当前 V8 MT5 增量同步已经内置连续性修复：
+  - 如果 stitched sidepath 的 L0→L4 中任意一层出现断口
   - 会自动回退到 `full rebuild`
   - 避免把带断口的 JSON 继续写给 MT5

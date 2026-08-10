@@ -26,6 +26,12 @@ def append_realtime_first_class_anchor(
             "bsp_code": str(event.get("bsp_code") or ""),
             "side": str(event.get("side") or ""),
             "target_level": str(event.get("target_level") or ""),
+            "state": "ACTIVE",
+            "status": "ACTIVE",
+            "scope": deepcopy(dict(event.get("scope") or {
+                "symbol": event.get("symbol") or "",
+                "base_level": event.get("base_level") or "",
+            })),
             "anchor_time": str(signal.get("anchor_time") or ""),
             "first_seen_time": str(signal.get("first_seen_time") or ""),
             "evidence_complete_time": str(signal.get("evidence_complete_time") or ""),

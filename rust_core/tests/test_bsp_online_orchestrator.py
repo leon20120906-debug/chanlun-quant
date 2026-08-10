@@ -903,6 +903,89 @@ def test_rule_upgrade_cancels_old_setup_and_forces_warmup_without_backfill_emiss
     )
 
 
+def test_loading_v9_state_forces_v10_warmup_even_when_pending_flag_is_false(
+    tmp_path: Path,
+) -> None:
+    from chan_bsp.events import BSP_RULES_REVISION
+    from chan_bsp.online.orchestrator import OnlineBspOrchestrator
+
+    old_revision = "chan-l1-bsp-history-all-families-current-nesting-l0-movement-v9"
+    state_path = tmp_path / "v9-state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "chan_bsp_online_state_v1",
+                "scope": {"symbol": "XAUUSD", "base_level": "1M"},
+                "last_clock": {"rules_revision": old_revision},
+                "setups": {},
+                "signal_journal": [],
+                "outbox": [],
+                "emitted_signal_ids": [],
+                "historical_annotations": [],
+                "realtime_first_class_anchor_ledger": [],
+                "realtime_l0_trend_turn_anchor_ledger": [],
+                "pending_rules_upgrade": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    observer = OnlineBspOrchestrator(
+        symbol="XAUUSD", base_level="1M", state_path=state_path
+    )
+    assert observer._state["pending_rules_upgrade"] is True
+    assert BSP_RULES_REVISION.endswith("-v10")
+
+
+def test_warmup_records_l0_turn_candidate_for_next_prefix_only() -> None:
+    from test_bsp_original_style_first_second import _causal_anchor
+    from test_second_class_bsp_events import _production_l1_fixture
+
+    from chan_bsp.events import BSP_RULES_REVISION
+    from chan_bsp.online.orchestrator import OnlineBspOrchestrator
+
+    levels, _ = _production_l1_fixture("buy")
+    candidate = _causal_anchor(levels, as_of_root=2)["event"]
+    bundle = {
+        "schema_version": "chan_bsp_events_v1",
+        "status": "ok",
+        "official_engine": "sidepath_same_level",
+        "input_validation": {"passed": True},
+        "symbol": "XAUUSD",
+        "base_level": "1M",
+        "snapshot_revision": "sha256:snap",
+        "as_of_root_l0_idx": 2,
+        "events": [],
+        "realtime_l0_trend_turn_anchor_candidates": [candidate],
+    }
+    clock = _clock(1, 4, rules_revision=BSP_RULES_REVISION)
+    clock["snapshot_revision"] = "sha256:snap"
+    observer = OnlineBspOrchestrator(symbol="XAUUSD", base_level="1M")
+
+    warmup = observer.observe(event_bundle=bundle, clock=clock, warmup=True)
+
+    assert warmup["outbox"] == []
+    assert [
+        row["event_id"]
+        for row in warmup["realtime_l0_trend_turn_anchor_ledger"]
+    ] == [candidate["event_id"]]
+
+    next_bundle = dict(bundle)
+    next_bundle.update(
+        {
+            "snapshot_revision": "sha256:snap-next",
+            "as_of_root_l0_idx": 3,
+            "realtime_l0_trend_turn_anchor_candidates": [],
+        }
+    )
+    next_clock = _clock(2, 5, rules_revision=BSP_RULES_REVISION)
+    next_clock["snapshot_revision"] = "sha256:snap-next"
+    later = observer.observe(event_bundle=next_bundle, clock=next_clock)
+    assert [
+        row["event_id"]
+        for row in later["realtime_l0_trend_turn_anchor_ledger"]
+    ] == [candidate["event_id"]]
+
+
 def test_rule_upgrade_can_seed_only_current_unfinished_new_rule_setup_then_emit_later(
     tmp_path: Path,
 ) -> None:

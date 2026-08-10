@@ -20,7 +20,10 @@ def test_sidepath_delivery_contract_is_complete_versioned_and_atomic(tmp_path: P
     assert bundle["schema_version"] == "same_level_l0_to_l4_sidepath_bundle_v1"
     assert bundle["manifest"]["algorithm_revision"].startswith("sha256:")
     assert set(bundle["levels"]) == {"L0", "L1", "L2", "L3", "L4"}
-    assert [bundle["levels"][level]["segment_count"] for level in ("L0", "L1", "L2", "L3", "L4")] == [500, 99, 18, 4, 0]
+    # Explicitly unconfirmed terminal atoms remain in the diagnostic watch
+    # lane, never as formal recursive/publication input.
+    assert [bundle["levels"][level]["segment_count"] for level in ("L0", "L1", "L2", "L3", "L4")] == [500, 97, 16, 0, 0]
+    assert [len(bundle["watch_segments_by_level"].get(level, [])) for level in ("L0", "L1", "L2", "L3", "L4")] == [500, 98, 17, 1, 0]
     assert all(value["revision"].startswith("sha256:") for value in bundle["levels"].values())
     assert all(float(row["timings_ms"]["total"]) >= 0 for row in bundle["manifest"]["level_runs"])
     assert any(row["source_is_ggdd_single_segment_turn"] for row in bundle["provenance"] if row["level"] == "L1")
@@ -40,6 +43,7 @@ def test_sidepath_delivery_contract_is_complete_versioned_and_atomic(tmp_path: P
     assert manifest["quality_gate"]["main_flow_result_comparison_used_as_gate"] is False
     assert manifest["supported_levels"] == ["L0", "L1", "L2", "L3", "L4"]
     l1_mt5 = json.loads(Path(paths["L1_mt5"]).read_text(encoding="utf-8"))
+    assert all(row.get("is_sure") is not False for row in l1_mt5["segments"])
     assert set(l1_mt5["segments"][0]) == {"name", "t1", "p1", "t2", "p2", "color", "is_sure"}
     combined_mt5 = json.loads(Path(paths["mt5_display"]).read_text(encoding="utf-8"))
     assert combined_mt5["schema_version"] == "mt5_sidepath_display_v1"
