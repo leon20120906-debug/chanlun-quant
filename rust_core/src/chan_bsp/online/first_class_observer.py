@@ -4,10 +4,13 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from ..events import BSP_RULES_REVISION, bsp_event_revision, source_fingerprint
+from ..outer_intervals import center_range_violations
 from ..first_class import (
     _center_relation,
     _center_source_roots,
     _confirmed_center_members,
+    _confirmed,
+    _contiguous_legs,
     _idx,
     _parent_scope,
     _rows,
@@ -64,6 +67,10 @@ def observe_prospective_first_class_setups(
     for parent_key, group in by_parent.items():
         if len(group) < 2:
             continue
+        if center_range_violations(group, l1_by_idx):
+            # A prospective terminal leg cannot revive a parent whose
+            # authoritative center members already overlap or touch in DD/GG.
+            continue
         previous_center, current_center = group[-2:]
         scope_binding = str(scopes[parent_key].get("binding") or "")
         previous_lifecycle = str(
@@ -93,13 +100,30 @@ def observe_prospective_first_class_setups(
         current_members = _confirmed_center_members(current_center, l1_by_idx)
         if not previous_members or not current_members:
             continue
-        previous_end = l1_by_idx.get(int(previous_center.get("end_seg_idx") or -1))
+        try:
+            current_core_start_idx = int(current_center.get("core_start_seg_idx"))
+        except (TypeError, ValueError):
+            continue
+        current_core_position = next(
+            (
+                position
+                for position, row in enumerate(l1)
+                if _idx(row) == current_core_start_idx
+            ),
+            None,
+        )
+        if current_core_position is None or current_core_position <= 0:
+            continue
+        reference_leg = l1[current_core_position - 1]
+        current_first = l1_by_idx.get(current_core_start_idx)
         current_end = l1_by_idx.get(int(current_center.get("end_seg_idx") or -1))
         if (
-            previous_end is None
+            current_first is None
             or current_end is None
-            or _direction(previous_end) != trend
+            or not _confirmed(reference_leg)
+            or _direction(reference_leg) != trend
             or _direction(current_end) == trend
+            or not _contiguous_legs(reference_leg, current_first)
         ):
             continue
         tail_roots = list(tail.get("root_l0_segment_indices") or [])
@@ -113,9 +137,9 @@ def observe_prospective_first_class_setups(
         ):
             continue
         previous_extreme = (
-            max(float(previous_end.get("p1") or 0.0), float(previous_end.get("p2") or 0.0))
+            max(float(reference_leg.get("p1") or 0.0), float(reference_leg.get("p2") or 0.0))
             if trend == "up"
-            else min(float(previous_end.get("p1") or 0.0), float(previous_end.get("p2") or 0.0))
+            else min(float(reference_leg.get("p1") or 0.0), float(reference_leg.get("p2") or 0.0))
         )
         current_extreme = float(tail.get("high") if trend == "up" else tail.get("low"))
         if not (

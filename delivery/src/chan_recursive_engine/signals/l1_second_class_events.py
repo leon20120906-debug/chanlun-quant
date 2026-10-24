@@ -63,7 +63,12 @@ def _second_class_event_from_anchor(
         if segment_net_direction(pullback) != "down" or confirm is None or segment_net_direction(confirm) != "up":
             return None
         pullback_low, event_segment, endpoint = _leg_price_extreme([pullback], direction="down")
-        if pullback_low <= float(anchor_event.event_price):
+        anchor_extreme = float(
+            dict(anchor_event.divergence_evidence or {}).get(
+                "current_leg_price_extreme", anchor_event.event_price
+            )
+        )
+        if pullback_low <= anchor_extreme:
             return None
         evidence = {
             "anchor_event_idx": int(anchor_event.event_idx),
@@ -78,6 +83,7 @@ def _second_class_event_from_anchor(
             "pullback_segment_name": str(event_segment.get("name") or ""),
             "confirm_segment_name": str(confirm.get("name") or ""),
             "pullback_low": round(float(pullback_low), 8),
+            "anchor_qualification_extreme": round(anchor_extreme, 8),
             "higher_low": True,
             "first_leave_first_pullback_only": True,
         }
@@ -102,7 +108,7 @@ def _second_class_event_from_anchor(
             segment_name=str(event_segment.get("name") or ""),
             endpoint=endpoint,
             event_time=str((event_segment.get("t1") if endpoint == "p1" else event_segment.get("t2")) or ""),
-            event_price=pullback_low,
+            event_price=float(event_segment.get(endpoint) or 0.0),
             reference_center_idx=anchor_event.reference_center_idx,
             center_core_low=anchor_event.center_core_low,
             center_core_high=anchor_event.center_core_high,
@@ -123,7 +129,12 @@ def _second_class_event_from_anchor(
         if segment_net_direction(rebound) != "up" or confirm is None or segment_net_direction(confirm) != "down":
             return None
         rebound_high, event_segment, endpoint = _leg_price_extreme([rebound], direction="up")
-        if rebound_high >= float(anchor_event.event_price):
+        anchor_extreme = float(
+            dict(anchor_event.divergence_evidence or {}).get(
+                "current_leg_price_extreme", anchor_event.event_price
+            )
+        )
+        if rebound_high >= anchor_extreme:
             return None
         evidence = {
             "anchor_event_idx": int(anchor_event.event_idx),
@@ -138,6 +149,7 @@ def _second_class_event_from_anchor(
             "rebound_segment_name": str(event_segment.get("name") or ""),
             "confirm_segment_name": str(confirm.get("name") or ""),
             "rebound_high": round(float(rebound_high), 8),
+            "anchor_qualification_extreme": round(anchor_extreme, 8),
             "lower_high": True,
             "first_leave_first_rebound_only": True,
         }
@@ -162,7 +174,7 @@ def _second_class_event_from_anchor(
             segment_name=str(event_segment.get("name") or ""),
             endpoint=endpoint,
             event_time=str((event_segment.get("t1") if endpoint == "p1" else event_segment.get("t2")) or ""),
-            event_price=rebound_high,
+            event_price=float(event_segment.get(endpoint) or 0.0),
             reference_center_idx=anchor_event.reference_center_idx,
             center_core_low=anchor_event.center_core_low,
             center_core_high=anchor_event.center_core_high,

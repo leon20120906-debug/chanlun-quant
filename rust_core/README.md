@@ -1,79 +1,19 @@
-# chan-core
+# Rust L0 引擎与 Python 运行适配器
 
-chan.py的rust版
+本目录属于 ver9/V51 完整工程。Python 权威递归规则在 `../delivery/src`；MT5 和 A 股适配器在 `src/`。完整运行步骤见 [工程 README](../README.md)。
 
-## 快速开始
+## 构建正式命令行工具
 
-```bash
-# 构建
-cargo build --release
+在工程根目录执行（需要 Rust 1.85+，Windows 使用 MSVC 与 C++ Build Tools）：
 
-# 运行测试
-cargo test
-
-# 示例
-cargo run --example getting_started
-cargo run --example multi_chan
-cargo run --example multi_chan_perf --release
+```powershell
+cargo build --manifest-path rust_core/Cargo.toml -p chan-core-tools --bins --release --locked --target-dir rust_core/target
 ```
 
-## 快速示例
+产物为 `rust_core/target/release/seg_runner.exe` 和 `cache_filter.exe`；保留 Cargo.lock，不能靠复制旧电脑 target 目录完成安装。Linux/macOS 可以编译命令行并做离线分析，MT5 Python 同步面向 Windows。
 
-```rust
-use chan_core::prelude::*;
-use chrono::TimeZone;
+`crates/chan-core` 是底层 Rust 引擎，`crates/chan-tools` 是正式命令行工具，`crates/chan-py` 是可选 PyO3 桥接，不是 MT5 正式启动前置条件。可在已激活虚拟环境中 `pip install maturin` 后使用 `maturin develop --release --manifest-path rust_core/crates/chan-py/Cargo.toml` 构建桥接。
 
-fn main() -> anyhow::Result<()> {
-    // 单周期引擎
-    let mut engine = ChanEngine::new(ChanConfig::default());
-    let dt = chrono::Utc.with_ymd_and_hms(2024, 10, 1, 9, 30, 0).unwrap();
-    let bar = BarData::new(dt, 1.0, 1.1, 0.9, 1.05, 0.0);
-    engine.push_bar(CFreq::parse("1m")?, &bar)?;
-    println!("KLU: {}", engine.context().kline_units_len());
+`config/mt5_sync.18.json` 使用 AUTO 发现终端，支持 `MT5_FILES_DIR` 显式覆盖；多终端应明确选定目标。`run_once.cmd`/`run_half_hourly.cmd` 继续委托根目录当前正式启动器。安装与离线自检不启动同步。
 
-    // 多周期引擎
-    let freqs = CFreq::from_str_list("1m,5m,15m")?;
-    let mut multi = CMultiChan::builder(freqs[0])
-        .with_shared_config(freqs.iter().copied(), ChanConfig::default())
-        .build()?;
-    multi.push_bar(&bar)?;
-    for view in multi.iter_views() {
-        println!("{} -> KLU: {}", view.freq(), view.context().kline_units_len());
-    }
-    Ok(())
-}
-```
-
-## 核心能力
-
-| 层级 | 描述 |
-|------|------|
-| K 线处理 | 合并 K 线(包含), 分型, 缺口处理 |
-| 笔(Bi) | Normal / Fx 算法, 虚笔逐步计算 |
-| 线段(Seg) | 缠论特征序列 / 1+1 / Break 算法 |
-| 中枢(ZS) | 笔中枢 / 段中枢, 延伸与合并 |
-| 买卖点(BSP) | 1/2/3 类买卖点, 笔级 + 段级 |
-| 多周期 | 单周期驱动多父级, 自动对齐与快照 |
-| 持久化 | 全状态快照, 时间线回放, 断点续算 |
-
-## 数据格式
-
-CSV 样例数据位于 `test_data/klu_1m.csv`，列约定:
-
-```
-time,open,high,low,close,idx
-```
-
-时间格式 `YYYY-MM-DD HH:MM:SS`。
-
-## 环境
-
-- Rust 1.85+ (edition 2024)
-- Apache 2.0 许可
-
-## 文档
-
-- [API 指南](docs/API_GUIDE.md) — 公开 API 参考
-- [架构与数据模型](docs/ARCHITECTURE.md) — 内部架构与数据流
-- [配置指南](docs/CONFIGURATION_GUIDE.md) — 配置系统
-- [开发者指南](docs/DEVELOPER_GUIDE.md) — 贡献与调试
+许可证见 LICENSE-APACHE；上游说明见工程 ACKNOWLEDGMENTS.md。

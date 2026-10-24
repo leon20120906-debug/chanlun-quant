@@ -56,7 +56,7 @@ def _downtrend_fixture():
     l0[20].update({"dir": "DOWN", "direction": "down"})
     centers = [
         {"center_id": 1, "parent_trend_id": 5, "parent_direction": "down", "zd": 110.0, "zg": 115.0, "start_seg_idx": 1, "end_seg_idx": 3, "core_start_seg_idx": 1, "core_segment_indices": [1, 2, 3], "segment_indices": [1, 2, 3], "leave_seg_idx": 4},
-        {"center_id": 2, "parent_trend_id": 5, "parent_direction": "down", "zd": 90.0, "zg": 100.0, "start_seg_idx": 4, "end_seg_idx": 7, "core_start_seg_idx": 4, "core_segment_indices": [4, 5, 6], "segment_indices": [4, 5, 6, 7], "leave_seg_idx": 8},
+        {"center_id": 2, "parent_trend_id": 5, "parent_direction": "down", "zd": 90.0, "zg": 100.0, "start_seg_idx": 4, "end_seg_idx": 6, "core_start_seg_idx": 4, "core_segment_indices": [4, 5, 6], "segment_indices": [4, 5, 6], "leave_seg_idx": 7},
     ]
     metrics = {
         "L2": {
@@ -155,11 +155,11 @@ def test_first_class_compares_complete_connecting_leg_when_centers_are_separated
             "zd": 70.0,
             "zg": 100.0,
             "start_seg_idx": 6,
-            "end_seg_idx": 9,
+            "end_seg_idx": 8,
             "core_start_seg_idx": 6,
             "core_segment_indices": [6, 7, 8],
-            "segment_indices": [6, 7, 8, 9],
-            "leave_seg_idx": None,
+            "segment_indices": [6, 7, 8],
+            "leave_seg_idx": 9,
         }
     )
     metrics = {
@@ -363,9 +363,9 @@ def test_live_detector_only_evaluates_terminal_center_pair_per_parent_trend():
     ])
     centers["L2"].append({
         "center_id": 3, "parent_trend_id": 5, "parent_direction": "down",
-        "zd": 70.0, "zg": 80.0, "start_seg_idx": 8, "end_seg_idx": 11,
+        "zd": 70.0, "zg": 80.0, "start_seg_idx": 8, "end_seg_idx": 10,
         "core_start_seg_idx": 8, "core_segment_indices": [8, 9, 10],
-        "segment_indices": [8, 9, 10, 11], "leave_seg_idx": None,
+        "segment_indices": [8, 9, 10], "leave_seg_idx": 11,
     })
     # The old 1-2 pair is no longer the live terminal pair and must not leak
     # through merely because it had historical divergence evidence.

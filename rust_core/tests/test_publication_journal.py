@@ -15,6 +15,12 @@ for path in (SRC, VER5_SRC):
         sys.path.insert(0, str(path))
 
 
+def _win32_sharing_violation() -> PermissionError:
+    error = PermissionError("simulated Windows sharing violation")
+    setattr(error, "winerror", 32)
+    return error
+
+
 def test_post_publish_receipt_failure_rolls_back_all_rename_journals(
     tmp_path: Path,
 ) -> None:
@@ -93,6 +99,183 @@ def test_post_publish_receipt_failure_rolls_back_all_rename_journals(
     assert not list(symbol_dir.glob(f".{stub}.production_rollback.*"))
     assert not list(symbol_dir.glob(f".{stub}.journal_local.rollback.*"))
     assert not list(mt5_dir.glob(f".{stub}.journal_mt5.rollback.*"))
+
+
+def test_official_publish_retries_win32_sharing_violation_on_staged_replace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import chan_recursive_engine.pipeline.publication_transaction as transaction_module
+    from chan_recursive_engine.pipeline import official_same_level_delivery as official
+
+    destination = tmp_path / "payload.json"
+    destination.write_bytes(b"old")
+    transaction = official._begin_publish_transaction(
+        tmp_path,
+        stub="X",
+        label="win32_retry",
+        payloads={"payload": (destination.name, {"value": "new"})},
+        order=("payload",),
+    )
+    staged = Path(transaction["stage_dir"]) / destination.name
+    real_replace = transaction_module.os.replace
+    staged_calls = 0
+
+    def flaky_replace(source: Path, target: Path) -> None:
+        nonlocal staged_calls
+        if source == staged and target == destination:
+            staged_calls += 1
+            if staged_calls <= 2:
+                raise _win32_sharing_violation()
+        real_replace(source, target)
+
+    monkeypatch.setattr(transaction_module.os, "replace", flaky_replace)
+    monkeypatch.setattr(transaction_module.time, "sleep", lambda _seconds: None)
+    official._commit_publish_transaction(transaction)
+    try:
+        assert staged_calls == 3
+        assert json.loads(destination.read_text(encoding="utf-8")) == {"value": "new"}
+    finally:
+        official._finalize_publish_transaction(transaction)
+
+
+def test_official_publish_does_not_retry_non_win32_permission_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import chan_recursive_engine.pipeline.publication_transaction as transaction_module
+    from chan_recursive_engine.pipeline import official_same_level_delivery as official
+
+    destination = tmp_path / "payload.json"
+    destination.write_bytes(b"old")
+    transaction = official._begin_publish_transaction(
+        tmp_path,
+        stub="X",
+        label="non_win32",
+        payloads={"payload": (destination.name, {"value": "new"})},
+        order=("payload",),
+    )
+    staged = Path(transaction["stage_dir"]) / destination.name
+    real_replace = transaction_module.os.replace
+    staged_calls = 0
+
+    def denied_replace(source: Path, target: Path) -> None:
+        nonlocal staged_calls
+        if source == staged and target == destination:
+            staged_calls += 1
+            error = PermissionError("simulated access denied")
+            setattr(error, "winerror", 5)
+            raise error
+        real_replace(source, target)
+
+    monkeypatch.setattr(transaction_module.os, "replace", denied_replace)
+    with pytest.raises(PermissionError, match="simulated access denied"):
+        official._commit_publish_transaction(transaction)
+
+    assert staged_calls == 1
+    assert destination.read_bytes() == b"old"
+
+
+def test_win32_retry_exhaustion_restores_old_file_and_retains_recovery_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import chan_recursive_engine.pipeline.publication_transaction as transaction_module
+    from mt5_sync_support.sidepath_transaction import SidepathPublicationTransaction
+
+    destination = tmp_path / "payload.json"
+    destination.write_bytes(b"old")
+    source = tmp_path / "source.json"
+    source.write_bytes(b"new")
+    tx = SidepathPublicationTransaction(tmp_path, stub="X", label="win32_exhausted")
+    staged = tx.stage_file(source, destination)
+    real_replace = transaction_module.os.replace
+    staged_calls = 0
+
+    def always_locked(source: Path, target: Path) -> None:
+        nonlocal staged_calls
+        if source == staged and target == destination:
+            staged_calls += 1
+            raise _win32_sharing_violation()
+        real_replace(source, target)
+
+    monkeypatch.setattr(transaction_module.time, "sleep", lambda _seconds: None)
+    with pytest.raises(PermissionError, match="simulated Windows sharing violation"):
+        tx.commit([(staged, destination)], replace_staged_file=always_locked)
+
+    try:
+        assert staged_calls == transaction_module.WIN32_RENAME_RETRIES
+        assert destination.read_bytes() == b"old"
+        assert tx.recovery_required is True
+        assert tx.rollback_dir.exists()
+        assert (tx.rollback_dir / "transaction_journal.json").is_file()
+        assert (tx.rollback_dir / "recovery_journal.json").is_file()
+    finally:
+        tx.abort()
+
+
+def test_win32_backup_rename_waits_past_old_200ms_window(tmp_path, monkeypatch):
+    import chan_recursive_engine.pipeline.publication_transaction as module
+
+    destination = tmp_path / "payload.json"
+    destination.write_bytes(b"old")
+    tx = module.SidepathPublicationTransaction(tmp_path, stub="DE40", label="backup_lock")
+    staged = tx.stage_json(destination, {"value": "new"})
+    real_replace = module.os.replace
+    waited = 0.0
+    backup_calls = 0
+
+    def sleep(seconds):
+        nonlocal waited
+        waited += seconds
+
+    def busy_reader(source, target):
+        nonlocal backup_calls
+        if Path(source) == destination and Path(target).parent == tx.rollback_dir:
+            backup_calls += 1
+            if waited < 0.6:
+                raise _win32_sharing_violation()
+        real_replace(source, target)
+
+    monkeypatch.setattr(module.os, "replace", busy_reader)
+    monkeypatch.setattr(module.time, "sleep", sleep)
+    try:
+        tx.commit([(staged, destination)])
+        assert backup_calls > 5 and 0.6 <= waited <= 4.25
+        assert json.loads(destination.read_text(encoding="utf-8")) == {"value": "new"}
+        tx.abort()
+        assert destination.read_bytes() == b"old"
+    finally:
+        tx.abort()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="real Windows file-sharing semantics")
+def test_win32_real_reader_lock_releases_before_retry_budget(tmp_path):
+    import ctypes
+    import threading
+    from ctypes import wintypes
+    import chan_recursive_engine.pipeline.publication_transaction as module
+
+    source = tmp_path / "reader.json"
+    target = tmp_path / "backup.json"
+    source.write_bytes(b"published")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                  wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    # Share reads/writes, but not deletion, as with MT5's shared JSON reader.
+    handle = kernel.CreateFileW(str(source), 0x80000000, 0x1 | 0x2, None, 3, 0, None)
+    assert handle != wintypes.HANDLE(-1).value, ctypes.get_last_error()
+    release = threading.Timer(0.6, kernel.CloseHandle, args=(handle,))
+    release.start()
+    try:
+        module._replace_with_win32_retry(source, target)
+        assert target.read_bytes() == b"published"
+        assert not source.exists()
+    finally:
+        release.join()
 
 
 def test_state_commit_failure_rolls_back_reverse_rename_journal(
@@ -613,4 +796,3 @@ def test_blocked_barrier_same_clock_different_tombstone_rewrites_state(
         prewatch_state=second[prewatch], prewatch_state_path=prewatch,
     )
     assert noop["status"] == "blocked_barrier_noop"
-

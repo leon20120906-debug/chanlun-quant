@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from .closed_bars import parse_kline_open_time, select_proven_closed_rows
+from chan_bsp.events import BSP_RULES_REVISION
+
+from .closed_bars import parse_kline_open_time, period_delta, select_proven_closed_rows
 
 SCHEMA_VERSION = "mt5_sync_receipt_v1"
 TAIL_ROWS = 16
@@ -84,15 +86,27 @@ def _parse_time(value: Any) -> datetime | None:
         return None
 
 
-def probe_window(receipt: Mapping[str, Any], *, base_level: str) -> tuple[datetime, datetime] | None:
+def probe_window(
+    receipt: Mapping[str, Any],
+    *,
+    base_level: str,
+    end_dt_exclusive: datetime | None = None,
+) -> tuple[datetime, datetime] | None:
     latest = _parse_time(receipt.get("latest_closed_time"))
     if latest is None:
         return None
-    # A small overlap catches both append and historical tail revisions.  The
-    # probe deliberately includes one later/open row so closure proof remains
-    # the same as the production path.
-    start = latest - timedelta(minutes=TAIL_ROWS + 2)
-    end = latest + timedelta(minutes=3)
+    # Broker-normalized persisted K-line times are UTC text.  Keep that basis
+    # explicit for direct MetaTrader5 probes; the broker-client adapter below
+    # converts the same instants to its legacy local-naive boundary contract.
+    latest = latest.replace(tzinfo=timezone.utc)
+    # Check through the current fetch boundary, not a fixed interval after the
+    # old tail: a session/weekend gap can otherwise hide every subsequent bar
+    # forever.  Retain the overlapping tail for historical revision checks.
+    end = end_dt_exclusive or datetime.now(timezone.utc) + timedelta(days=1)
+    end = end.astimezone(timezone.utc)
+    if end <= latest:
+        return None
+    start = latest - period_delta(base_level) * (TAIL_ROWS + 2)
     return start, end
 
 
@@ -148,8 +162,13 @@ def build_receipt(
         )
         if key in result
     }
+    from chan_bsp.online.nesting_positioning import live_nesting_revision
+    from mt5_sync_support.fractal_bsp import fractal_signal_revision
     return {
         "schema_version": SCHEMA_VERSION,
+        "bsp_rules_revision": BSP_RULES_REVISION,
+        "live_internal_rules_revision": live_nesting_revision(),
+        "fractal_signal_revision": fractal_signal_revision(),
         "symbol": symbol,
         "base_level": base_level,
         "stub": stub,

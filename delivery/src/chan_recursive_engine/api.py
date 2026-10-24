@@ -58,64 +58,6 @@ def build_level0_segments_payload_from_klines(
     return build_level0_segments_payload(level0)
 
 
-def compute_final_level_from_klines(
-    symbol: str,
-    base_level: str,
-    klines: Iterable[KlineRecord | Mapping[str, Any]],
-    *,
-    target_depth: int = 1,
-    max_depth: int | None = None,
-    config: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    resolved_depth = max(1, int(target_depth))
-    resolved_max_depth = max(int(max_depth) if max_depth is not None else resolved_depth, resolved_depth)
-    if resolved_depth > 2:
-        raise RuntimeError(f"final level L{resolved_depth} is not supported by the MT5-style flow")
-
-    from .pipeline.alternating_group_flow import run_alternating_group_flow_from_l0_segments
-
-    level0 = compute_level0_from_klines(symbol=symbol, base_level=base_level, klines=klines, config=config)
-    source_segments = list(level0.data.to_dict()["segments"])
-    flow = run_alternating_group_flow_from_l0_segments(
-        source_segments=source_segments,
-        enable_recursive_refinement=True,
-        recursive_payload={
-            "info": {
-                "symbol": str(symbol),
-                "base_level": str(base_level).upper(),
-                "max_depth": int(resolved_max_depth),
-            }
-        },
-    )
-    if resolved_depth == 1:
-        projection = dict(flow["l1_projection"])
-        final_segments = list(projection["final_l1_segments"])
-        adjacent_gap_count = int(projection["adjacent_segment_gap_count"])
-        adjacent_gaps = list(projection["adjacent_segment_gaps"])
-        level_id = f"{str(base_level).upper()}:L1"
-        source_level_id = f"{str(base_level).upper()}:L0"
-    else:
-        projection = dict(flow["l2_projection"])
-        final_segments = list(projection["final_l2_segments"])
-        adjacent_gap_count = int(projection["adjacent_segment_gap_count"])
-        adjacent_gaps = list(projection["adjacent_segment_gaps"])
-        level_id = f"{str(base_level).upper()}:L2"
-        source_level_id = f"{str(base_level).upper()}:L1"
-    return {
-        "level_id": level_id,
-        "depth": int(resolved_depth),
-        "source_level_id": source_level_id,
-        "workflow_path_used": "mt5_alternating_group_flow",
-        "segment_count": len(final_segments),
-        "segments": final_segments,
-        "segment_annotations": [],
-        "adjacent_segment_gap_count": adjacent_gap_count,
-        "adjacent_segment_gaps": adjacent_gaps,
-        "continuity_check_passed": bool(adjacent_gap_count == 0),
-        "extreme_joint_rule": "projected_group_extremes",
-    }
-
-
 def build_official_l0_to_l4_from_segments(
     segments: Iterable[Mapping[str, Any]],
     *,
@@ -124,12 +66,7 @@ def build_official_l0_to_l4_from_segments(
     previous_state: Mapping[str, Any] | None = None,
     force_full: bool = False,
 ) -> dict[str, Any]:
-    """Stable authoritative L0-to-L4 entry for production callers.
-
-    ``compute_final_level_from_klines`` above intentionally remains the
-    historical L1/L2 API.  This explicitly named entry avoids silently
-    changing that legacy contract while exposing the V8 side-path outcome.
-    """
+    """Stable authoritative L0-to-L4 entry for production callers."""
 
     from .production_api import build_authoritative_sidepath_outcome
 

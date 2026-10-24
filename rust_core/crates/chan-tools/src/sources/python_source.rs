@@ -9,6 +9,7 @@
 //                         "low": row.Low, "close": row.Close, "volume": row.Volume}))
 //       sys.stdout.flush()
 use super::{DataSource, JsonSource};
+use anyhow::Context;
 
 pub struct PythonSource {
     script: String,       // Python 脚本内容或路径
@@ -60,12 +61,15 @@ impl super::DataSource for PythonSource {
         cmd.env("PYTHONIOENCODING", "utf-8");
         cmd.env("PYTHONUNBUFFERED", "1");
 
-        let child = cmd
+        let mut child = cmd
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
             .spawn()?;
 
-        let stdout = child.stdout.ok_or_else(|| anyhow::anyhow!("无法获取 Python 进程 stdout"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("无法获取 Python 进程 stdout"))?;
 
         let label = if self.is_file {
             format!("python:{}", self.script)
@@ -74,7 +78,56 @@ impl super::DataSource for PythonSource {
         };
 
         let mut source = JsonSource::from_reader(stdout, &label);
-        let records = source.read_all()?;
+        let records_result = source.read_all();
+        drop(source);
+        let records = match records_result {
+            Ok(records) => records,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        let status = child
+            .wait()
+            .with_context(|| format!("等待 {} 退出失败", label))?;
+        if !status.success() {
+            anyhow::bail!("{} 异常退出: {}", label, status);
+        }
         Ok(records)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DataSource, PythonSource};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn invalid_output_kills_sleeping_provider_before_returning_parse_error() {
+        let code = r#"import time
+print("not-json", flush=True)
+time.sleep(3)
+"#;
+        let mut source = PythonSource::from_inline(code, Vec::new());
+        let started = Instant::now();
+        let error = source
+            .read_all()
+            .expect_err("非法 JSON 必须立即失败并终止仍在运行的提供器");
+        assert!(error.to_string().contains("expected ident"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn partial_output_from_failed_provider_is_rejected() {
+        let code = r#"import json
+print(json.dumps({"time":"2026-10-01 09:30:00","open":1.0,"high":2.0,"low":0.5,"close":1.5,"volume":1.0}))
+raise SystemExit(7)
+"#;
+        let mut source = PythonSource::from_inline(code, Vec::new());
+        let error = source
+            .read_all()
+            .expect_err("非零退出的数据提供器不得返回部分成功结果");
+        assert!(error.to_string().contains("异常退出"));
     }
 }

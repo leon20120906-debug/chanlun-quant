@@ -5,6 +5,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
@@ -18,18 +20,19 @@ def test_output_profiles_are_single_source_of_truth() -> None:
     assert len(sidepath) == 12
     assert sidepath[:4] == ("X_L0.json", "X_L0_centers.json", "X_L1.json", "X_L1_centers.json")
     assert sidepath[-2:] == ("X_mt5_display.json", "X_generation.json")
-    assert len(expected_mt5_output_files("legacy", stub="X")) == 5
-    assert len(expected_mt5_output_files("shadow", stub="X")) == 5
+    for retired in ("legacy", "shadow"):
+        with pytest.raises(ValueError, match="authoritative sidepath"):
+            expected_mt5_output_files(retired, stub="X")
 
 
-def test_public_facade_keeps_legacy_level_api_and_exposes_l4() -> None:
+def test_public_facade_exposes_only_authoritative_high_level_api() -> None:
     from chan_recursive_engine import build_official_l0_to_l4_from_segments
-    from chan_recursive_engine.api import compute_final_level_from_klines
+    from chan_recursive_engine import api, production_api
 
-    # The legacy function remains explicitly L1/L2; the new authoritative
-    # entry is separately named and can be imported without pipeline knowledge.
-    assert callable(compute_final_level_from_klines)
     assert callable(build_official_l0_to_l4_from_segments)
+    assert callable(api.compute_level0_from_klines)
+    assert not hasattr(api, "compute_final_level_from_klines")
+    assert not hasattr(production_api, "run_legacy_l1_l2_flow")
 
 
 def test_validated_contract_proof_detects_nested_publication_mutations() -> None:
@@ -186,3 +189,37 @@ def test_sidepath_validator_rejects_malformed_twelve_file_payloads(tmp_path: Pat
             tmp_path, ["X"], profile="sidepath"
         )
         assert errors, "malformed sidepath 12-file payload unexpectedly passed"
+
+
+def test_authoritative_production_bridge_reuses_computed_report(monkeypatch) -> None:
+    from chan_recursive_engine import production_api as api
+    from datetime import datetime, timedelta
+    prices = [100, 110, 104, 114, 108, 118, 111, 122, 115, 125]
+    start = datetime(2026, 1, 1)
+    segments = [
+        dict(idx=i + 1, name=f"seg{i + 1}", direction="up" if p2 > p1 else "down",
+             p1=p1, p2=p2, high=max(p1, p2), low=min(p1, p2), is_sure=True,
+             t1=(start + timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M:%S"),
+             t2=(start + timedelta(minutes=i+1)).strftime("%Y-%m-%d %H:%M:%S"))
+        for i, (p1, p2) in enumerate(zip(prices, prices[1:]))
+    ]
+    expected = api.build_official_sidepath_snapshot(segments, symbol="XAUUSD")
+    calls = []
+    original = api.build_l0_to_l4_delivery
+
+    def require_report(rows, **kwargs):
+        assert kwargs.get("report") is not None
+        calls.append(kwargs["report"])
+        return original(rows, **kwargs)
+
+    monkeypatch.setattr(api, "build_l0_to_l4_delivery", require_report)
+    outcome = api.build_authoritative_sidepath_outcome(
+        segments, symbol="XAUUSD", builder=api.build_official_sidepath_snapshot,
+    )
+    assert len(calls) == 1
+    assert calls[0] is outcome["report"]
+    # The authoritative wrapper adds delivery diagnostics to the manifest.
+    for key in ("levels", "centers_by_level", "watch_centers_by_level", "mt5_segments_by_level", "mt5_centers_by_level", "mt5_combined_display", "provenance", "anomalies"):
+        assert outcome["bundle"][key] == expected[key], key
+    validation = api.validate_l0_to_l4_sidepath_bundle(outcome["bundle"])
+    assert validation["passed"], validation["errors"]

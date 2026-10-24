@@ -41,7 +41,6 @@ def _base_config(tmp_path: Path, *, higher_level_engine: str) -> dict:
         "mt5_display_l1_recent_count": 0, "mt5_display_l2_recent_count": 0,
         "mt5_display_center_recent_count": 20, "mt5_display_bsp_recent_count": 5,
         "higher_level_engine": higher_level_engine,
-        "sidepath_l0_to_l4_enabled": False,
     }
 
 
@@ -63,12 +62,11 @@ def _run_main_once(module, monkeypatch, cfg: dict, *, failed: bool = False):
             }
         engine = kwargs["higher_level_engine"]
         row = {"symbol": "EURUSD", "base_level": "1M", "status": "ok", "L0": 10, "L1": 3, "L2": 1}
-        if engine in {"shadow", "sidepath"}:
-            row.update(
-                higher_level_engine=engine,
-                high_level_engine_status="complete" if engine == "shadow" else "published",
-                authoritative_higher_level_engine="legacy" if engine == "shadow" else "sidepath_same_level",
-            )
+        row.update(
+            higher_level_engine=engine,
+            high_level_engine_status="published",
+            authoritative_higher_level_engine="sidepath_same_level",
+        )
         return {"ok": 1, "failed": 0, "total_bars": 100, "failed_jobs": [], "results": [row]}
 
     monkeypatch.setattr(module, "run_cycle", fake_cycle)
@@ -81,7 +79,7 @@ def _run_main_once(module, monkeypatch, cfg: dict, *, failed: bool = False):
     monkeypatch.setattr(
         module,
         "validate_mt5_json_contracts",
-        lambda mt5_dir, stubs: ([], {"complete_count": len(stubs), "stub_count": len(stubs)}),
+        lambda mt5_dir, stubs, **kwargs: ([], {"complete_count": len(stubs), "stub_count": len(stubs)}),
     )
     monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH), "--run-once"])
     if failed and cfg["higher_level_engine"] == "sidepath":
@@ -96,6 +94,7 @@ def test_higher_level_engine_configs_default_to_authoritative_sidepath() -> None
     for path in (DEFAULT_CONFIG_PATH, LOCAL_CONFIG_PATH):
         payload = json.loads(path.read_text(encoding="utf-8"))
         assert payload["higher_level_engine"] == "sidepath"
+        assert "sidepath_l0_to_l4_enabled" not in payload
         assert not {
             "bsp_recent_l2_case_count",
             "bsp_live_enabled",
@@ -104,34 +103,37 @@ def test_higher_level_engine_configs_default_to_authoritative_sidepath() -> None
         }.intersection(payload)
 
 
-def test_higher_level_engine_resolution_prefers_new_key_and_cli_override() -> None:
+def test_higher_level_engine_resolution_is_sidepath_only() -> None:
     module = _load_periodic_module()
     assert module._resolve_higher_level_engine(
-        {"higher_level_engine": "shadow", "sidepath_l0_to_l4_enabled": True},
-        SimpleNamespace(higher_level_engine=None, enable_l0_l4_sidepath=False),
-    ) == "shadow"
-    assert module._resolve_higher_level_engine(
-        {"sidepath_l0_to_l4_enabled": True},
+        {},
         SimpleNamespace(higher_level_engine=None, enable_l0_l4_sidepath=False),
     ) == "sidepath"
     assert module._resolve_higher_level_engine(
-        {"higher_level_engine": "shadow"},
-        SimpleNamespace(higher_level_engine="legacy", enable_l0_l4_sidepath=True),
-    ) == "legacy"
+        {"higher_level_engine": "sidepath"},
+        SimpleNamespace(higher_level_engine=None, enable_l0_l4_sidepath=False),
+    ) == "sidepath"
+    for retired in ("legacy", "shadow"):
+        with pytest.raises(ValueError, match="sidepath"):
+            module._resolve_higher_level_engine(
+                {"higher_level_engine": retired},
+                SimpleNamespace(higher_level_engine=None, enable_l0_l4_sidepath=False),
+            )
+    with pytest.raises(ValueError, match="sidepath_l0_to_l4_enabled has been removed"):
+        module._resolve_higher_level_engine(
+            {"sidepath_l0_to_l4_enabled": True},
+            SimpleNamespace(higher_level_engine=None, enable_l0_l4_sidepath=False),
+        )
 
 
-@pytest.mark.parametrize(
-    ("mode", "authoritative"),
-    [("legacy", "legacy"), ("shadow", "legacy"), ("sidepath", "sidepath_same_level")],
-)
 def test_periodic_runner_passes_engine_into_each_symbol_job(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, authoritative: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     module = _load_periodic_module()
-    manifest, captured = _run_main_once(module, monkeypatch, _base_config(tmp_path, higher_level_engine=mode))
-    assert captured["higher_level_engine"] == mode
-    assert manifest["higher_level_engine"] == mode
-    assert manifest["authoritative_higher_level_engine"] == authoritative
+    manifest, captured = _run_main_once(module, monkeypatch, _base_config(tmp_path, higher_level_engine="sidepath"))
+    assert captured["higher_level_engine"] == "sidepath"
+    assert manifest["higher_level_engine"] == "sidepath"
+    assert manifest["authoritative_higher_level_engine"] == "sidepath_same_level"
     assert manifest["l0_to_l4_sidepath"]["execution"] == "inside_each_symbol_job"
     assert manifest["signal_push"]["enabled"] is False
 

@@ -7,7 +7,9 @@ import json
 import math
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
+
+from .pending_segment_preview import mt5_segment_display_revision_core
 
 
 STRICT_CENTER_PARENT_LEVELS = (("L0", "L1"), ("L1", "L2"), ("L2", "L3"), ("L3", "L4"))
@@ -16,6 +18,25 @@ CENTER_LIFECYCLE_STATES = {
     "PARENT_BOUNDARY_NO_LEAVE",
     "LIVE_TAIL_OPEN",
 }
+SINGLE_AUTHORITATIVE_CHAIN = "single_authoritative_chain_v1"
+_COORDINATE_UNIT_FIELDS = (
+    "final_unit_id",
+    "final_unit_label",
+    "unit_type",
+    "direction",
+    "segment_indices",
+    "boundary_pending_side",
+    "is_sure",
+)
+_SINGLE_CHAIN_SEGMENT_FIELDS = (
+    "idx", "name", "begin_idx", "end_idx", "t1", "t2", "p1", "p2",
+    "high", "low", "dir", "direction", "is_sure", "source_level",
+    "source_level_local_indices", "source_root_l0_segment_indices",
+    "source_final_unit_id", "source_final_unit_label", "source_layer",
+    "segment_count", "source_is_ggdd_single_segment_turn",
+    "ggdd_single_segment_turn", "rule", "source_is_single_segment_turn",
+    "single_segment_turn",
+)
 
 # Keep producer/validator revisions aligned: these fields are report or
 # scheduler metadata, not official L0-L4 structure identity.
@@ -259,9 +280,640 @@ def _explicit_sure(row: Mapping[str, Any] | None) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
-def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
+def derive_center_lifecycle_metadata(
+    *,
+    center: Mapping[str, Any],
+    parent: Mapping[str, Any],
+    source_segments: Sequence[Mapping[str, Any]],
+    parent_is_global_last: bool,
+    parent_is_confirmed: bool | None = None,
+) -> dict[str, Any]:
+    """Derive every formal-center lifecycle field from one reconstructed context.
+
+    Producer and contract must call this with the same child universe.  Formal
+    centers use the formal child coordinate stream: a later formal child walk
+    outside this parent is right-side evidence, even if the watch stream omits
+    it.  An explicit ``parent_is_confirmed`` value takes precedence over the
+    direct parent's ``is_sure`` value; when both are unknown, only a global
+    last parent that reaches the child tail is conservatively treated as live.
+    """
+    source_by_idx = {int(row.get("idx", -1)): row for row in source_segments}
+    source_tail_idx = max(source_by_idx, default=-1)
+    parent_scope = [int(value) for value in parent.get("source_level_local_indices") or []]
+    parent_tail_idx = max(parent_scope, default=-1)
+    terminal_child = source_by_idx.get(parent_tail_idx)
+    leave_idx_raw = center.get("leave_seg_idx")
+    leave_idx = int(leave_idx_raw) if leave_idx_raw is not None else None
+    has_leave = leave_idx is not None
+    parent_reaches_child_tail = parent_tail_idx == source_tail_idx and source_tail_idx >= 0
+    parent_is_sure = _explicit_sure(parent)
+    terminal_child_is_sure = _explicit_sure(terminal_child)
+    leave_is_sure = _explicit_sure(source_by_idx.get(leave_idx)) if has_leave else None
+    effective_parent_confirmation = (
+        parent_is_confirmed
+        if parent_is_confirmed is not None
+        else parent_is_sure
+    )
+    parent_is_mutable = (
+        effective_parent_confirmation is False
+        or (
+            effective_parent_confirmation is None
+            and parent_is_global_last
+            and parent_reaches_child_tail
+        )
+    )
+    if parent_is_mutable:
+        lifecycle_state = "LIVE_TAIL_OPEN"
+    elif has_leave:
+        lifecycle_state = "LEFT_INSIDE_PARENT"
+    else:
+        lifecycle_state = "PARENT_BOUNDARY_NO_LEAVE"
+    member_rows = [
+        source_by_idx.get(int(value))
+        for value in center.get("segment_indices") or []
+    ]
+    members_have_explicit_false = any(
+        _explicit_sure(row) is False for row in member_rows
+    )
+    members_are_sure = bool(member_rows) and not members_have_explicit_false
+    is_live_tail = lifecycle_state == "LIVE_TAIL_OPEN"
+    return {
+        "lifecycle_state": lifecycle_state,
+        "has_in_parent_leave": has_leave,
+        "is_live_tail": is_live_tail,
+        "eligible_for_leave_based_bsp": lifecycle_state == "LEFT_INSIDE_PARENT",
+        "is_sure": bool(members_are_sure and not is_live_tail),
+        "parent_is_global_last": bool(parent_is_global_last),
+        "parent_is_sure": parent_is_sure,
+        "parent_reaches_child_tail": bool(parent_reaches_child_tail),
+        "terminal_child_is_sure": terminal_child_is_sure,
+        "leave_is_sure": leave_is_sure,
+    }
+
+
+def _coordinate_source_identity_revision(rows: list[Mapping[str, Any]]) -> str:
+    identity_fields = (
+        "idx", "name", "t1", "p1", "t2", "p2", "is_sure",
+        "source_level", "source_level_local_indices",
+        "source_root_l0_segment_indices",
+    )
+    identity = [
+        {key: row.get(key) for key in identity_fields if key in row}
+        for row in rows
+    ]
+    return _revision(identity)
+
+
+def _coordinate_units(
+    coordinate_context: Mapping[str, Any],
+    lane: str,
+    level: str,
+) -> list[Mapping[str, Any]]:
+    lane_payload = coordinate_context.get(lane) or {}
+    level_payload = (lane_payload.get("levels") or {}).get(level) or {}
+    return [
+        unit for unit in level_payload.get("final_units") or []
+        if isinstance(unit, Mapping)
+    ]
+
+
+def _single_chain_compact_segment(row: Mapping[str, Any]) -> dict[str, Any]:
+    compact: dict[str, Any] = {}
+    for key in _SINGLE_CHAIN_SEGMENT_FIELDS:
+        if key == "is_sure":
+            compact[key] = row.get(key) is not False
+        elif key in row:
+            compact[key] = row.get(key)
+    return compact
+
+
+def _single_chain_compact_units(
+    payload: Mapping[str, Any],
+    *,
+    level: str,
+    source_index_map: Mapping[int, int] | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Independently derive the written coordinate units from the report."""
+
     errors: list[str] = []
+    mapped_units: list[dict[str, Any]] = []
+    index_map = (
+        {int(key): int(value) for key, value in source_index_map.items()}
+        if source_index_map is not None
+        else None
+    )
+    source_indices = sorted(index_map or {})
+    source_min = min(source_indices, default=None)
+    source_max = max(source_indices, default=None)
+    if source_indices and source_indices != list(
+        range(source_indices[0], source_indices[-1] + 1)
+    ):
+        errors.append(f"single authoritative {level}: formal source has internal gap")
+    for position, raw in enumerate(payload.get("final_units") or []):
+        if not isinstance(raw, Mapping):
+            errors.append(
+                f"single authoritative {level}: report unit {position} is invalid"
+            )
+            continue
+        try:
+            original = [int(value) for value in raw.get("segment_indices") or []]
+        except (TypeError, ValueError):
+            original = []
+        if not _strict_contiguous(original):
+            errors.append(
+                f"single authoritative {level}: report unit {position} is not contiguous"
+            )
+            continue
+        retained = list(original)
+        if index_map is not None:
+            missing = [value for value in original if value not in index_map]
+            unit_type = str(raw.get("unit_type") or "")
+            if missing and unit_type == "walk":
+                errors.append(
+                    f"single authoritative {level}: completed walk {raw.get('final_unit_id')} "
+                    "loses a formal source"
+                )
+                continue
+            if (
+                missing
+                and source_min is not None
+                and source_max is not None
+                and any(source_min <= value <= source_max for value in missing)
+            ):
+                errors.append(
+                    f"single authoritative {level}: unit {raw.get('final_unit_id')} "
+                    "has an internal formal gap"
+                )
+                continue
+            retained = [value for value in original if value in index_map]
+            if not retained:
+                continue
+            retained = [index_map[value] for value in retained]
+            if not _strict_contiguous(retained):
+                errors.append(
+                    f"single authoritative {level}: projected unit "
+                    f"{raw.get('final_unit_id')} is not contiguous"
+                )
+                continue
+        unit = {
+            key: raw.get(key)
+            for key in _COORDINATE_UNIT_FIELDS
+            if key in raw
+        }
+        unit["segment_indices"] = retained
+        unit_type = str(raw.get("unit_type") or "")
+        unit["confirmation_status"] = (
+            "confirmed" if unit_type == "walk" else "pending"
+            if unit_type == "boundary_pending" else "non_formal"
+        )
+        mapped_units.append(unit)
+    if index_map is not None:
+        flattened = [
+            int(value)
+            for unit in mapped_units
+            for value in unit.get("segment_indices") or []
+        ]
+        if flattened != list(range(1, len(source_indices) + 1)):
+            errors.append(
+                f"single authoritative {level}: formal unit coverage mismatch"
+            )
+    return mapped_units, errors
+
+
+def _single_authoritative_chain_errors(
+    bundle: Mapping[str, Any],
+    *,
+    segments_by_level: Mapping[str, list[Mapping[str, Any]]],
+    watch_segments_by_level: Mapping[str, list[Mapping[str, Any]]],
+    coordinate_context: Mapping[str, Any],
+) -> list[str]:
+    """Cross-check every derived view against the one authoritative report."""
+
+    errors: list[str] = []
+    manifest = bundle.get("manifest") or {}
+    evidence_revisions = manifest.get("analysis_chain_evidence_revisions") or {}
+    levels_payload = bundle.get("levels") or {}
+    if not isinstance(evidence_revisions, Mapping):
+        errors.append(
+            "single authoritative chain: manifest evidence revisions are invalid"
+        )
+        evidence_revisions = {}
+    for level in ("L0", "L1", "L2", "L3", "L4"):
+        evidence = (levels_payload.get(level) or {}).get(
+            "authoritative_chain_evidence"
+        )
+        if not isinstance(evidence, Mapping):
+            errors.append(
+                f"single authoritative chain: {level} evidence is missing"
+            )
+            continue
+        evidence_core = {
+            key: value for key, value in evidence.items() if key != "revision"
+        }
+        evidence_revision = str(evidence.get("revision") or "")
+        if evidence_revision != _revision(evidence_core):
+            errors.append(
+                f"single authoritative chain: {level} evidence revision mismatch"
+            )
+        if evidence_revision != str(evidence_revisions.get(level) or ""):
+            errors.append(
+                f"single authoritative chain: {level} evidence is not manifest-bound"
+            )
+    report = bundle.get("analysis_report") or {}
+    if not isinstance(report, Mapping):
+        return ["single authoritative chain: analysis_report is missing"]
+    if str((report.get("rules") or {}).get("analysis_chain") or "") != (
+        SINGLE_AUTHORITATIVE_CHAIN
+    ):
+        errors.append(
+            "single authoritative chain: analysis_report marker is missing"
+        )
+    entries = {
+        str(entry.get("level") or ""): entry
+        for entry in report.get("levels") or []
+        if isinstance(entry, Mapping)
+    }
+
+    l0_map: dict[int, int] = {}
+    expected_l0: list[dict[str, Any]] = []
+    for raw in watch_segments_by_level.get("L0") or []:
+        if raw.get("is_sure") is False:
+            continue
+        original_idx = int(raw.get("idx", -1))
+        position = len(expected_l0) + 1
+        row = _single_chain_compact_segment(raw)
+        row["idx"] = position
+        row["name"] = f"seg{position}"
+        expected_l0.append(row)
+        l0_map[original_idx] = position
+    if expected_l0 != list(segments_by_level.get("L0") or []):
+        errors.append(
+            "single authoritative chain: formal L0 is not the deterministic "
+            "projection of WATCH L0"
+        )
+    formal_maps: dict[str, dict[int, int]] = {"L0": l0_map}
+
+    for level_number in range(4):
+        level = f"L{level_number}"
+        next_level = f"L{level_number + 1}"
+        entry = entries.get(level)
+        if not isinstance(entry, Mapping):
+            if segments_by_level.get(level):
+                errors.append(
+                    f"single authoritative chain: report entry {level} is missing"
+                )
+            break
+        payload = entry.get("payload") or {}
+        if not isinstance(payload, Mapping):
+            errors.append(
+                f"single authoritative chain: report payload {level} is invalid"
+            )
+            continue
+        source_map = formal_maps.get(level)
+        if source_map is None:
+            errors.append(
+                f"single authoritative chain: formal source map {level} is missing"
+            )
+            continue
+        expected_formal_units, unit_errors = _single_chain_compact_units(
+            payload,
+            level=level,
+            source_index_map=source_map,
+        )
+        errors.extend(unit_errors)
+        actual_formal_units = _coordinate_units(
+            coordinate_context, "formal", level
+        )
+        if expected_formal_units != actual_formal_units:
+            errors.append(
+                f"single authoritative chain: formal {level} final_units "
+                "disagree with the authoritative report"
+            )
+        expected_watch_units, watch_unit_errors = _single_chain_compact_units(
+            payload,
+            level=level,
+        )
+        errors.extend(watch_unit_errors)
+        if expected_watch_units != _coordinate_units(
+            coordinate_context, "watch", level
+        ):
+            errors.append(
+                f"single authoritative chain: WATCH {level} final_units "
+                "disagree with the authoritative report"
+            )
+
+        expected_watch = [
+            _single_chain_compact_segment(row)
+            for row in entry.get("next_segments") or []
+            if isinstance(row, Mapping)
+        ]
+        if expected_watch != list(watch_segments_by_level.get(next_level) or []):
+            errors.append(
+                f"single authoritative chain: WATCH {next_level} is not the "
+                f"{level} report frontier"
+            )
+        if "formal_next_segments" not in entry:
+            errors.append(
+                f"single authoritative chain: {level} formal_next_segments is missing"
+            )
+            continue
+        expected_formal: list[dict[str, Any]] = []
+        next_map: dict[int, int] = {}
+        for position, raw in enumerate(
+            [
+                row for row in entry.get("formal_next_segments") or []
+                if isinstance(row, Mapping)
+            ],
+            start=1,
+        ):
+            try:
+                original_idx = int(raw.get("idx"))
+                sources = [
+                    int(value)
+                    for value in raw.get("source_level_local_indices") or []
+                ]
+            except (TypeError, ValueError):
+                errors.append(
+                    f"single authoritative chain: invalid {next_level} output identity"
+                )
+                continue
+            if any(value not in source_map for value in sources):
+                errors.append(
+                    f"single authoritative chain: {next_level} completed walk "
+                    "loses a formal source"
+                )
+                continue
+            mapped_sources = [source_map[value] for value in sources]
+            row = _single_chain_compact_segment(raw)
+            row["idx"] = position
+            row["name"] = f"seg{position}"
+            row["source_level_local_indices"] = mapped_sources
+            row["segment_count"] = len(mapped_sources)
+            expected_formal.append(row)
+            next_map[original_idx] = position
+        if expected_formal != list(segments_by_level.get(next_level) or []):
+            errors.append(
+                f"single authoritative chain: formal {next_level} is not the "
+                f"deterministic {level} report projection"
+            )
+        formal_maps[next_level] = next_map
+
+    terminal_formal = _coordinate_units(coordinate_context, "formal", "L4")
+    terminal_watch = _coordinate_units(coordinate_context, "watch", "L4")
+    if terminal_formal or terminal_watch:
+        errors.append(
+            "single authoritative chain: terminal L4 cannot contain execution units"
+        )
+    return errors
+
+
+def _expected_mt5_segment(row: Mapping[str, Any], position: int) -> dict[str, Any]:
+    return {
+        "name": f"seg{position}",
+        "t1": str(row.get("t1") or "").strip().replace("-", "."),
+        "p1": round(float(row.get("p1", 0.0)), 8),
+        "t2": str(row.get("t2") or "").strip().replace("-", "."),
+        "p2": round(float(row.get("p2", 0.0)), 8),
+        "is_sure": bool(row.get("is_sure", True)),
+    }
+
+
+def _expected_pending_preview(
+    parent_level: str,
+    segments: Mapping[str, list[Mapping[str, Any]]],
+    watch: Mapping[str, list[Mapping[str, Any]]],
+    coordinate: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Independently bind the preview to a live cut and actual root endpoint extreme."""
+    if parent_level == "L0":
+        return []
+    source_level = f"L{int(parent_level[1:]) - 1}"
+    normalize_time = lambda value: str(value or "").replace("T", " ").replace("-", ".")
+    for lane, lane_rows in (("formal", segments), ("watch", watch)):
+        pending = [
+            unit for unit in _coordinate_units(coordinate, lane, source_level)
+            if unit.get("unit_type") == "boundary_pending"
+            and unit.get("boundary_pending_side") in {"suffix", "both"}
+        ]
+        if len(pending) != 1:
+            continue
+        unit = pending[0]
+        ids = list(unit.get("segment_indices") or [])
+        first = next((row for row in lane_rows[source_level] if ids and int(row["idx"]) == int(ids[0])), None)
+        if first is None:
+            continue
+        start = (normalize_time(first.get("t1")), float(first["p1"]))
+        source_end_price = float(first["p2"])
+        if source_end_price == start[1]:
+            continue
+        direction = "up" if source_end_price > start[1] else "down"
+        if segments[parent_level]:
+            last = segments[parent_level][-1]
+            if normalize_time(last.get("t2")) != start[0] or abs(float(last["p2"]) - start[1]) > 1e-8:
+                continue
+            parent_start_price = float(last["p1"])
+            if (direction == "up" and parent_start_price <= start[1]) or (direction == "down" and parent_start_price >= start[1]):
+                continue
+        root_ids = first.get("source_root_l0_segment_indices") or []
+        if not root_ids:
+            continue
+        points = [start] + [
+            (normalize_time(row.get(f"t{point}")), float(row[f"p{point}"]))
+            for row in watch["L0"]
+            if int((row.get("source_root_l0_segment_indices") or [row["idx"]])[-1]) >= int(root_ids[0])
+            for point in (1, 2) if normalize_time(row.get(f"t{point}")) >= start[0]
+        ]
+        extreme = (max if direction == "up" else min)(price for _, price in points)
+        end = next(point for point in points if point[1] == extreme)
+        if end[0] <= start[0] or end[1] == start[1]:
+            return []
+        colors = {"L1": "blue", "L2": "green", "L3": "orange", "L4": "purple"}
+        preview = [{
+            "name": f"pending_{parent_level}",
+            "t1": start[0], "p1": round(start[1], 8),
+            "t2": end[0], "p2": round(end[1], 8),
+            "color": colors[parent_level], "is_sure": False, "display_only": True,
+            "line_style": "dash", "direction": direction,
+            "source_level": source_level, "source_lane": lane,
+            "source_final_unit_id": unit.get("final_unit_id"),
+            "source_start_segment_idx": int(ids[0]),
+            "endpoint_basis": "current_root_l0_endpoints",
+        }]
+        counter_points = [
+            point for point in points
+            if point[0] > end[0]
+            and ((direction == "up" and point[1] < end[1])
+                 or (direction == "down" and point[1] > end[1]))
+        ]
+        if counter_points:
+            counter_price = (min if direction == "up" else max)(price for _, price in counter_points)
+            counter_end = next(point for point in counter_points if point[1] == counter_price)
+        else:
+            counter_end = end
+            counter_price = end[1]
+        observation_break = bool(
+            counter_end[0] > end[0]
+            and (
+                counter_price < start[1]
+                if direction == "up" else counter_price > start[1]
+            )
+        )
+        hold = unit.get("endpoint_hold_evidence")
+        preview[0].update({
+            "waiting_for_new_structure": True,
+            "waiting_point_count": sum(time > end[0] for time, _price in points),
+            "waiting_price_range": [
+                round(min((price for _time, price in points), default=start[1]), 8),
+                round(max((price for _time, price in points), default=start[1]), 8),
+            ],
+            "observation_break_origin_side": observation_break,
+            "endpoint_hold_evidence_present": isinstance(hold, Mapping),
+            "confirmed_source_extreme": (
+                dict(hold.get("own_source_extreme") or {})
+                if isinstance(hold, Mapping) else None
+            ),
+        })
+        if observation_break:
+            preview.append({
+                **preview[0],
+                "name": f"pending_{parent_level}_countermove",
+                "t1": end[0], "p1": round(end[1], 8),
+                "t2": counter_end[0], "p2": round(counter_end[1], 8),
+                "direction": "down" if direction == "up" else "up",
+                "preview_role": "countermove_breaks_pending_origin_observation_only",
+                "anchor_preview_name": preview[0]["name"],
+                "endpoint_basis": "root_counter_extreme_after_pending_extreme",
+                "observation_break_origin_side": True,
+            })
+        return preview
+    return []
+
+
+def _malformed_container_errors(bundle: Any) -> list[str]:
+    """Reject damaged JSON container shapes before the detailed validator runs."""
+
+    if not isinstance(bundle, Mapping):
+        return ["bundle must be an object"]
+
+    errors: list[str] = []
+    expected_levels = ("L0", "L1", "L2", "L3", "L4")
+
+    def require_mapping(parent: Mapping[str, Any], key: str, path: str) -> Mapping[str, Any] | None:
+        if key not in parent:
+            return None
+        value = parent.get(key)
+        if not isinstance(value, Mapping):
+            errors.append(f"{path} must be an object")
+            return None
+        return value
+
+    def require_mapping_rows(value: Any, path: str) -> None:
+        if not isinstance(value, list):
+            errors.append(f"{path} must be an array")
+        elif any(not isinstance(row, Mapping) for row in value):
+            errors.append(f"{path} entries must be objects")
+
+    levels = require_mapping(bundle, "levels", "levels")
+    if levels is not None:
+        for level in expected_levels:
+            payload = require_mapping(levels, level, f"levels.{level}")
+            if payload is not None and "segments" in payload:
+                require_mapping_rows(payload.get("segments"), f"levels.{level}.segments")
+
+    for field in ("watch_segments_by_level", "centers_by_level", "watch_centers_by_level"):
+        rows_by_level = require_mapping(bundle, field, field)
+        if rows_by_level is not None:
+            for level in expected_levels:
+                if level in rows_by_level:
+                    require_mapping_rows(rows_by_level.get(level), f"{field}.{level}")
+
+    manifest = require_mapping(bundle, "manifest", "manifest")
+    if manifest is not None:
+        coordinate = require_mapping(manifest, "coordinate_context", "manifest.coordinate_context")
+        if coordinate is not None:
+            for lane in ("formal", "watch"):
+                lane_payload = require_mapping(
+                    coordinate, lane, f"manifest.coordinate_context.{lane}"
+                )
+                if lane_payload is None:
+                    continue
+                context_levels = require_mapping(
+                    lane_payload,
+                    "levels",
+                    f"manifest.coordinate_context.{lane}.levels",
+                )
+                if context_levels is None:
+                    continue
+                for level in expected_levels:
+                    context_level = require_mapping(
+                        context_levels,
+                        level,
+                        f"manifest.coordinate_context.{lane}.levels.{level}",
+                    )
+                    if context_level is not None and "final_units" in context_level:
+                        require_mapping_rows(
+                            context_level.get("final_units"),
+                            f"manifest.coordinate_context.{lane}.levels.{level}.final_units",
+                        )
+        if "level_runs" in manifest:
+            require_mapping_rows(manifest.get("level_runs"), "manifest.level_runs")
+        for field in (
+            "center_lifecycle_counts",
+            "center_level_revisions",
+            "watch_center_level_revisions",
+            "watch_center_counts",
+            "center_scope_rules",
+            "center_scope_status",
+            "live_center_scope_rules",
+            "live_center_scope_status",
+            "quality_gate",
+        ):
+            require_mapping(manifest, field, f"manifest.{field}")
+
+    for field, rows_key in (
+        ("mt5_segments_by_level", "segments"),
+        ("mt5_centers_by_level", "centers"),
+    ):
+        payloads = require_mapping(bundle, field, field)
+        if payloads is not None:
+            for level in expected_levels:
+                payload = require_mapping(payloads, level, f"{field}.{level}")
+                if payload is not None and rows_key in payload:
+                    require_mapping_rows(payload.get(rows_key), f"{field}.{level}.{rows_key}")
+                if payload is not None and "preview_segments" in payload:
+                    require_mapping_rows(payload.get("preview_segments"), f"{field}.{level}.preview_segments")
+
+    combined = require_mapping(bundle, "mt5_combined_display", "mt5_combined_display")
+    if combined is not None:
+        for field in ("limits", "counts", "segments", "centers", "watch_centers"):
+            require_mapping(combined, field, f"mt5_combined_display.{field}")
+
+    generation = require_mapping(bundle, "mt5_generation", "mt5_generation")
+    if generation is not None:
+        for field in ("segment_level_revisions", "center_level_revisions"):
+            require_mapping(generation, field, f"mt5_generation.{field}")
+    return errors
+
+
+def _contract_validation_result(
+    bundle: Any, errors: list[str], warnings: list[str]
+) -> dict[str, Any]:
+    return {
+        "schema_version": "same_level_sidepath_contract_validation_v1",
+        "passed": not errors,
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "errors": errors,
+        "warnings": warnings,
+        "bundle_revision": _revision(bundle),
+    }
+
+
+def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    errors = _malformed_container_errors(bundle)
     warnings: list[str] = []
+    if errors:
+        return _contract_validation_result(bundle, errors, warnings)
     levels = bundle.get("levels") or {}
     expected_levels = ("L0", "L1", "L2", "L3", "L4")
     if str(bundle.get("schema_version")) != "same_level_l0_to_l4_sidepath_bundle_v1":
@@ -272,13 +924,160 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
         level: list((levels.get(level) or {}).get("segments") or [])
         for level in expected_levels
     }
+    raw_watch_segments = bundle.get("watch_segments_by_level") or {}
+    if set(raw_watch_segments) != set(expected_levels):
+        errors.append("watch_segments_by_level must contain exactly L0..L4")
     watch_segments_by_level = {
-        level: list((bundle.get("watch_segments_by_level") or {}).get(level) or segments_by_level[level])
+        level: list(raw_watch_segments.get(level) or [])
         for level in expected_levels
     }
+    manifest = bundle.get("manifest") or {}
+    coordinate_context = manifest.get("coordinate_context") or {}
+    coordinate_core = {
+        key: value for key, value in coordinate_context.items() if key != "revision"
+    }
+    if coordinate_context.get("schema_version") != "same_level_coordinate_context_v1":
+        errors.append("coordinate_context: invalid schema")
+    if str(coordinate_context.get("revision") or "") != _revision(coordinate_core):
+        errors.append("coordinate_context: revision mismatch")
+    for lane, lane_rows in (("formal", segments_by_level), ("watch", watch_segments_by_level)):
+        lane_payload = coordinate_context.get(lane) or {}
+        context_levels = lane_payload.get("levels") or {}
+        if set(context_levels) != set(expected_levels):
+            errors.append(f"coordinate_context {lane}: levels must contain exactly L0..L4")
+        for level in expected_levels:
+            context_level = context_levels.get(level) or {}
+            rows = lane_rows[level]
+            if int(context_level.get("segment_count") or 0) != len(rows):
+                errors.append(f"coordinate_context {lane} {level}: segment_count mismatch")
+            if str(context_level.get("segment_revision") or "") != _revision(rows):
+                errors.append(f"coordinate_context {lane} {level}: segment revision mismatch")
+            if str(context_level.get("source_identity_revision") or "") != _coordinate_source_identity_revision(rows):
+                errors.append(f"coordinate_context {lane} {level}: source identity mismatch")
+            units = context_level.get("final_units") or []
+            if not isinstance(units, list) or any(not isinstance(unit, Mapping) for unit in units):
+                errors.append(f"coordinate_context {lane} {level}: invalid final_units")
+                units = []
+            execution_status = str(context_level.get("execution_status") or "")
+            allowed_statuses = {
+                "executed", "terminal_output", "not_executed_no_input"
+            }
+            if execution_status not in allowed_statuses:
+                errors.append(
+                    f"coordinate_context {lane} {level}: unavailable execution evidence"
+                )
+            if execution_status == "terminal_output" and level != "L4":
+                errors.append(
+                    f"coordinate_context {lane} {level}: terminal_output is only valid for L4"
+                )
+            if execution_status == "not_executed_no_input" and rows:
+                errors.append(
+                    f"coordinate_context {lane} {level}: nonempty unexecuted level"
+                )
+            flattened_unit_indices: list[int] = []
+            for unit_pos, unit in enumerate(units):
+                try:
+                    unit_indices = [
+                        int(value) for value in unit.get("segment_indices") or []
+                    ]
+                except (TypeError, ValueError):
+                    unit_indices = []
+                if not _strict_contiguous(unit_indices):
+                    errors.append(
+                        f"coordinate_context {lane} {level} unit {unit_pos}: "
+                        "segment indices must be nonempty and contiguous"
+                    )
+                flattened_unit_indices.extend(unit_indices)
+                unit_type = str(unit.get("unit_type") or "")
+                expected_confirmation = (
+                    "confirmed" if unit_type == "walk" else "pending"
+                    if unit_type == "boundary_pending" else "non_formal"
+                )
+                if str(unit.get("confirmation_status") or "") != expected_confirmation:
+                    errors.append(
+                        f"coordinate_context {lane} {level} unit {unit_pos}: "
+                        "confirmation_status mismatch"
+                    )
+                if unit_type == "walk" and unit.get("is_sure") is False:
+                    errors.append(
+                        f"coordinate_context {lane} {level} unit {unit_pos}: "
+                        "walk cannot be explicitly unconfirmed"
+                    )
+            expected_indices = [int(row.get("idx", -1)) for row in rows]
+            classified_indices = [
+                int(value)
+                for value in context_level.get("classified_segment_indices") or []
+            ]
+            unclassified_indices = [
+                int(value)
+                for value in context_level.get("unclassified_segment_indices") or []
+            ]
+            if classified_indices != flattened_unit_indices:
+                errors.append(
+                    f"coordinate_context {lane} {level}: classified scope "
+                    "disagrees with final_units"
+                )
+            combined_indices = classified_indices + unclassified_indices
+            if (
+                len(combined_indices) != len(set(combined_indices))
+                or sorted(combined_indices) != expected_indices
+            ):
+                errors.append(
+                    f"coordinate_context {lane} {level}: classified and "
+                    "unclassified scopes do not cover lane exactly once"
+                )
+            rows_by_idx = {int(row.get("idx", -1)): row for row in rows}
+            classified_rows = [
+                rows_by_idx[idx] for idx in classified_indices if idx in rows_by_idx
+            ]
+            if str(context_level.get("classified_segment_revision") or "") != _revision(classified_rows):
+                errors.append(
+                    f"coordinate_context {lane} {level}: classified segment revision mismatch"
+                )
+            if str(context_level.get("classified_source_identity_revision") or "") != _coordinate_source_identity_revision(classified_rows):
+                errors.append(
+                    f"coordinate_context {lane} {level}: classified source identity mismatch"
+                )
+            unclassified_rows = [
+                rows_by_idx[idx] for idx in unclassified_indices if idx in rows_by_idx
+            ]
+            if str(context_level.get("unclassified_segment_revision") or "") != _revision(unclassified_rows):
+                errors.append(
+                    f"coordinate_context {lane} {level}: unclassified segment revision mismatch"
+                )
+            if str(context_level.get("unclassified_source_identity_revision") or "") != _coordinate_source_identity_revision(unclassified_rows):
+                errors.append(
+                    f"coordinate_context {lane} {level}: unclassified source identity mismatch"
+                )
+            if execution_status == "executed":
+                if rows and not units:
+                    errors.append(
+                        f"coordinate_context {lane} {level}: nonempty executed "
+                        "scope lacks final_units"
+                    )
+                if lane == "formal" and unclassified_indices:
+                    errors.append(
+                        f"coordinate_context formal {level}: executed formal "
+                        "scope cannot have unclassified segments"
+                    )
+                if lane == "watch" and unclassified_rows and any(
+                    _explicit_sure(row) is not False for row in unclassified_rows
+                ):
+                    errors.append(
+                        f"coordinate_context watch {level}: unclassified "
+                        "suffix must be explicitly unconfirmed"
+                    )
+            elif units or classified_indices:
+                errors.append(
+                    f"coordinate_context {lane} {level}: unexecuted level has classified evidence"
+                )
     segment_maps = {
         level: {int(row.get("idx", -1)): row for row in rows}
         for level, rows in segments_by_level.items()
+    }
+    watch_segment_maps = {
+        level: {int(row.get("idx", -1)): row for row in rows}
+        for level, rows in watch_segments_by_level.items()
     }
     previous_root_sets: dict[str, set[int]] = {}
     for level in expected_levels:
@@ -396,6 +1195,190 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                 errors.append(f"{level} watch center {pos}: watch_only must be true")
             if center.get("is_sure") is not False:
                 errors.append(f"{level} watch center {pos}: is_sure must be false")
+            coordinate_lane = str(center.get("coordinate_lane") or "")
+            if coordinate_lane not in {"formal", "watch"}:
+                errors.append(f"{level} watch center {pos}: invalid coordinate_lane")
+                continue
+            coordinate_rows = (
+                segments_by_level[level]
+                if coordinate_lane == "formal"
+                else watch_segments_by_level[level]
+            )
+            coordinate_map = {
+                int(row.get("idx", -1)): row for row in coordinate_rows
+                if row.get("idx") is not None
+            }
+            member_indices = [
+                int(value) for value in center.get("segment_indices") or []
+            ]
+            if any(value not in coordinate_map for value in member_indices):
+                errors.append(
+                    f"{level} watch center {pos}: member escapes {coordinate_lane} lane"
+                )
+                continue
+            member_roots = {
+                int(root)
+                for value in member_indices
+                for root in (
+                    coordinate_map[value].get("source_root_l0_segment_indices") or []
+                )
+            }
+            parent_roots = {
+                int(root)
+                for root in center.get("parent_source_root_l0_segment_indices") or []
+            }
+            if parent_roots and not member_roots.issubset(parent_roots):
+                errors.append(
+                    f"{level} watch center {pos}: member roots escape declared parent"
+                )
+            scope_rule = str(center.get("scope_rule") or "")
+            parent_level = f"L{int(level[1:]) + 1}" if level != "L4" else ""
+            expected_parent: Mapping[str, Any] | None = None
+            expected_parent_idx = -1
+            expected_scope: set[int] = set()
+            expected_direction = ""
+            expected_name = ""
+            expected_roots: list[int] = []
+            if (
+                coordinate_lane == "formal"
+                and scope_rule == "rescan_from_scratch_inside_one_final_parent_segment"
+                and parent_level
+            ):
+                expected_parent_idx = int(center.get("parent_segment_idx") or -1)
+                expected_parent = next(
+                    (
+                        row for row in segments_by_level[parent_level]
+                        if int(row.get("idx", -1)) == expected_parent_idx
+                    ),
+                    None,
+                )
+                if expected_parent is not None:
+                    expected_scope = {
+                        int(value) for value in
+                        expected_parent.get("source_level_local_indices") or []
+                    }
+                    expected_direction = str(
+                        expected_parent.get("direction")
+                        or expected_parent.get("dir")
+                        or ""
+                    ).lower()
+                    expected_name = str(expected_parent.get("name") or "")
+                    expected_roots = [
+                        int(root) for root in
+                        expected_parent.get("source_root_l0_segment_indices") or []
+                    ]
+            elif (
+                coordinate_lane == "watch"
+                and scope_rule
+                == "rescan_from_scratch_inside_one_official_boundary_pending_parent"
+                and parent_level
+            ):
+                watch_map = {
+                    int(row.get("idx", -1)): row
+                    for row in watch_segments_by_level[level]
+                }
+                pending_candidates: list[tuple[Mapping[str, Any], list[int]]] = []
+                for unit in _coordinate_units(coordinate_context, "watch", level):
+                    if (
+                        str(unit.get("unit_type") or "") != "boundary_pending"
+                        or str(unit.get("boundary_pending_side") or "")
+                        not in {"suffix", "both"}
+                    ):
+                        continue
+                    scope = [int(value) for value in unit.get("segment_indices") or []]
+                    false_positions = [
+                        offset for offset, value in enumerate(scope)
+                        if _explicit_sure(watch_map.get(value)) is False
+                    ]
+                    if false_positions:
+                        first_false = false_positions[0]
+                        if first_false > 0:
+                            scope = scope[:first_false]
+                        elif len(scope) > 1:
+                            scope = [scope[0]]
+                    if member_indices and set(member_indices).issubset(scope):
+                        pending_candidates.append((unit, scope))
+                if len(pending_candidates) == 1:
+                    expected_parent, scope = pending_candidates[0]
+                    expected_parent_idx = max(
+                        (int(row.get("idx", -1)) for row in segments_by_level[parent_level]),
+                        default=0,
+                    ) + 1
+                    expected_scope = set(scope)
+                    expected_direction = str(
+                        expected_parent.get("direction") or ""
+                    ).lower()
+                    expected_name = f"{parent_level}.{expected_parent_idx - 1}"
+                    expected_roots = [
+                        int(root) for value in scope
+                        for root in (
+                            watch_map.get(value, {}).get(
+                                "source_root_l0_segment_indices"
+                            ) or []
+                        )
+                    ]
+            if scope_rule in {
+                "rescan_from_scratch_inside_one_final_parent_segment",
+                "rescan_from_scratch_inside_one_official_boundary_pending_parent",
+            }:
+                if expected_parent is None:
+                    errors.append(
+                        f"{level} watch center {pos}: no unique actual parent scope"
+                    )
+                    continue
+                if not set(member_indices).issubset(expected_scope):
+                    errors.append(
+                        f"{level} watch center {pos}: members escape actual parent scope"
+                    )
+                expected_fields = {
+                    "parent_level": parent_level,
+                    "parent_segment_idx": expected_parent_idx,
+                    "parent_trend_id": expected_parent_idx,
+                    "parent_segment_name": expected_name,
+                    "parent_direction": expected_direction,
+                    "parent_source_level_local_indices": sorted(expected_scope),
+                    "parent_source_root_l0_segment_indices": expected_roots,
+                }
+                if scope_rule == (
+                    "rescan_from_scratch_inside_one_official_"
+                    "boundary_pending_parent"
+                ):
+                    expected_fields.update(
+                        {
+                            "parent_pending": True,
+                            "parent_pending_unit_id": expected_parent.get(
+                                "final_unit_id"
+                            ),
+                            "parent_pending_side": str(
+                                expected_parent.get("boundary_pending_side") or ""
+                            ),
+                            "parent_source_level_local_indices": sorted(
+                                expected_scope
+                            ),
+                        }
+                    )
+                for field, expected_value in expected_fields.items():
+                    actual_value = center.get(field)
+                    if field == "parent_direction":
+                        actual_value = str(actual_value or "").lower()
+                    elif field in {"parent_segment_idx", "parent_trend_id"}:
+                        actual_value = int(actual_value or -1)
+                    elif field in {
+                        "parent_source_root_l0_segment_indices",
+                        "parent_source_level_local_indices",
+                    }:
+                        actual_value = [int(root) for root in actual_value or []]
+                    elif field == "parent_pending":
+                        actual_value = bool(actual_value)
+                    elif field == "parent_pending_unit_id":
+                        actual_value = actual_value
+                    else:
+                        actual_value = str(actual_value or "")
+                    if actual_value != expected_value:
+                        errors.append(
+                            f"{level} watch center {pos}: {field} disagrees "
+                            "with actual parent scope"
+                        )
     for level in expected_levels:
         level_segment_count = len((levels.get(level) or {}).get("segments") or [])
         level_segment_map = segment_maps[level]
@@ -404,7 +1387,11 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                 str(center.get("scope_rule") or "")
                 == "rescan_from_scratch_inside_one_official_boundary_pending_parent"
             )
-            center_rows = watch_segments_by_level[level] if is_watch_center else segments_by_level[level]
+            if str(center.get("coordinate_lane") or "") != "formal":
+                errors.append(f"{level} center {pos}: coordinate_lane must be formal")
+            if is_watch_center:
+                errors.append(f"{level} center {pos}: pending watch scope cannot be formal")
+            center_rows = segments_by_level[level]
             center_segment_count = len(center_rows)
             center_segment_map = {
                 int(row.get("idx", -1)): row
@@ -478,17 +1465,10 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
             ) and not bool(center.get("watch_only")):
                 errors.append(f"{level} center {pos}: member does not overlap fixed center range")
 
-    analysis_levels = {
-        str(entry.get("level") or ""): dict(entry.get("payload") or {})
-        for entry in ((bundle.get("analysis_report") or {}).get("levels") or [])
-        if isinstance(entry, Mapping)
-    }
-    # The compact per-level cache deliberately omits the heavyweight
-    # ``analysis_report`` final-unit graph.  Validate strict center lifecycle
-    # metadata when that graph is present (full in-memory/audit bundle), while
-    # still validating all segment/MT5/provenance contracts for a reconstructed
-    # current bundle.
-    strict_center_levels = STRICT_CENTER_PARENT_LEVELS if analysis_levels else ()
+    # Formal lifecycle evidence is always taken from the persisted formal
+    # coordinate lane.  ``analysis_report`` is diagnostic/watch output and can
+    # use a different local index origin after a confirmed-prefix projection.
+    strict_center_levels = STRICT_CENTER_PARENT_LEVELS
     for child_level, parent_level in strict_center_levels:
         parent_scopes = [
             (
@@ -505,19 +1485,6 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
             )
             for parent in segments_by_level[parent_level]
         ]
-        parent_confirmation: dict[int, bool] = {}
-        for unit in analysis_levels.get(parent_level, {}).get("final_units") or []:
-            if not isinstance(unit, Mapping):
-                continue
-            unit_type = str(unit.get("unit_type") or "")
-            if unit_type not in {"walk", "boundary_pending"}:
-                continue
-            confirmed = unit_type == "walk"
-            for value in unit.get("segment_indices") or []:
-                try:
-                    parent_confirmation[int(value)] = confirmed
-                except (TypeError, ValueError):
-                    continue
         last_parent_idx = max((scope[0] for scope in parent_scopes), default=0)
         child_map = segment_maps[child_level]
         watch_child_map = {
@@ -529,8 +1496,8 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
         pending_scopes: list[
             tuple[int, set[int], str, str, dict[str, Any]]
         ] = []
-        for unit in (
-            analysis_levels.get(child_level, {}).get("final_units") or []
+        for unit in _coordinate_units(
+            coordinate_context, "watch", child_level
         ):
             if (
                 not isinstance(unit, Mapping)
@@ -756,43 +1723,17 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                     ],
                 }
             else:
-                parent_is_global_last = (
-                    expected_parent_idx == last_parent_idx
+                # Rebuild from formal child rows.  Do not reuse written
+                # lifecycle fields, and do not substitute the watch tail:
+                # watch may omit a later formal child that already sits
+                # outside this parent.
+                expected_metadata = derive_center_lifecycle_metadata(
+                    center=center,
+                    parent=expected_parent,
+                    source_segments=list(child_map.values()),
+                    parent_is_global_last=expected_parent_idx == last_parent_idx,
+                    parent_is_confirmed=_explicit_sure(expected_parent),
                 )
-                parent_reaches_child_tail = (
-                    parent_tail_idx == child_tail_idx and child_tail_idx >= 0
-                )
-                parent_is_sure = _explicit_sure(expected_parent)
-                parent_is_confirmed = parent_confirmation.get(
-                    expected_parent_idx
-                )
-                parent_is_mutable = (
-                    parent_is_confirmed is False
-                    or (parent_is_global_last and parent_reaches_child_tail)
-                )
-                if parent_is_mutable:
-                    expected_state = "LIVE_TAIL_OPEN"
-                elif leave_idx is not None:
-                    expected_state = "LEFT_INSIDE_PARENT"
-                else:
-                    expected_state = "PARENT_BOUNDARY_NO_LEAVE"
-                expected_metadata = {
-                    "lifecycle_state": expected_state,
-                    "has_in_parent_leave": leave_idx is not None,
-                    "is_live_tail": expected_state == "LIVE_TAIL_OPEN",
-                    "eligible_for_leave_based_bsp": (
-                        expected_state == "LEFT_INSIDE_PARENT"
-                    ),
-                    "is_sure": bool(
-                        members_are_sure
-                        and expected_state != "LIVE_TAIL_OPEN"
-                    ),
-                    "parent_is_global_last": parent_is_global_last,
-                    "parent_is_sure": parent_is_sure,
-                    "parent_reaches_child_tail": parent_reaches_child_tail,
-                    "terminal_child_is_sure": terminal_child_is_sure,
-                    "leave_is_sure": leave_is_sure,
-                }
             if (
                 str(center.get("lifecycle_state") or "")
                 not in CENTER_LIFECYCLE_STATES
@@ -826,19 +1767,49 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
         rows = display.get("segments") or []
         if int(display.get("segment_count") or 0) != len(rows):
             errors.append(f"{level} MT5: segment_count mismatch")
-        if str(display.get("revision") or "") != _revision(rows):
+        if str(display.get("revision") or "") != _revision(mt5_segment_display_revision_core(display)):
             errors.append(f"{level} MT5: revision mismatch")
+        if "preview_segments" in display:
+            preview = display["preview_segments"]
+            if int(display.get("preview_segment_count") or 0) != len(preview):
+                errors.append(f"{level} MT5: preview_segment_count mismatch")
+            expected_preview = _expected_pending_preview(
+                level, segments_by_level, watch_segments_by_level, coordinate_context,
+            )
+            if preview != expected_preview:
+                errors.append(f"{level} MT5: preview disagrees with pending source and current extreme")
+        source_segments = segments_by_level[level]
+        if len(rows) != len(source_segments):
+            errors.append(f"{level} MT5: row count disagrees with formal segments")
         for pos, row in enumerate(rows):
             missing = [field for field in ("name", "t1", "p1", "t2", "p2", "color", "is_sure") if field not in row]
             if missing:
                 errors.append(f"{level} MT5 segment {pos}: missing {missing}")
+            if pos < len(source_segments):
+                expected = _expected_mt5_segment(source_segments[pos], pos + 1)
+                for field, expected_value in expected.items():
+                    if row.get(field) != expected_value:
+                        errors.append(
+                            f"{level} MT5 segment {pos}: {field} disagrees "
+                            "with formal segment source"
+                        )
         center_payload = mt5_centers.get(level) or {}
         center_rows = center_payload.get("centers") or []
+        preview_center_rows = center_payload.get("preview_centers")
         if center_payload.get("schema_version") != "mt5_centers_v1":
             errors.append(f"{level} MT5 centers: invalid schema")
         if int(center_payload.get("center_count") or 0) != len(center_rows):
             errors.append(f"{level} MT5 centers: center_count mismatch")
-        if str(center_payload.get("revision") or "") != _revision(center_rows):
+        if not isinstance(preview_center_rows, list):
+            errors.append(f"{level} MT5 centers: preview_centers must be an array")
+            preview_center_rows = []
+        if int(center_payload.get("preview_center_count") or 0) != len(preview_center_rows):
+            errors.append(f"{level} MT5 centers: preview_center_count mismatch")
+        center_revision_core = {
+            "centers": center_rows,
+            "preview_centers": preview_center_rows,
+        }
+        if str(center_payload.get("revision") or "") != _revision(center_revision_core):
             errors.append(f"{level} MT5 centers: revision mismatch")
         source_center_rows = list(centers_by_level.get(level) or [])
         if len(center_rows) != len(source_center_rows):
@@ -897,6 +1868,77 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                             f"{level} MT5 center {pos}: end_time disagrees with formal segment boundary"
                         )
 
+        expected_preview_sources = []
+        for center in watch_centers_by_level.get(level) or []:
+            member_indices = [
+                value for value in center.get("segment_indices") or []
+                if value is not None
+            ]
+            try:
+                member_count = int(center.get("segment_count") or len(member_indices))
+            except (TypeError, ValueError):
+                member_count = len(member_indices)
+            if (
+                bool(center.get("watch_only"))
+                and center.get("is_sure") is False
+                and len(member_indices) >= 3
+                and member_count >= 3
+            ):
+                expected_preview_sources.append(center)
+        if len(preview_center_rows) != len(expected_preview_sources):
+            errors.append(
+                f"{level} MT5 centers: preview row count disagrees with drawable watch centers"
+            )
+        for pos, row in enumerate(preview_center_rows):
+            if pos >= len(expected_preview_sources):
+                errors.append(f"{level} MT5 preview center {pos}: unexpected extra row")
+                continue
+            source_center = expected_preview_sources[pos]
+            coordinate_lane = str(source_center.get("coordinate_lane") or "watch")
+            coordinate_map = (
+                segment_maps[level]
+                if coordinate_lane == "formal"
+                else watch_segment_maps[level]
+            )
+            if row.get("watch_only") is not True:
+                errors.append(f"{level} MT5 preview center {pos}: watch_only must be true")
+            if row.get("is_sure") is not False:
+                errors.append(f"{level} MT5 preview center {pos}: is_sure must be false")
+            if row.get("coordinate_lane") != coordinate_lane:
+                errors.append(f"{level} MT5 preview center {pos}: coordinate_lane mismatch")
+            for field in (
+                "center_id", "start_seg_idx", "end_seg_idx", "zd", "zg", "dd", "gg",
+                "segment_count", "parent_level", "parent_segment_idx", "parent_segment_name",
+                "parent_trend_id", "parent_direction", "source_level", "scope_rule",
+                "lifecycle_state", "watch_reason",
+            ):
+                expected_value = source_center.get(field)
+                if field in {"zd", "zg", "dd", "gg"}:
+                    expected_value = float(expected_value)
+                if field == "watch_reason":
+                    expected_value = str(expected_value or "")
+                if row.get(field) != expected_value:
+                    errors.append(f"{level} MT5 preview center {pos}: {field} mismatch")
+            start_idx = int(source_center.get("start_seg_idx") or 0)
+            end_idx = int(source_center.get("end_seg_idx") or 0)
+            start_segment = coordinate_map.get(start_idx)
+            end_segment = coordinate_map.get(end_idx)
+            if start_segment is None or end_segment is None:
+                errors.append(
+                    f"{level} MT5 preview center {pos}: {coordinate_lane} segment boundary is missing"
+                )
+                continue
+            expected_start_time = str(start_segment.get("t1") or "").strip().replace("-", ".")
+            expected_end_time = str(end_segment.get("t2") or "").strip().replace("-", ".")
+            if not expected_start_time or row.get("start_time") != expected_start_time:
+                errors.append(
+                    f"{level} MT5 preview center {pos}: start_time disagrees with {coordinate_lane} boundary"
+                )
+            if not expected_end_time or row.get("end_time") != expected_end_time:
+                errors.append(
+                    f"{level} MT5 preview center {pos}: end_time disagrees with {coordinate_lane} boundary"
+                )
+
     combined = bundle.get("mt5_combined_display") or {}
     combined_core = {key: value for key, value in combined.items() if key != "revision"}
     if combined.get("schema_version") != "mt5_sidepath_display_v1":
@@ -905,7 +1947,18 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
         errors.append("combined MT5 display: revision mismatch")
     limits = combined.get("limits") or {}
     combined_segments = combined.get("segments") or {}
+    combined_preview = combined.get("preview_segments") or {}
     combined_centers = combined.get("centers") or {}
+    raw_combined_preview_centers = combined.get("preview_centers")
+    if not isinstance(raw_combined_preview_centers, Mapping):
+        errors.append("combined MT5 display: preview_centers must be an object")
+        combined_preview_centers: Mapping[str, Any] = {}
+    else:
+        combined_preview_centers = raw_combined_preview_centers
+        if set(combined_preview_centers) != set(expected_levels):
+            errors.append(
+                "combined MT5 display: preview_centers must contain exactly L0..L4"
+            )
     combined_watch_centers = combined.get("watch_centers") or {}
     combined_counts = combined.get("counts") or {}
     for level in expected_levels:
@@ -913,14 +1966,29 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
         center_limit = int(limits.get("centers") or 0)
         expected_segments = list((mt5_segments.get(level) or {}).get("segments") or [])[-segment_limit:] if segment_limit else []
         expected_centers = list((mt5_centers.get(level) or {}).get("centers") or [])[-center_limit:] if center_limit else []
+        expected_preview_centers = list(
+            (mt5_centers.get(level) or {}).get("preview_centers") or []
+        )[-center_limit:] if center_limit else []
         if list(combined_segments.get(level) or []) != expected_segments:
             errors.append(f"combined MT5 display: {level} segments disagree with level payload")
         if list(combined_centers.get(level) or []) != expected_centers:
             errors.append(f"combined MT5 display: {level} centers disagree with level payload")
+        if list(combined_preview_centers.get(level) or []) != expected_preview_centers:
+            errors.append(
+                f"combined MT5 display: {level} preview centers disagree with level payload"
+            )
         if int(combined_counts.get(level) or 0) != len(expected_segments):
             errors.append(f"combined MT5 display: {level} count mismatch")
+        if "preview_segments" in (mt5_segments.get(level) or {}):
+            expected_preview = (mt5_segments[level].get("preview_segments") or [])
+            if combined_preview.get(level) != expected_preview:
+                errors.append(f"combined MT5 display: {level} preview disagrees with level payload")
+            if int(combined_counts.get(f"{level}_preview_segments") or 0) != len(expected_preview):
+                errors.append(f"combined MT5 display: {level} preview count mismatch")
         if int(combined_counts.get(f"{level}_centers") or 0) != len(expected_centers):
             errors.append(f"combined MT5 display: {level} center count mismatch")
+        if int(combined_counts.get(f"{level}_preview_centers") or 0) != len(expected_preview_centers):
+            errors.append(f"combined MT5 display: {level} preview center count mismatch")
         watch_limit = int(limits.get("centers") or 0)
         expected_watch_centers = (
             list(watch_centers_by_level.get(level) or [])[-watch_limit:]
@@ -949,6 +2017,29 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
         errors.append("MT5 generation: combined display revision mismatch")
 
     manifest = bundle.get("manifest") or {}
+    analysis_report = bundle.get("analysis_report") or {}
+    report_chain = str(
+        ((analysis_report.get("rules") or {}).get("analysis_chain") or "")
+        if isinstance(analysis_report, Mapping)
+        else ""
+    )
+    manifest_chain = str(manifest.get("analysis_chain") or "")
+    if (
+        manifest_chain == SINGLE_AUTHORITATIVE_CHAIN
+        or report_chain == SINGLE_AUTHORITATIVE_CHAIN
+    ):
+        if manifest_chain != SINGLE_AUTHORITATIVE_CHAIN:
+            errors.append(
+                "single authoritative chain: manifest marker is missing"
+            )
+        errors.extend(
+            _single_authoritative_chain_errors(
+                bundle,
+                segments_by_level=segments_by_level,
+                watch_segments_by_level=watch_segments_by_level,
+                coordinate_context=coordinate_context,
+            )
+        )
     manifest_core = {key: value for key, value in manifest.items() if key != "revision"}
     if str(manifest.get("revision") or "") != _manifest_revision(manifest_core):
         errors.append("manifest revision mismatch")
@@ -1014,6 +2105,20 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
         )
     for run in manifest.get("level_runs") or []:
         level = str(run.get("level") or "?")
+        tail_window = run.get("tail_window_optimization") or {}
+        if tail_window.get("rule") == "tail_source_closure_structural_completion":
+            # A structurally valid old fallback is not a successful V26 result.
+            # Keep the last good publication until its fixed scope is resolved.
+            if tail_window.get("status") not in {"applied", "unchanged"}:
+                errors.append(
+                    f"{level}: V26 tail window unresolved: "
+                    f"{tail_window.get('status')}: {tail_window.get('reason')}"
+                )
+            if (
+                tail_window.get("scope_status") == "scope_unresolved"
+                or tail_window.get("scope_errors")
+            ):
+                errors.append(f"{level}: V26 source closure unresolved")
         validation = run.get("validation") or {}
         for field in (
             "boundary_pending_only_at_edges",
@@ -1035,18 +2140,11 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
         warnings.append("edge failures remain unconfirmed")
     if int(gate.get("middle_minor_failure_count") or 0) > 0:
         warnings.append("minor middle endpoint deviations remain")
-    return {
-        "schema_version": "same_level_sidepath_contract_validation_v1",
-        "passed": not errors,
-        "error_count": len(errors),
-        "warning_count": len(warnings),
-        "errors": errors,
-        "warnings": warnings,
-        "bundle_revision": _revision(bundle),
-    }
+    return _contract_validation_result(bundle, errors, warnings)
 
 
 __all__ = [
     "ValidatedSidepathContractProof",
+    "derive_center_lifecycle_metadata",
     "validate_l0_to_l4_sidepath_bundle",
 ]

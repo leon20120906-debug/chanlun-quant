@@ -40,6 +40,104 @@ def _profile(**overrides) -> PartitionRuleProfile:
     return PartitionRuleProfile(**values)
 
 
+def test_default_profile_accepts_a_fifteen_segment_candidate() -> None:
+    calls: list[tuple[int, int]] = []
+
+    def factory(start: int, length: int):
+        calls.append((start, length))
+        if start != 0 or length != 15:
+            return None
+        return {
+            "start_offset": 0,
+            "end_offset": 14,
+            "segment_count": 15,
+            "direction": "up",
+            "favorable_move": 1.0,
+        }
+
+    decision = solve_partition_window(
+        range(15),
+        candidate_factory=factory,
+        profile=PartitionRuleProfile(name="default_length_test"),
+    )
+
+    assert decision is not None
+    assert [row["segment_count"] for row in decision.blocks] == [15]
+    assert {length for _, length in calls} == set(range(3, 16, 2))
+
+
+def test_explicit_allowed_lengths_still_reject_fifteen_segment_candidate() -> None:
+    def factory(start: int, length: int):
+        if start == 0 and length == 15:
+            return {
+                "start_offset": 0,
+                "end_offset": 14,
+                "segment_count": 15,
+                "direction": "up",
+                "favorable_move": 1.0,
+            }
+        return None
+
+    decision = solve_partition_window(
+        range(15),
+        candidate_factory=factory,
+        profile=PartitionRuleProfile(
+            name="explicit_length_test",
+            allowed_block_lengths=(3, 5, 7),
+        ),
+    )
+
+    assert decision is None
+
+
+def test_default_length_normalization_filters_below_minimum_and_even_lengths() -> None:
+    calls: list[tuple[int, int]] = []
+
+    def factory(start: int, length: int):
+        calls.append((start, length))
+        return None
+
+    decision = solve_partition_window(
+        range(15),
+        candidate_factory=factory,
+        profile=PartitionRuleProfile(name="length_filter_test"),
+    )
+
+    assert decision is None
+    assert {length for _, length in calls} == set(range(3, 16, 2))
+    assert all(length >= 3 and length % 2 == 1 for _, length in calls)
+
+
+def test_absent_reference_partition_does_not_bias_toward_fewer_blocks() -> None:
+    def factory(start: int, length: int):
+        if (start, length) not in {(0, 9), (0, 3), (3, 3), (6, 3)}:
+            return None
+        return {
+            "start_offset": start,
+            "end_offset": start + length - 1,
+            "segment_count": length,
+            "direction": "up" if start in {0, 6} else "down",
+            "favorable_move": 1.0 if length == 9 else 10.0,
+            "endpoint_extreme_score": 2,
+            "strict_endpoint_extreme_score": 2,
+            "strict_endpoint_extreme_level": "both_strict",
+        }
+
+    decision = solve_partition_window(
+        range(9),
+        candidate_factory=factory,
+        profile=PartitionRuleProfile(
+            name="no_reference_regression",
+            allowed_block_lengths=(3, 9),
+            long_walk_min_segments=99,
+        ),
+    )
+
+    assert decision is not None
+    assert [row["segment_count"] for row in decision.blocks] == [3, 3, 3]
+    assert decision.changed_cut_count == 0
+
+
 def test_right_boundary_pending_is_disabled_by_default() -> None:
     decision = solve_partition_window(
         range(4),

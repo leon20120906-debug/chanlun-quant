@@ -1,8 +1,4 @@
-"""
-V8 periodic MT5 sync engine.
-Full mode: multi-window overlapping fetch -> Rust L0 -> Python legacy L1/L2 or official L0→L4 sidepath.
-Incremental mode: cached klines + warmup -> tail fetch -> stitch; legacy semantics remain compatibility behavior.
-"""
+"""V8 periodic MT5 sync engine with one authoritative L0→L4 sidepath."""
 from __future__ import annotations
 
 import json
@@ -28,18 +24,24 @@ from mt5_sync_support.fetch import (
     _load_json_if_exists,
 )
 from mt5_sync_support.io import _write_json_atomic, load_config, resolve_mt5_files_dir
+from mt5_sync_support.runtime_diagnostics import (
+    worker_diagnostics, worker_output_log, read_job_progress, report_job_heartbeat, emit_progress,
+)
 from mt5_sync_support.display import (
     _continuity_issues,
     _stitch_segments,
     canonicalize_sidepath_root_l0_indices,
     normalize_sidepath_root_l0_segments,
 )
+from mt5_sync_support.stitching import stitch_frozen_completed_l0
 from mt5_sync_support.higher_level import (
     _cache_proof_is_valid,
+    _bsp_receipt_rules_are_current,
     canonical_market_input_revision,
     resolve_higher_level_engine,
     run_sidepath_high_level,
     _load_sidepath_state,
+    _prepare_rule_change_rebaseline,
 )
 from mt5_sync_support.runtime_lock import SidepathRuntimeGuard
 from chan_recursive_engine.production_api import (
@@ -53,14 +55,8 @@ from mt5_sync_support.job import (
     _parse_end_date,
     _parse_start_date,
     _resolve_symbol_fetch_plan,
-    _run_symbol_python_l1l2,
     _run_symbol_rust_l0,
-    _stitch_and_build_display_payloads,
-    _write_auxiliary_outputs,
-    _write_l0_movement_sidecar,
     _write_kline_cache_and_filter_analysis_rows,
-    _write_main_display_outputs,
-    _write_mt5_display_output,
 )
 from mt5_sync_support import job as sync_job
 from mt5_sync_support.mt5_broker import (
@@ -94,7 +90,7 @@ from mt5_sync_support.sync_receipt import (
     probe_window,
     receipt_path,
 )
-from mt5_sync_support.naming import _build_raw_stub, build_symbol_level_stub, legacy_level_token
+from mt5_sync_support.naming import _build_raw_stub, build_symbol_level_stub
 
 DEFAULT_MAX_DEPTH = 2
 
@@ -140,6 +136,8 @@ def _try_sync_receipt_noop(
         return None
     if str(receipt.get("algorithm_revision") or "") != sidepath_algorithm_revision():
         return None
+    if not _bsp_receipt_rules_are_current(receipt):
+        return None
     stats = receipt.get("required_stats")
     if not isinstance(stats, dict):
         return None
@@ -158,20 +156,35 @@ def _try_sync_receipt_noop(
                 return None
     finally:
         probe_timing["sync_probe_stats"] = max(0.0, time.perf_counter() - stats_started)
-    window = probe_window(receipt, base_level=base_level)
+    window = probe_window(
+        receipt,
+        base_level=base_level,
+        end_dt_exclusive=_parse_end_date(args.get("end_date")),
+    )
     if window is None:
         return None
     fetch_timings: dict[str, float] = {}
     fetch_started = time.perf_counter()
     fetch_client = args.get("_fetch_client")
+    # One request/chunk keeps the probe's existing timeout budget independent
+    # of the length of a trading gap.  Failure still falls through normally.
+    probe_chunk_days = max(1, (window[1] - window[0]).days + 1)
     try:
         if fetch_client is not None:
+            # ``probe_window`` is derived from persisted broker-normalized UTC
+            # text.  The shared broker client deliberately preserves the
+            # legacy contract where naive datetimes denote workstation-local
+            # boundaries, so translate only this narrow receipt probe to
+            # local-naive values representing the same UTC instants.  Normal
+            # full/incremental fetch ranges keep their existing semantics.
+            broker_start = window[0].astimezone().replace(tzinfo=None)
+            broker_end = window[1].astimezone().replace(tzinfo=None)
             rows = fetch_client.fetch_rows(
                 symbol,
                 base_level,
-                window[0],
-                window[1],
-                1,
+                broker_start,
+                broker_end,
+                probe_chunk_days,
                 request_id=f"{symbol}_{base_level}_probe",
                 timeout_seconds=float(args.get("sync_probe_timeout_seconds", 8) or 8),
             )
@@ -185,7 +198,7 @@ def _try_sync_receipt_noop(
                     base_level,
                     window[0],
                     window[1],
-                    1,
+                    probe_chunk_days,
                     chunk_timeout_seconds=float(args.get("sync_probe_timeout_seconds", 8) or 8),
                     timings=fetch_timings,
                 )
@@ -201,7 +214,7 @@ def _try_sync_receipt_noop(
                     base_level,
                     window[0],
                     window[1],
-                    1,
+                    probe_chunk_days,
                     chunk_timeout_seconds=float(args.get("sync_probe_timeout_seconds", 8) or 8),
                 )
     except Exception:
@@ -306,9 +319,10 @@ def _verified_stable_sidepath_cache_candidate(
         stub=stub,
         current_input_revision=current_input_revision,
         current_market_input_revision=current_market_revision,
-        # Rust/L0 can be skipped when structure is unchanged even if a newly
-        # closed market bar requires the high-level observer refresh.
-        require_market_input_revision=False,
+        # A new closed market bar requires fresh Rust-native terminal evidence
+        # for the high-level observer.  Skip Rust only for the identical bound
+        # market input; structural L0 equality alone is insufficient.
+        require_market_input_revision=True,
         # Missing/corrupt publication files are repaired by the high-level
         # transactional republisher from the bound compact structure; they do
         # not justify rerunning Rust and risking a different tail seam.
@@ -357,7 +371,6 @@ def _process_symbol_unlocked(args: dict) -> dict:
     window_days = args["window_days"]
     overlap_days = args["overlap_days"]
     fetch_chunk_days = args["fetch_chunk_days"]
-    max_depth = args["max_depth"]
     start_date = args["start_date"]
     end_date = args["end_date"]
     fetch_client = args.get("_fetch_client")
@@ -391,14 +404,6 @@ def _process_symbol_unlocked(args: dict) -> dict:
     _emit_phase("analysis")
 
     rust_timeout = args.get("rust_timeout_seconds", 300)
-    auxiliary_enabled = bool(args.get("auxiliary_enabled", False))
-    center_recent_l2_count = int(args.get("center_recent_l2_count", 10) or 10)
-    mt5_display_enabled = bool(args.get("mt5_display_enabled", True))
-    mt5_display_l0_recent_count = int(args.get("mt5_display_l0_recent_count", 500) or 0)
-    mt5_display_l1_recent_count = int(args.get("mt5_display_l1_recent_count", 0) or 0)
-    mt5_display_l2_recent_count = int(args.get("mt5_display_l2_recent_count", 0) or 0)
-    mt5_display_center_recent_count = int(args.get("mt5_display_center_recent_count", 20) or 0)
-    mt5_display_bsp_recent_count = int(args.get("mt5_display_bsp_recent_count", 5) or 0)
     higher_level_engine = resolve_higher_level_engine(args.get("higher_level_engine", "sidepath"))
 
     legacy_stub = build_symbol_level_stub(symbol, base_level)
@@ -469,18 +474,34 @@ def _process_symbol_unlocked(args: dict) -> dict:
             }
         )
     progress_path = symbol_dir / f"{legacy_stub}_progress.json"
+    mode = ""
+    reason = ""
+    rule_change_plan = None
+    analysis_bars = None
 
     def _record_stage(stage: str, **extra: Any) -> None:
         payload = {
             "symbol": symbol,
             "base_level": base_level,
             "stage": stage,
+            "worker_pid": os.getpid(),
+            "stage_timing": dict(stage_timing),
+            "mode": mode,
+            "reason": reason,
+            "rule_change_rebaseline": rule_change_plan is not None,
+            "analysis_bars": analysis_bars,
+            "diagnostic_stack_path": str(args.get("_diagnostic_stack_path") or ""),
+            "diagnostic_trace_path": str(args.get("_diagnostic_trace_path") or ""),
             "elapsed": round(time.monotonic() - started, 1),
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             **extra,
         }
         try:
             _write_json_atomic(progress_path, payload, ensure_ascii=False, indent=2)
+            trace_path = args.get("_diagnostic_trace_path")
+            if trace_path:
+                with open(trace_path, "a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(payload, ensure_ascii=False) + "\n")
         except Exception:
             pass
 
@@ -526,6 +547,19 @@ def _process_symbol_unlocked(args: dict) -> dict:
             raw_stub=raw_stub,
         )
         previous_sidepath_state = _load_sidepath_state(symbol_dir, legacy_stub)
+        rule_change_plan = (
+            _prepare_rule_change_rebaseline(
+                symbol_dir=symbol_dir, mt5_dir=mt5_dir, stub=legacy_stub,
+                previous_state=previous_sidepath_state,
+            ) if higher_level_engine == "sidepath" else None
+        )
+        if rule_change_plan is not None:
+            args["_force_full"] = True
+            args["_force_full_reason"] = "rule_source_revision_changed_full_history"
+            _record_stage("rule_change_rebaseline", **{
+                key: value for key, value in rule_change_plan.items()
+                if key != "verified_required_files"
+            })
         previous_segments = _load_previous_display_segments(
             symbol_dir=symbol_dir,
             old_symbol_dir=old_symbol_dir,
@@ -555,6 +589,22 @@ def _process_symbol_unlocked(args: dict) -> dict:
 
         mode = incremental_plan["mode"]
         reason = incremental_plan.get("reason", "unknown")
+        if (
+            os.environ.get("CHAN_INCREMENTAL_SCOPE", "").strip().lower() == "pending_only"
+            and mode == "full"
+            and rule_change_plan is None
+            and (
+                previous_segments["L2"]
+                or previous_sidepath_state
+                or any(path.exists() for path in (
+                    symbol_dir / f"{legacy_stub}_L0_to_L4_sidepath_state.json",
+                    symbol_dir / f"{legacy_stub}_L0_to_L4_manifest.json",
+                    symbol_dir / f"{legacy_stub}_L0.json",
+                    symbol_dir / "sidepath_audit" / f"{legacy_stub}_L0_to_L4_sidepath_full.json",
+                ))
+            )
+        ):
+            raise RuntimeError(f"pending_only_full_recompute_forbidden_with_existing_history:{reason}")
         fetch_start_dt_used = incremental_plan["fetch_start_dt"]
         print(f"  [{symbol}] {mode}, fetching...", flush=True)
 
@@ -578,6 +628,7 @@ def _process_symbol_unlocked(args: dict) -> dict:
             _emit_phase("analysis")
         _time_stage("fetch", stage_begin)
 
+        _record_stage("cache_analysis_start")
         stage_begin = time.monotonic()
         merged_rows, analysis_rows = _write_kline_cache_and_filter_analysis_rows(
             symbol=symbol,
@@ -597,6 +648,7 @@ def _process_symbol_unlocked(args: dict) -> dict:
         if not isinstance(logical_rows, list):
             raise RuntimeError("logical cache snapshot missing after cache write")
         current_combined_rows = logical_rows
+        analysis_bars = len(analysis_rows)
         _time_stage("cache_analysis", stage_begin)
 
         # The cache writer has already opened the sole logical Kline snapshot.
@@ -642,6 +694,7 @@ def _process_symbol_unlocked(args: dict) -> dict:
         if stable_cache_candidate:
             segments = []
         else:
+            _record_stage("rust_l0_start")
             segments = _run_symbol_rust_l0(
                 base_level=base_level,
                 legacy_stub=legacy_stub,
@@ -660,11 +713,14 @@ def _process_symbol_unlocked(args: dict) -> dict:
             if stable_cache_candidate:
                 full_l0 = list(previous_segments["L0"])
             elif mode == "incremental":
-                full_l0 = _stitch_segments(
-                    previous_segments["L0"],
-                    segments,
-                    incremental_plan["requested_replace_start_dt"],
-                )
+                if os.environ.get("CHAN_INCREMENTAL_SCOPE", "").strip().lower() == "pending_only":
+                    full_l0 = stitch_frozen_completed_l0(previous_segments["L0"], segments)
+                else:
+                    full_l0 = _stitch_segments(
+                        previous_segments["L0"],
+                        segments,
+                        incremental_plan["requested_replace_start_dt"],
+                    )
             else:
                 full_l0 = list(segments)
             full_l0 = normalize_sidepath_root_l0_segments(full_l0)
@@ -674,6 +730,8 @@ def _process_symbol_unlocked(args: dict) -> dict:
             )
             l0_continuity = _continuity_issues(full_l0)
             if mode == "incremental" and l0_continuity:
+                if os.environ.get("CHAN_INCREMENTAL_SCOPE", "").strip().lower() == "pending_only":
+                    raise RuntimeError("pending_only_l0_seam_failed_no_full_recompute")
                 print(
                     f"  [{symbol}] WARNING: L0 continuity gaps before sidepath; retrying full recompute",
                     flush=True,
@@ -693,11 +751,19 @@ def _process_symbol_unlocked(args: dict) -> dict:
                 mt5_dir=mt5_dir,
                 mode="sidepath",
                 klines=merged_rows,
+                terminal_source=getattr(segments, "terminal_source", None),
                 update_mode=mode,
                 force_full=bool(args.get("_force_full")),
                 previous_state=previous_sidepath_state,
+                rule_change_rebaseline=rule_change_plan is not None,
                 kline_snapshot=incremental_plan.get("_logical_snapshot"),
+                incremental_window_start=(
+                    incremental_plan["common_window_start_dt"].strftime("%Y-%m-%d %H:%M:%S")
+                    if incremental_plan.get("incremental_scope") == "pending_only"
+                    else None
+                ),
                 _runtime_guard=args.get("_sidepath_runtime_guard"),
+                _progress_callback=_record_stage,
             )
             _time_stage("sidepath_l0_to_l4", stage_begin)
             counts = dict(high_level_result.get("counts") or {})
@@ -772,6 +838,14 @@ def _process_symbol_unlocked(args: dict) -> dict:
                 "high_level_incremental_diagnostics": dict(
                     high_level_result.get("incremental_diagnostics") or {}
                 ),
+                "incremental_common_window": {
+                    "scope": str(incremental_plan.get("incremental_scope") or "legacy"),
+                    "start": str(incremental_plan.get("common_window_start_dt") or ""),
+                    "end_exclusive": str(incremental_plan.get("common_window_end_dt_exclusive") or ""),
+                    "l2_anchor_count": int(incremental_plan.get("common_window_l2_segment_count") or 0),
+                    "analysis_kline_count": len(analysis_rows),
+                    "structural_warmup_days": int(incremental_plan.get("structural_warmup_days") or 0),
+                },
                 "sidepath_stage_timing": {
                     key: float(value)
                     for key, value in dict(
@@ -862,161 +936,6 @@ def _process_symbol_unlocked(args: dict) -> dict:
                 )
             return result
 
-        stage_begin = time.monotonic()
-        l1_segs, l2_segs, flow = _run_symbol_python_l1l2(
-            symbol=symbol,
-            base_level=base_level,
-            max_depth=max_depth,
-            segments=segments,
-        )
-        _time_stage("python_l1l2", stage_begin)
-
-        stage_begin = time.monotonic()
-        display_bundle = _stitch_and_build_display_payloads(
-            mode=mode,
-            incremental_plan=incremental_plan,
-            previous_segments=previous_segments,
-            l0_segments=segments,
-            l1_segments=l1_segs,
-            l2_segments=l2_segs,
-        )
-        continuity = display_bundle["continuity"]
-        if mode == "incremental" and any(continuity.values()):
-            print(f"  [{symbol}] WARNING: continuity gaps after incremental stitch; retrying with full recompute", flush=True)
-            args["_force_full"] = True
-            args["_force_full_reason"] = "stitch_continuity_gap"
-            return _process_symbol_unlocked(args)
-        _time_stage("stitch_display", stage_begin)
-
-        auxiliary_payloads: dict[str, dict] = {}
-        auxiliary_failures: dict[str, str] = {}
-
-        stage_begin = time.monotonic()
-        local_paths = _write_main_display_outputs(
-            symbol_dir=symbol_dir,
-            mt5_dir=mt5_dir,
-            legacy_stub=legacy_stub,
-            display_payloads=display_bundle["display_payloads"],
-        )
-        _time_stage("main_writes", stage_begin)
-
-        stage_begin = time.monotonic()
-        l0_movement_payload = _write_l0_movement_sidecar(
-            symbol=symbol,
-            base_level=base_level,
-            symbol_dir=symbol_dir,
-            legacy_stub=legacy_stub,
-            l0_segments=display_bundle["full_l0"],
-            local_paths=local_paths,
-            upgrade_segment_count=9,
-        )
-        _time_stage("l0_movement_sidecar", stage_begin)
-
-        if auxiliary_enabled:
-            stage_begin = time.monotonic()
-            auxiliary_payloads, auxiliary_failures = _write_auxiliary_outputs(
-                symbol=symbol,
-                base_level=base_level,
-                symbol_dir=symbol_dir,
-                mt5_dir=mt5_dir,
-                legacy_stub=legacy_stub,
-                display_segments=display_bundle["display_segments"],
-                merged_rows=merged_rows,
-                local_paths=local_paths,
-                center_recent_l2_count=center_recent_l2_count,
-            )
-            _time_stage("auxiliary_exports", stage_begin)
-        else:
-            stage_timing["auxiliary_exports"] = 0.0
-
-        mt5_display_payload: dict[str, Any] | None = None
-        if mt5_display_enabled:
-            stage_begin = time.monotonic()
-            mt5_display_payload = _write_mt5_display_output(
-                symbol=symbol,
-                base_level=base_level,
-                symbol_dir=symbol_dir,
-                mt5_dir=mt5_dir,
-                legacy_stub=legacy_stub,
-                display_payloads=display_bundle["display_payloads"],
-                auxiliary_payloads=auxiliary_payloads,
-                local_paths=local_paths,
-                l0_recent_count=mt5_display_l0_recent_count,
-                l1_recent_count=mt5_display_l1_recent_count,
-                l2_recent_count=mt5_display_l2_recent_count,
-                center_recent_count=mt5_display_center_recent_count,
-                bsp_recent_count=mt5_display_bsp_recent_count,
-            )
-            _time_stage("mt5_display_export", stage_begin)
-        else:
-            stage_timing["mt5_display_export"] = 0.0
-
-        high_level_result: dict[str, Any] | None = None
-        if higher_level_engine == "shadow":
-            _record_stage("sidepath_l0_to_l4_start")
-            stage_begin = time.monotonic()
-            high_level_result = run_sidepath_high_level(
-                display_bundle["full_l0"],
-                symbol=symbol,
-                base_level=base_level,
-                stub=legacy_stub,
-                symbol_dir=symbol_dir,
-                mt5_dir=mt5_dir,
-                mode="shadow",
-                _runtime_guard=args.get("_sidepath_runtime_guard"),
-            )
-            _time_stage("sidepath_shadow", stage_begin)
-
-        _finalize_broker_timing()
-        elapsed = time.monotonic() - started
-        result = {
-            "symbol": symbol,
-            "base_level": base_level,
-            "status": "ok",
-            "mode": incremental_plan["mode"],
-            "fetch_start": fetch_start_dt_used.strftime("%Y-%m-%d"),
-            "reason": reason,
-            "bars": len(analysis_rows),
-            "total_bars": len(merged_rows),
-            "L0": len(display_bundle["full_l0"]),
-            "L1": len(display_bundle["full_l1"]),
-            "L2": len(display_bundle["full_l2"]),
-            "auxiliary_files": sorted(auxiliary_payloads.keys()),
-            "mt5_display_file": bool(mt5_display_payload),
-            "mt5_display_counts": dict(mt5_display_payload.get("counts") or {}) if mt5_display_payload else {},
-            "l0_movement_file": str(local_paths.get("L0_movements") or ""),
-            "l0_movement_status": str(l0_movement_payload.get("status") or "ok"),
-            "l0_movement_counts": {
-                "segments": int(l0_movement_payload.get("segment_count") or 0),
-                "centers": int(l0_movement_payload.get("center_count") or 0),
-                "movements": int(l0_movement_payload.get("movement_count") or 0),
-                "walks": int(l0_movement_payload.get("walk_count") or 0),
-                "candidate_l1": int(l0_movement_payload.get("candidate_l1_count") or 0),
-                "candidate_l1_refined": int(l0_movement_payload.get("candidate_l1_refined_count") or 0),
-                "recursive_projection_levels": int(len(l0_movement_payload.get("recursive_projection") or [])),
-                "events": len(l0_movement_payload.get("events") or []),
-            },
-            "auxiliary_status": "disabled" if not auxiliary_enabled else ("warning" if auxiliary_failures else "ok"),
-            "auxiliary_failures": auxiliary_failures,
-            "continuity": continuity,
-            "cache_snapshot_metrics": dict(
-                getattr(incremental_plan.get("_logical_snapshot"), "metrics", {}) or {}
-            ),
-            "stage_timing": stage_timing,
-            "elapsed": round(elapsed, 1),
-        }
-        if high_level_result is not None:
-            result.update(
-                {
-                    "higher_level_engine": "shadow",
-                    "authoritative_higher_level_engine": "legacy",
-                    "high_level_engine_status": str(high_level_result.get("status") or "complete"),
-                    "high_level_engine_manifest_path": str(high_level_result.get("manifest_path") or ""),
-                    "high_level_engine_quality_gate": dict(high_level_result.get("quality_gate") or {}),
-                    "high_level_engine_counts": dict(high_level_result.get("counts") or {}),
-                }
-            )
-        return result
     except Exception as e:
         _record_stage("failed", error=str(e)[:500])
         failure = {
@@ -1033,6 +952,8 @@ def _process_symbol_unlocked(args: dict) -> dict:
             "traceback": traceback.format_exc(),
             "elapsed": round(time.monotonic() - started, 1),
         }
+        if getattr(e, "failure_class", None) == "deterministic_contract":
+            failure["failure_class"] = "deterministic_contract"
         if type(e).__name__ in {"Mt5BrokerTimeout", "Mt5BrokerTerminalCallFailed", "Mt5BrokerStaleGeneration"}:
             failure.update({"broker_timeout": True, "timeout_phase": "fetch"})
         return failure
@@ -1041,9 +962,7 @@ def _process_symbol_unlocked(args: dict) -> dict:
 def process_symbol(args: dict) -> dict:
     """Process one symbol with recovery/lock ownership at the read boundary."""
 
-    engine = str(args.get("higher_level_engine", "sidepath") or "sidepath").strip().lower()
-    if engine not in {"sidepath", "shadow"}:
-        return _process_symbol_unlocked(args)
+    resolve_higher_level_engine(args.get("higher_level_engine", "sidepath"))
     symbol = str(args["symbol"])
     base_level = str(args["base_level"])
     output_dir = Path(args["output_dir"])
@@ -1184,8 +1103,9 @@ def _supervised_worker_entry(
             except (OSError, ValueError):
                 pass
 
-def _timeout_result(job: dict, timeout_seconds: float, elapsed: float) -> dict:
+def _timeout_result(job: dict, timeout_seconds: float, elapsed: float, *, expected_pid: int | None = None) -> dict:
     message = f"job timed out after {timeout_seconds:g} seconds"
+    progress = read_job_progress(job, expected_pid=expected_pid)
     return {
         "symbol": job.get("symbol", "?"),
         "base_level": job.get("base_level", "?"),
@@ -1196,6 +1116,11 @@ def _timeout_result(job: dict, timeout_seconds: float, elapsed: float) -> dict:
         "reason": message,
         "error": message,
         "timed_out": True,
+        "last_stage": progress.get("stage", ""),
+        "stage_timing": progress.get("stage_timing", {}),
+        "sidepath_stage_timing": progress.get("sidepath_stage_timing", {}),
+        "diagnostic_stack_path": progress.get("diagnostic_stack_path", ""),
+        "diagnostic_trace_path": progress.get("diagnostic_trace_path", ""),
         "timeout_phase": "job",
         "timeout_seconds": timeout_seconds,
         "bars": 0,
@@ -1204,19 +1129,14 @@ def _timeout_result(job: dict, timeout_seconds: float, elapsed: float) -> dict:
     }
 
 
-def _mark_job_timeout_progress(job: dict, timeout_seconds: float, elapsed: float) -> None:
+def _mark_job_timeout_progress(job: dict, timeout_seconds: float, elapsed: float, *, expected_pid: int | None = None) -> None:
     """Persist timeout observability without requiring a live worker."""
     try:
         symbol = str(job.get("symbol", "?"))
         base_level = str(job.get("base_level", "?"))
         stub = build_symbol_level_stub(symbol, base_level)
         progress_path = Path(job["output_dir"]) / stub / f"{stub}_progress.json"
-        payload: dict[str, Any] = {}
-        if progress_path.exists():
-            try:
-                payload = json.loads(progress_path.read_text(encoding="utf-8"))
-            except Exception:
-                payload = {}
+        payload = read_job_progress(job, expected_pid=expected_pid)
         previous_stage = payload.get("stage")
         payload.update(
             {
@@ -1760,7 +1680,9 @@ def _router_worker_entry(
                 request_timeout_seconds=float(job.get("fetch_chunk_timeout_seconds", broker_config.get("request_timeout_seconds", 120)) or 120),
                 restart_count=int(broker_config.get("restart_count", 0) or 0),
             )
-        result = worker_fn(job)
+        with worker_diagnostics(job):
+            with worker_output_log(job):
+                result = worker_fn(job)
         if not isinstance(result, dict):
             result = {
                 "symbol": job.get("symbol", "?"),
@@ -1800,6 +1722,7 @@ def _run_jobs_router(
     timeout: float,
     *,
     broker_supervisor=None,
+    progress_callback=None,
 ) -> list[dict]:
     """Parent router for worker RPCs and one generation-scoped broker Pipe."""
     pending_jobs = list(jobs)
@@ -1973,12 +1896,16 @@ def _run_jobs_router(
                     "terminal": False,
                     "hard_wall_deadline": started + final_job_wall_timeout_seconds,
                 }
+                emit_progress(progress_callback, "job_started", job,
+                              worker_pid=proc.pid, started_monotonic=started)
             except Exception as exc:
                 try:
                     parent_conn.close(); child_conn.close(); proc.close()
                 except Exception:
                     pass
-                results.append(_failure(job, f"failed to start job: {exc}"))
+                failure = _failure(job, f"failed to start job: {exc}")
+                results.append(failure)
+                emit_progress(progress_callback, "job_finished", job, result=failure, elapsed=0.0)
 
     def _mark_unknown(record: dict[str, Any], now: float | None = None) -> None:
         """Enter UNKNOWN once; repeated broken-pipe errors do not reset it."""
@@ -2133,6 +2060,8 @@ def _run_jobs_router(
             record["result_received"] = str(reason) == "result" or bool(record.get("result_received"))
             record["final_reason"] = str(reason)
             results.append(payload)
+            emit_progress(progress_callback, "job_finished", record["job"], result=payload,
+                          elapsed=max(0.0, time.monotonic() - record["started"]))
             token = record.get("token")
             if token in active:
                 active.pop(token, None)
@@ -2316,6 +2245,7 @@ def _run_jobs_router(
             failure = _failure(job, broker_fatal_error)
             failure.update({"broker_fatal": True, "broker_fatal_error": broker_fatal_error})
             results.append(failure)
+            emit_progress(progress_callback, "job_finished", job, result=failure, elapsed=0.0)
         for token, record in list(active.items()):
             if record.get("_finalized") or record.get("_finalizing"):
                 continue
@@ -2538,6 +2468,21 @@ def _run_jobs_router(
             for token, record in list(active.items()):
                 if token not in active:
                     continue
+                if progress_callback is None:
+                    report_job_heartbeat(record, _analysis_elapsed(record, now), analysis_timeout, now)
+                elif now - float(record.get("last_console_progress") or 0.0) >= 1.0:
+                    record["last_console_progress"] = now
+                    worker_pid = record["proc"].pid
+                    emit_progress(
+                        progress_callback, "job_progress", record["job"],
+                        worker_pid=worker_pid, phase=record.get("phase"),
+                        fetch_state=("active" if record.get("rpc") is not None and record.get("rpc") is broker_busy
+                                     else "queued" if record.get("rpc") is not None else ""),
+                        process_alive=_router_process_alive(record["proc"]),
+                        analysis_elapsed=_analysis_elapsed(record, now),
+                        elapsed=max(0.0, now - record["started"]),
+                        progress=read_job_progress(record["job"], expected_pid=worker_pid),
+                    )
                 stage_deadline = record.get("stage_read_deadline")
                 if isinstance(stage_deadline, (int, float)) and now >= float(stage_deadline):
                     timeout_result = _failure(record["job"], "stage read exceeded deadline", timeout_phase="stage_read")
@@ -2576,10 +2521,11 @@ def _run_jobs_router(
                     continue
                 if phase == "analysis" and analysis_timeout > 0 and _analysis_elapsed(record, now) >= analysis_timeout:
                     elapsed = _analysis_elapsed(record, now)
-                    _mark_job_timeout_progress(record["job"], analysis_timeout, elapsed)
-                    timeout_result = _timeout_result(record["job"], analysis_timeout, elapsed)
+                    worker_pid = record["proc"].pid
+                    timeout_result = _timeout_result(record["job"], analysis_timeout, elapsed, expected_pid=worker_pid)
                     timeout_result.update({"timeout_phase": "analysis", "analysis_elapsed": round(elapsed, 6)})
                     _finalize_once(record, timeout_result, "analysis_timeout")
+                    _mark_job_timeout_progress(record["job"], analysis_timeout, elapsed, expected_pid=worker_pid)
                     made_progress = True
                     continue
             if active and not made_progress:
@@ -2609,12 +2555,13 @@ def _run_jobs_supervised(
     timeout: float,
     *,
     broker_supervisor=None,
+    progress_callback=None,
 ) -> list[dict]:
     """Route real brokers through parent RPC; keep an explicit legacy fake seam."""
     if broker_supervisor is not None and callable(getattr(broker_supervisor, "router_channels", None)):
-        return _run_jobs_router(jobs, worker_fn, max_workers, timeout, broker_supervisor=broker_supervisor)
+        return _run_jobs_router(jobs, worker_fn, max_workers, timeout, broker_supervisor=broker_supervisor, progress_callback=progress_callback)
     if broker_supervisor is None:
-        return _run_jobs_router(jobs, worker_fn, max_workers, timeout, broker_supervisor=None)
+        return _run_jobs_router(jobs, worker_fn, max_workers, timeout, broker_supervisor=None, progress_callback=progress_callback)
     return _run_jobs_supervised_legacy(jobs, worker_fn, max_workers, timeout, broker_supervisor=broker_supervisor)
 
 
@@ -2640,6 +2587,8 @@ def run_cycle(
     broker_enabled: bool = False,
     stage_read_timeout_seconds: float = DEFAULT_STAGE_READ_TIMEOUT_SECONDS,
     final_job_wall_timeout_seconds: float = DEFAULT_FINAL_JOB_WALL_TIMEOUT_SECONDS,
+    progress_callback=None,
+    broker_mt5_files_dir: Path | None = None,
 ) -> dict:
     jobs: list[dict] = []
     configuration_failures: list[dict[str, Any]] = []
@@ -2715,6 +2664,14 @@ def run_cycle(
                 "final_job_wall_timeout_seconds": float(final_job_wall_timeout_seconds),
             })
 
+    for index, job in enumerate(jobs):
+        job["_router_job_id"] = f"{job['symbol']}:{job['base_level']}:{index}"
+        if progress_callback is not None:
+            job["_console_progress"] = True
+    emit_progress(progress_callback, "cycle_jobs", None,
+                  jobs=[{"job_id": job["_router_job_id"], "symbol": job["symbol"],
+                         "base_level": job["base_level"]} for job in jobs],
+                  configuration_failures=configuration_failures)
     total_input = len(symbols) * len(base_levels)
     total = len(jobs)
     # MT5 I/O is serialized in the cycle broker; keep CPU analysis bounded so
@@ -2729,7 +2686,7 @@ def run_cycle(
             from mt5_sync_support.mt5_broker import Mt5BrokerSupervisor
 
             broker_supervisor = Mt5BrokerSupervisor(
-                mt5_files_dir=mt5_dir,
+                mt5_files_dir=broker_mt5_files_dir if broker_mt5_files_dir is not None else mt5_dir,
                 stage_root=output_dir / "_mt5_broker_stage",
             )
             for job in jobs:
@@ -2738,6 +2695,8 @@ def run_cycle(
         use_supervisor = broker_supervisor is not None or job_timeout_seconds > 0
         if use_supervisor:
             supervisor_kwargs = {}
+            if progress_callback is not None:
+                supervisor_kwargs["progress_callback"] = progress_callback
             if broker_supervisor is not None:
                 supervisor_kwargs["broker_supervisor"] = broker_supervisor
             timeout = float(job_timeout_seconds or 600.0) if broker_supervisor is not None else float(job_timeout_seconds)
@@ -2756,6 +2715,8 @@ def run_cycle(
                     result = future.result()
                     results.append(result)
                     completed += 1
+                    emit_progress(progress_callback, "job_finished", result,
+                                  result=result, elapsed=float(result.get("elapsed") or 0.0))
     finally:
         if broker_supervisor is not None:
             broker_supervisor.stop()
@@ -2783,9 +2744,7 @@ def run_cycle(
         # the implementation version.
         "flow": "ver7_mt5_sync",
         "higher_level_engine": resolve_higher_level_engine(higher_level_engine),
-        "authoritative_higher_level_engine": (
-            "sidepath_same_level" if resolve_higher_level_engine(higher_level_engine) == "sidepath" else "legacy"
-        ),
+        "authoritative_higher_level_engine": "sidepath_same_level",
         "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "total_jobs": total,
         "total_input_configurations": total_input,

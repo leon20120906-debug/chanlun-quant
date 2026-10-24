@@ -1,0 +1,269 @@
+{
+  "source": "Saved XAUUSD 2026-10-03 full input, original segments 6126-6137; local indices normalized",
+  "segments": [
+    {
+      "begin_idx": 621176,
+      "dir": "UP",
+      "end_idx": 621317,
+      "high": 4177.27,
+      "idx": 1,
+      "is_sure": true,
+      "low": 4133.46,
+      "name": "seg1",
+      "p1": 4133.46,
+      "p2": 4177.27,
+      "t1": "2026-10-02 04:10:00",
+      "t2": "2026-10-02 06:31:00",
+      "source_level": "L0_input",
+      "source_level_local_indices": [
+        1
+      ],
+      "source_root_l0_segment_indices": [
+        1
+      ],
+      "direction": "up"
+    },
+    {
+      "begin_idx": 621317,
+      "dir": "DOWN",
+      "end_idx": 621334,
+      "high": 4177.27,
+      "idx": 2,
+      "is_sure": true,
+      "low": 4171.4,
+      "name": "seg2",
+      "p1": 4177.27,
+      "p2": 4171.4,
+      "t1": "2026-10-02 06:31:00",
+      "t2": "2026-10-02 06:48:00",
+      "source_level": "L0_input",
+      "source_level_local_indices": [
+        2
+      ],
+      "source_root_l0_segment_indices": [
+        2
+      ],
+      "direction": "down"
+    },
+    {
+      "begin_idx": 621334,
+      "dir": "UP",
+      "end_idx": 621418,
+      "high": 4191.74,
+      "idx": 3,
+      "is_sure": true,
+      "low": 4171.4,
+      "name": "seg3",
+      "p1": 4171.4,
+      "p2": 4191.74,
+      "t1": "2026-10-02 06:48:00",
+      "t2": "2026-10-02 08:12:00",
+      "source_level": "L0_input",
+      "source_level_local_indices": [
+        3
+      ],
+      "source_root_l0_segment_indices": [
+        3
+      ],
+      "direction": "up"
+    },
+    {
+      "begin_idx": 621418,
+      "dir": "DOWN",
+      "end_idx": 621524,
+      "high": 4191.74,
+      "idx": 4,
+      "is_sure": true,
+      "low": 4177.25,
+      "name": "seg4",
+      "p1": 4191.74,
+      "p2": 4177.25,
+      "t1": "2026-10-02 08:12:00",
+      "t2": "2026-10-02 09:58:00",
+      "source_level": "L0_input",
+      "source_level_local_indices": [
+        4
+      ],
+      "source_root_l0_segment_indices": [
+        4
+      ],
+      "direction": "down"
+    },
+    {
+      "begin_idx": 621524,
+      "dir": "UP",
+      "end_idx": 621594,
+      "high": 4196.17,
+      "idx": 5,
+      "is_sure": true,
+      "low": 4177.25,
+      "name": "seg5",
+      "p1": 4177.25,
+      "p2": 4196.17,
+      "t1": "2026-10-02 09:58:00",
+      "t2": "2026-10-02 11:08:00",
+      "source_level": "L0_input",
+      "source_level_local_indices": [
+        5
+      ],
+      "source_root_l0_segment_indices": [
+        5
+      ],
+      "direction": "up"
+    },
+    {
+      "begin_idx": 621594,
+      "dir": "DOWN",
+      "end_idx": 621633,
+      "high": 4196.17,
+      "idx": 6,
+      "is_sure": true,
+      "low": 4179.09,
+      "name": "seg6",
+      "p1": 4196.17,
+      "p2": 4179.09,
+      "t1": "2026-10-02 11:08:00",
+      "t2": "2026-10-02 11:47:00",
+      "source_level": "L0_input",
+      "source_level_local_indices": [
+        6
+      ],
+      "source_root_l0_segment_indices": [
+        6
+      ],
+      "direction": "down"
+    },
+    {
+      "begin_idx": 621633,
+      "dir": "UP",
+      "end_idx": 621659,
+      "high": 4188.34,
+      "idx": 7,
+      "is_sure": true,
+      "low": 4179.09,
+      "name": "seg7",
+      "p1": 4179.09,
+      "p2": 4188.34,
+      "t1": "2026-10-02 11:47:00",
+      "t2": "2026-10-02 12:13:00",
+      "source_level": "L0_input",
+      "source_level_local_indices": [
+        7
+      ],
+      "source_root_l0_segment_indices": [
+        7
+      ],
+      "direction": "up"
+    },
+    {
+      "begin_idx": 621659,
+      "dir": "DOWN",
+      "end_idx": 621727,
+      "high": 4188.34,
+      "idx": 8,
+      "is_sure": true,
+      "low": 4165.77,
+      "name": "seg8",
+      "p1": 4188.34,
+      "p2": 4165.77,
+      "t1": "2026-10-02 12:13:00",
+      "t2": "2026-10-02 13:21:00",
+      "source_level": "L0_input",
+      "source_level_local_indices": [
+        8
+      ],
+      "source_root_l0_segment_indices": [
+        8
+      ],
+      "direction": "down"
+    },
+    {
+      "begin_idx": 621727,
+      "dir": "UP",
+      "end_idx": 621775,
+      "high": 4188.14,
+      "idx": 9,
+      "is_sure": true,
+      "low": 4165.77,
+      "name": "seg9",
+      "p1": 4165.77,
+      "p2": 4188.14,
+      "t1": "2026-10-02 13:21:00",
+      "t2": "2026-10-02 14:09:00",
+      "source_level": "L0_input",
+      "source_level_local_indices": [
+        9
+      ],
+      "source_root_l0_segment_indices": [
+        9
+      ],
+      "direction": "up"
+    },
+    {
+      "begin_idx": 621775,
+      "dir": "DOWN",
+      "end_idx": 622063,
+      "high": 4188.14,
+      "idx": 10,
+      "is_sure": true,
+      "low": 4124.99,
+      "name": "seg10",
+      "p1": 4188.14,
+      "p2": 4124.99,
+      "t1": "2026-10-02 14:09:00",
+      "t2": "2026-10-02 18:57:00",
+      "source_level": "L0_input",
+      "source_level_local_indices": [
+        10
+      ],
+      "source_root_l0_segment_indices": [
+        10
+      ],
+      "direction": "down"
+    },
+    {
+      "begin_idx": 622063,
+      "dir": "UP",
+      "end_idx": 622276,
+      "high": 4149.62,
+      "idx": 11,
+      "is_sure": false,
+      "low": 4124.99,
+      "name": "seg11",
+      "p1": 4124.99,
+      "p2": 4149.62,
+      "t1": "2026-10-02 18:57:00",
+      "t2": "2026-10-02 22:30:00",
+      "source_level": "L0_input",
+      "source_level_local_indices": [
+        11
+      ],
+      "source_root_l0_segment_indices": [
+        11
+      ],
+      "direction": "up"
+    },
+    {
+      "begin_idx": 622276,
+      "dir": "DOWN",
+      "end_idx": 622362,
+      "high": 4149.62,
+      "idx": 12,
+      "is_sure": false,
+      "low": 4132.87,
+      "name": "seg12",
+      "p1": 4149.62,
+      "p2": 4132.87,
+      "t1": "2026-10-02 22:30:00",
+      "t2": "2026-10-02 23:56:00",
+      "source_level": "L0_input",
+      "source_level_local_indices": [
+        12
+      ],
+      "source_root_l0_segment_indices": [
+        12
+      ],
+      "direction": "down"
+    }
+  ]
+}

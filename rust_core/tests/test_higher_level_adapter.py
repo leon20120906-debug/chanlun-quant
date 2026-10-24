@@ -474,87 +474,33 @@ def test_module_auto_adds_local_ver5_src_to_sys_path() -> None:
 
 
 @pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        ("legacy", "legacy"),
-        (" SHADOW ", "shadow"),
-        ("SidePath", "sidepath"),
-    ],
+    "value",
+    [None, "", "SidePath"],
 )
-def test_resolve_higher_level_engine(value: str, expected: str) -> None:
-    assert higher_level.resolve_higher_level_engine(value) == expected
+def test_resolve_higher_level_engine(value: object) -> None:
+    assert higher_level.resolve_higher_level_engine(value) == "sidepath"
 
 
-def test_resolve_higher_level_engine_rejects_invalid_value() -> None:
-    with pytest.raises(ValueError, match="legacy\\|shadow\\|sidepath"):
-        higher_level.resolve_higher_level_engine("broken")
+@pytest.mark.parametrize("value", ["legacy", "shadow", "broken"])
+def test_resolve_higher_level_engine_rejects_retired_or_invalid_value(value: str) -> None:
+    with pytest.raises(ValueError, match="must be sidepath"):
+        higher_level.resolve_higher_level_engine(value)
 
 
-def test_run_sidepath_high_level_legacy_returns_disabled(tmp_path: Path) -> None:
-    result = higher_level.run_sidepath_high_level(
-        [],
-        symbol="XAUUSD",
-        base_level="1M",
-        stub="XAUUSD_KL_TYPE_K_1M",
-        symbol_dir=tmp_path / "symbol",
-        mt5_dir=tmp_path / "mt5",
-        mode="legacy",
-    )
-
-    assert result == {
-        "engine": "legacy",
-        "status": "disabled",
-        "authoritative": "legacy",
-        "counts": {"L0": 0, "L1": 0, "L2": 0, "L3": 0, "L4": 0},
-        "manifest_path": "",
-        "quality_gate": {},
-        "published_paths": {},
-        "signal_status": "disabled",
-        "signal_failures": {},
-    }
-
-
-def test_run_sidepath_high_level_shadow_uses_isolated_output_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    symbol_dir = tmp_path / "symbol"
-    mt5_dir = tmp_path / "mt5"
-    stub = "XAUUSD_KL_TYPE_K_1M"
-    shadow_dir = symbol_dir / higher_level.SHADOW_OUTPUT_DIRNAME
-    manifest_path = shadow_dir / f"{stub}_L0_to_L4_sidepath_manifest.json"
-    shadow_dir.mkdir(parents=True)
-
-    def fake_job(segments, **kwargs):  # type: ignore[no-untyped-def]
-        assert kwargs["output_dir"] == shadow_dir
-        assert kwargs["mt5_shadow_dir"] is None
-        assert kwargs["mt5_publish_dir"] is None
-        manifest = _fake_bundle()["manifest"]
-        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-        return {
-            "status": "complete",
-            "manifest": manifest,
-            "paths": {"manifest": str(manifest_path)},
-            "mt5_published_paths": {},
-        }
-
-    monkeypatch.setattr(higher_level, "run_l0_to_l4_sidepath_job", fake_job)
-
-    result = higher_level.run_sidepath_high_level(
-        [{"idx": 1}],
-        symbol="XAUUSD",
-        base_level="1M",
-        stub=stub,
-        symbol_dir=symbol_dir,
-        mt5_dir=mt5_dir,
-        mode="shadow",
-    )
-
-    assert result["engine"] == "shadow"
-    assert result["status"] == "complete"
-    assert result["authoritative"] == "legacy"
-    assert result["counts"] == {"L0": 5, "L1": 3, "L2": 2, "L3": 1, "L4": 1}
-    assert result["manifest_path"] == str(manifest_path)
-    assert result["quality_gate"]["sidepath_core_stable"] is True
-    assert result["published_paths"] == {}
-    assert not mt5_dir.exists()
+@pytest.mark.parametrize("mode", ["legacy", "shadow"])
+def test_run_sidepath_high_level_rejects_retired_modes(tmp_path: Path, mode: str) -> None:
+    with pytest.raises(ValueError, match="must be sidepath"):
+        higher_level.run_sidepath_high_level(
+            [],
+            symbol="XAUUSD",
+            base_level="1M",
+            stub="XAUUSD_KL_TYPE_K_1M",
+            symbol_dir=tmp_path / "symbol",
+            mt5_dir=tmp_path / "mt5",
+            mode=mode,
+        )
+    assert not (tmp_path / "symbol").exists()
+    assert not (tmp_path / "mt5").exists()
 
 
 def test_run_sidepath_high_level_sidepath_publishes_and_keeps_audit_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1261,6 +1207,60 @@ def test_online_prefix_helper_reports_rule_upgrade_warmup_and_never_emits(
         result["historical_annotations"][0]["state"]
         == "BACKFILLED_HISTORICAL_ANCHOR"
     )
+
+
+@pytest.mark.parametrize("invalid_bundle", [None, "future", "unavailable"])
+def test_online_prefix_helper_same_bar_rule_upgrade_warms_up_and_never_emits(tmp_path, invalid_bundle):
+    import calendar
+    from datetime import datetime
+    from chan_bsp.events import BSP_RULES_REVISION, bsp_event_revision
+    from chan_bsp.online.orchestrator import OnlineBspOrchestrator
+
+    state_path = tmp_path / "online-state.json"
+    old_revision = "chan-l1-bsp-history-all-families-current-nesting-l0-movement-v10"
+    old_bundle = _online_first_event_bundle(snapshot_revision="sha256:same-snapshot", ready=False)
+    old_bundle["events"][0]["revisions"]["bsp_rules_revision"] = old_revision
+    old_bundle["events"][0]["event_revision"] = bsp_event_revision(old_bundle["events"][0])
+    old_clock = {
+        "as_of_bar_seq": calendar.timegm(datetime(2026, 1, 1, 9, 1).utctimetuple()),
+        "as_of_bar_close_time": "2026-01-01 09:02:00", "generation_seq": 1,
+        "snapshot_revision": "sha256:same-snapshot", "rules_revision": old_revision,
+    }
+    OnlineBspOrchestrator(symbol="XAUUSD", base_level="1M", state_path=state_path).observe(
+        event_bundle=old_bundle, clock=old_clock,
+    )
+    current_bundle = _online_first_event_bundle(snapshot_revision="sha256:same-snapshot", ready=True)
+    if invalid_bundle == "future":
+        current_bundle["events"][0]["locator_confirmation"]["confirmed_at"] = "2026-01-01 09:03:00"
+        current_bundle["events"][0]["event_revision"] = bsp_event_revision(current_bundle["events"][0])
+    elif invalid_bundle == "unavailable":
+        current_bundle["status"] = "unavailable"
+        current_bundle["reason"] = "test_missing_current_evidence"
+    result = higher_level._observe_official_bsp_prefix(
+        event_bundle=current_bundle, symbol="XAUUSD", base_level="1M",
+        state_path=state_path, klines=[{"time": "2026-01-01 09:01:00"}],
+    )
+    if invalid_bundle:
+        assert result["observation_status"] == "blocked"
+        assert result["current_decision"]["emitted"] is False
+        assert result["outbox"] == [] and result["open_setups"] == []
+        assert result["last_clock"] == old_clock
+        assert result["pending_blocked_gap_recovery"] is True
+        return
+    assert result["observation_status"] == "rule_upgrade_warmup"
+    assert result["last_clock"]["rules_revision"] == BSP_RULES_REVISION
+    assert result["last_clock"]["as_of_bar_seq"] == old_clock["as_of_bar_seq"]
+    assert result["current_decision"]["emitted"] is False
+    assert result["outbox"] == [] and result["open_setups"] == []
+    assert result["signal_journal"][-1]["reason"] == "rules_revision_changed"
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted["last_clock"]["rules_revision"] == BSP_RULES_REVISION
+    assert persisted["pending_rules_upgrade"] is False
+    duplicate = higher_level._observe_official_bsp_prefix(
+        event_bundle=current_bundle, symbol="XAUUSD", base_level="1M",
+        state_path=state_path, klines=[{"time": "2026-01-01 09:01:00"}],
+    )
+    assert duplicate["observation_status"] == "no_new_closed_bar"
 
 
 def test_online_prefix_helper_persists_contract_failure_as_causal_gap(

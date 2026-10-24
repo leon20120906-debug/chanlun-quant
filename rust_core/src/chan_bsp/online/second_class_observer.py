@@ -290,6 +290,23 @@ def observe_prospective_second_class_setups(
         departure_fp = fingerprints.get(_idx(departure), "")
         if not departure_fp:
             continue
+        # Reuse the formal detector's hard anchor rule before any L0 locator
+        # work.  The projected tail's full high/low catches an intratail break
+        # that an endpoint-only comparison would miss.
+        from ..second_class import (
+            _second_class_extreme_gate,
+            _second_class_first_extreme,
+        )
+
+        first_extreme = _second_class_first_extreme(anchor, anchor_leg, side)
+        return_extreme = tail.get("low" if side == "buy" else "high")
+        extreme_gate = _second_class_extreme_gate(
+            side=side,
+            first_extreme=first_extreme,
+            return_extreme=return_extreme,
+        )
+        if extreme_gate["passed"] is not True:
+            continue
         locator = (
             strict_tail_l0_divergence_evidence(
                 tail=tail,

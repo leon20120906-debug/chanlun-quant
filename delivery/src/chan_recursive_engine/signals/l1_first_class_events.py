@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, Mapping, Sequence
 
 from .hierarchy import segment_net_direction
-from .l1_centers import L1Center, _segment_idx
+from .l1_centers import L1Center, _segment_idx, _segment_low_high
 from .l1_divergence_evidence import (
     _comparison_object_payload,
     _l0_sub_level_divergence_confirmed,
@@ -29,20 +29,22 @@ def _leg_price_extreme(
         return 0.0, {}, "p2"
     normalized = str(direction or "").strip().lower()
     if normalized == "up":
-        best = max(
+        qualification_extreme = max(_segment_low_high(item)[1] for item in rows)
+        marker = max(
             rows,
             key=lambda item: max(_as_float(item.get("p1")), _as_float(item.get("p2"))),
         )
-        p1 = _as_float(best.get("p1"))
-        p2 = _as_float(best.get("p2"))
-        return (p1, best, "p1") if p1 >= p2 else (p2, best, "p2")
-    best = min(
+        p1 = _as_float(marker.get("p1"))
+        p2 = _as_float(marker.get("p2"))
+        return qualification_extreme, marker, "p1" if p1 >= p2 else "p2"
+    qualification_extreme = min(_segment_low_high(item)[0] for item in rows)
+    marker = min(
         rows,
         key=lambda item: min(_as_float(item.get("p1")), _as_float(item.get("p2"))),
     )
-    p1 = _as_float(best.get("p1"))
-    p2 = _as_float(best.get("p2"))
-    return (p1, best, "p1") if p1 <= p2 else (p2, best, "p2")
+    p1 = _as_float(marker.get("p1"))
+    p2 = _as_float(marker.get("p2"))
+    return qualification_extreme, marker, "p1" if p1 <= p2 else "p2"
 
 def _first_class_candidate_payload(
     *,
@@ -152,7 +154,9 @@ def _first_class_candidate_payload(
         "bsp_type": bsp_type,
         "event_segment": dict(event_segment),
         "endpoint": endpoint,
-        "event_price": float(current_extreme),
+        # Keep the public marker on the existing endpoint/time pair.  The
+        # full-envelope price is qualification evidence, not a moved endpoint.
+        "event_price": _as_float(event_segment.get(endpoint)),
         "reference_center": reference_center,
         "evidence": evidence,
     }

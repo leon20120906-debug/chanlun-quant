@@ -954,9 +954,20 @@ class OnlineBspOrchestrator:
     ) -> dict[str, Any]:
         events = self._validate_bundle(event_bundle, include_prospective=True)
         previous_clock = dict(self._state.get("last_clock") or {})
+        # A rule upgrade may rebuild the last closed prefix without a new bar.
+        # Accept that exact clock only for explicit warmup; the upgrade path
+        # cancels prior setups and never emits historical events.
+        same_bar_rule_upgrade = bool(
+            warmup
+            and previous_clock.get("rules_revision")
+            and str(previous_clock["rules_revision"]) != str(clock.get("rules_revision") or "")
+            and int(clock.get("as_of_bar_seq", -1)) == int(previous_clock.get("as_of_bar_seq", -1))
+            and str(clock.get("as_of_bar_close_time") or "") == str(previous_clock.get("as_of_bar_close_time") or "")
+            and int(clock.get("generation_seq", -1)) > int(previous_clock.get("generation_seq", -1))
+        )
         normalized_clock = validate_observation_clock(
             clock,
-            previous_clock=previous_clock or None,
+            previous_clock=None if same_bar_rule_upgrade else (previous_clock or None),
             events=events,
         )
         previous_rules_revision = str(previous_clock.get("rules_revision") or "")
@@ -1149,7 +1160,12 @@ class OnlineBspOrchestrator:
                     setup=setup,
                     to_state=target_state,
                     clock=normalized_clock,
-                    reason="prefix_event_evidence_state",
+                    reason=(
+                        str(dict(event.get("invalidation") or {}).get("reason")
+                            or "structural_event_hard_invalidated")
+                        if target_state == "CANCELLED"
+                        else "prefix_event_evidence_state"
+                    ),
                 )
             if target_state != "READY_NOW":
                 continue

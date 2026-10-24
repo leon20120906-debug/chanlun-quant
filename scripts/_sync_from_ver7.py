@@ -218,7 +218,6 @@ for domain, names in {
         "run_l0_to_l4_sidepath_batch.py",
         "run_l0_to_l4_sidepath_job.py",
         "generate_l0_to_l4_sidepath_bundle.py",
-        "compare_l0_to_l4_sidepath_with_main.py",
         "validate_sidepath_all_inputs.py",
         "check_l0_to_l4_sidepath_mt5_runtime.py",
         "diagnose_sidepath_anomalies.py",

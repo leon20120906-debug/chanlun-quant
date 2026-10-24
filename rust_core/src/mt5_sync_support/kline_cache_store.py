@@ -12,17 +12,16 @@ import os
 import shutil
 import struct
 from bisect import bisect_left, bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
-
-from .fetch import merge_kline_rows
 
 SCHEMA_VERSION = "mt5_kline_cache_store_v2"
 LEGACY_SCHEMA_VERSION = "mt5_kline_cache_store_v1"
 GENERATION_SCHEMA_VERSION = "mt5_kline_cache_generation_v2"
 CHUNK_SIZE = 1024
+MAX_DELTA_CHAIN = 16
 INDEX_MAGIC = b"MT5IDX02"
 INDEX_HEADER = struct.Struct("<8sQQQ")
 
@@ -186,6 +185,7 @@ class KlineCacheSnapshot:
     epoch_index: list[int]
     time_index: list[datetime]
     first_changed_ordinal: int | None = None
+    pending_delta_rows: list[dict[str, Any]] | None = None
 
     @property
     def closed_rows(self) -> list[dict[str, Any]]:
@@ -208,6 +208,7 @@ class KlineCacheSnapshot:
 
     def merge_fetched_rows(self, fetched: Sequence[Mapping[str, Any]]) -> tuple[bool, str, int]:
         """Apply an overlap/suffix fetch without rebuilding a second full dict list."""
+        self.pending_delta_rows = []
         incoming = [row for row in fetched if isinstance(row, Mapping)]
         if not incoming:
             return True, "empty_fetch", 0
@@ -228,14 +229,18 @@ class KlineCacheSnapshot:
             position = bisect_left(self.time_keys, key)
             if position < len(self.time_keys) and self.time_keys[position] == key:
                 if self.rows[position] != raw:
-                    self.rows[position] = raw if isinstance(raw, dict) else dict(raw)
+                    persisted = raw if isinstance(raw, dict) else dict(raw)
+                    self.rows[position] = persisted
+                    self.pending_delta_rows.append(dict(persisted))
                     changed += 1
                     first_changed = position if first_changed is None else min(first_changed, position)
                 continue
             if position < len(self.time_keys):
                 return False, "historical_gap_requires_full_validation", changed
+            persisted = raw if isinstance(raw, dict) else dict(raw)
             self.time_keys.insert(position, key)
-            self.rows.insert(position, raw if isinstance(raw, dict) else dict(raw))
+            self.rows.insert(position, persisted)
+            self.pending_delta_rows.append(dict(persisted))
             parsed = incoming_times[incoming_index]
             assert parsed is not None
             epoch = _epoch_us(parsed)
@@ -445,6 +450,31 @@ def _load_json(path: Path) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return None
+
+
+def _compact_delta_rows(
+    root: Path,
+    delta_names: Sequence[str],
+    appended_rows: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Collapse referenced overlay rows without copying the unchanged base."""
+    merged: dict[str, dict[str, Any]] = {}
+    for raw_name in delta_names:
+        payload = _load_json(root / Path(str(raw_name)).name)
+        delta_rows = payload.get("rows") if isinstance(payload, Mapping) else None
+        if not isinstance(delta_rows, list):
+            raise ValueError("referenced delta is unreadable during compaction")
+        for row in delta_rows:
+            if not isinstance(row, Mapping):
+                continue
+            key = str(row.get("time") or "").strip()
+            if key:
+                merged[key] = dict(row)
+    for row in appended_rows:
+        key = str(row.get("time") or "").strip()
+        if key:
+            merged[key] = dict(row)
+    return [merged[key] for key in sorted(merged)]
 
 
 def load_generation(symbol_dir: Path, stub: str) -> dict[str, Any] | None:
@@ -691,15 +721,38 @@ def load_logical_snapshot(
     )
     if epoch_index is None or len(epoch_index) != proof.row_count:
         return None
-    # Referenced deltas are merged once, with no caller-side second dict copy.
-    logical_rows: list[dict[str, Any]] = [row for row in rows if isinstance(row, dict)]
-    for raw_name in generation.get("deltas") or []:
+    # Apply every referenced delta to one timestamp index, then sort once.
+    # This is equivalent to repeated ``merge_kline_rows`` calls (later rows
+    # overwrite earlier rows and every persisted row is copied), without
+    # copying and sorting the full history once per delta file.
+    delta_names = list(generation.get("deltas") or [])
+    logical_rows: list[dict[str, Any]]
+    merged_by_time: dict[str, dict[str, Any]] | None = None
+    if delta_names:
+        merged_by_time = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("time") or "").strip()
+            if key:
+                merged_by_time[key] = dict(row)
+    for raw_name in delta_names:
         path = store_dir(symbol_dir, stub) / Path(str(raw_name)).name
         delta_payload = _load_json(path)
         delta_rows = delta_payload.get("rows") if isinstance(delta_payload, Mapping) else None
         if not isinstance(delta_rows, list):
             return None
-        logical_rows = merge_kline_rows([logical_rows, [row for row in delta_rows if isinstance(row, Mapping)]])
+        assert merged_by_time is not None
+        for row in delta_rows:
+            if not isinstance(row, Mapping):
+                continue
+            key = str(row.get("time") or "").strip()
+            if key:
+                merged_by_time[key] = dict(row)
+    if merged_by_time is None:
+        logical_rows = [row for row in rows if isinstance(row, dict)]
+    else:
+        logical_rows = [merged_by_time[key] for key in sorted(merged_by_time)]
     if int(proof.row_count) != len(logical_rows):
         return None
     time_keys = [_time_text(row) for row in logical_rows]
@@ -718,7 +771,7 @@ def load_logical_snapshot(
             strict=True,
             parse_times=True,
         )
-        if rebuilt is None or rebuilt[0] != proof:
+        if rebuilt is None or rebuilt[0] != replace(proof, strict=True):
             return None
         proof = rebuilt[0]
     elif any(left >= right for left, right in zip(time_keys, time_keys[1:])):
@@ -768,12 +821,26 @@ def load_logical_rows(
     generation = load_generation(symbol_dir, stub)
     if generation:
         delta_names = generation.get("deltas") or []
+        merged_by_time: dict[str, dict[str, Any]] | None = None
         for raw_name in delta_names:
             name = Path(str(raw_name)).name
             payload = _load_json(store_dir(symbol_dir, stub) / name)
             delta_rows = payload.get("rows") if isinstance(payload, Mapping) else None
             if isinstance(delta_rows, list):
-                rows = merge_kline_rows([rows, [dict(row) for row in delta_rows if isinstance(row, Mapping)]])
+                if merged_by_time is None:
+                    merged_by_time = {}
+                    for row in rows:
+                        key = str(row.get("time") or "").strip()
+                        if key:
+                            merged_by_time[key] = dict(row)
+                for row in delta_rows:
+                    if not isinstance(row, Mapping):
+                        continue
+                    key = str(row.get("time") or "").strip()
+                    if key:
+                        merged_by_time[key] = dict(row)
+        if merged_by_time is not None:
+            rows = [merged_by_time[key] for key in sorted(merged_by_time)]
     if before_dt is not None:
         filtered: list[dict[str, Any]] = []
         for row in rows:
@@ -885,6 +952,7 @@ def append_delta(
     stub: str,
     rows: Sequence[Mapping[str, Any]],
     base_row_count: int,
+    tail_rows: Sequence[Mapping[str, Any]] | None = None,
     symbol: str = "",
     base_level: str = "",
     logical_rows: Sequence[Mapping[str, Any]] | None = None,
@@ -912,22 +980,42 @@ def append_delta(
         )
     ):
         raise ValueError("append rows must be strictly increasing and timestamped")
-    digest = hashlib.sha256(
-        json.dumps(clean_rows, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()[:16]
-    name = f"{stub}_delta_{generation:08d}_{digest}.json"
-    _atomic_json(
-        root / name,
-        {
-            "schema_version": SCHEMA_VERSION,
-            "generation": generation,
-            "generation_epoch": generation_epoch,
-            "rows": clean_rows,
-        },
-    )
+    merged = logical_rows if isinstance(logical_rows, list) else (list(logical_rows) if logical_rows is not None else None)
     deltas = [Path(str(item)).name for item in previous.get("deltas") or []]
-    deltas.append(name)
-    tail = clean_rows[-256:]
+    previous_proof = _generation_proof(previous)
+    compact_chain = (
+        merged is not None
+        and time_keys is not None
+        and epoch_index is not None
+        and previous_proof is not None
+        and len(deltas) + (1 if clean_rows else 0) > MAX_DELTA_CHAIN
+    )
+    persisted_rows = (
+        _compact_delta_rows(root, deltas, clean_rows)
+        if compact_chain
+        else clean_rows
+    )
+    if persisted_rows:
+        digest = hashlib.sha256(
+            json.dumps(persisted_rows, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+        marker = "compact_" if compact_chain else ""
+        name = f"{stub}_delta_{generation:08d}_{marker}{digest}.json"
+        _atomic_json(
+            root / name,
+            {
+                "schema_version": SCHEMA_VERSION,
+                "generation": generation,
+                "generation_epoch": generation_epoch,
+                "rows": persisted_rows,
+            },
+        )
+        if compact_chain:
+            deltas = [name]
+        else:
+            deltas.append(name)
+    tail_source = tail_rows if tail_rows is not None else clean_rows
+    tail = [dict(row) for row in tail_source[-256:] if isinstance(row, Mapping)]
     _atomic_json(
         tail_snapshot_path(symbol_dir, stub),
         {
@@ -938,7 +1026,6 @@ def append_delta(
             "rows": tail,
         },
     )
-    merged = logical_rows if isinstance(logical_rows, list) else (list(logical_rows) if logical_rows is not None else None)
     if merged is not None:
         proof_result = _build_order_proof(
             merged,
@@ -950,13 +1037,12 @@ def append_delta(
             parse_times=False,
             time_keys=time_keys,
             epoch_index=epoch_index,
-            previous_proof=_generation_proof(previous),
+            previous_proof=previous_proof,
             first_changed_ordinal=first_changed_ordinal,
         )
     else:
         proof_result = None
     if proof_result is None:
-        previous_proof = _generation_proof(previous)
         if previous_proof is None:
             raise ValueError("append requires a valid generation proof")
         proof = KlineOrderProof(
@@ -1045,6 +1131,7 @@ __all__ = [
     "KlineCacheSnapshot",
     "KlineOrderProof",
     "LEGACY_SCHEMA_VERSION",
+    "MAX_DELTA_CHAIN",
     "SCHEMA_VERSION",
     "append_delta",
     "chunk_merkle_revision",

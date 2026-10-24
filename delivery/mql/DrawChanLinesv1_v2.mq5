@@ -196,7 +196,8 @@ string BuildRenderStateFingerprint(
       + IntegerToString(lineWidth) + "|"
       + IntegerToString((int)lineStyle) + "|"
       + IntegerToString((int)IncompleteLineStyle) + "|"
-      + IntegerToString(IncompleteLineWidth);
+      + IntegerToString(IncompleteLineWidth) + "|"
+      + "pending_preview_v1";
 }
 
 bool TryReadSlotMeta(string metaName, string &fingerprint, string &revision, int &objectCount)
@@ -279,13 +280,36 @@ bool ReadJsonFileText(string fileName, string &json)
 {
    json = "";
 
-   int handle = FileOpen(fileName, FILE_READ | FILE_BIN | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   int handle = FileOpen(fileName, FILE_READ | FILE_BIN | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE, 0, CP_UTF8);
    if(handle != INVALID_HANDLE)
    {
       int fileSize = (int)FileSize(handle);
       if(fileSize > 0)
+      {
+         if(IsStopped())
+         {
+            FileClose(handle);
+            return false;
+         }
+
+         ulong positionBefore = FileTell(handle);
+         ResetLastError();
          json = FileReadString(handle, fileSize);
-      FileClose(handle);
+         int readError = GetLastError();
+         ulong positionAfter = FileTell(handle);
+         bool readComplete = !IsStopped()
+            && readError == 0
+            && positionAfter >= positionBefore
+            && positionAfter - positionBefore >= (ulong)fileSize;
+         FileClose(handle);
+         if(!readComplete)
+         {
+            json = "";
+            return false;
+         }
+      }
+      else
+         FileClose(handle);
 
       if(StringFind(json, "\"segments\"") >= 0
          || StringFind(json, "\"final_segments\"") >= 0
@@ -299,16 +323,36 @@ bool ReadJsonFileText(string fileName, string &json)
    // Fallback for broker terminals/builds where binary string reads are
    // incomplete or where the JSON was written as text records. This is slower
    // than the binary fast path, but it preserves the original working behavior.
-   handle = FileOpen(fileName, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   handle = FileOpen(fileName, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE, 0, CP_UTF8);
    if(handle == INVALID_HANDLE)
       return false;
 
    json = "";
    while(!FileIsEnding(handle))
-      json += FileReadString(handle);
+   {
+      if(IsStopped())
+      {
+         FileClose(handle);
+         json = "";
+         return false;
+      }
+
+      ulong positionBefore = FileTell(handle);
+      ResetLastError();
+      string chunk = FileReadString(handle);
+      int readError = GetLastError();
+      ulong positionAfter = FileTell(handle);
+      if(IsStopped() || readError != 0 || positionAfter <= positionBefore)
+      {
+         FileClose(handle);
+         json = "";
+         return false;
+      }
+      json += chunk;
+   }
 
    FileClose(handle);
-   return true;
+   return StringLen(json) > 0;
 }
 
 
@@ -317,27 +361,68 @@ bool ReadJsonFilePrefix(string fileName, int maxBytes, string &jsonPrefix)
    jsonPrefix = "";
    int bytesToRead = MathMax(256, maxBytes);
 
-   int handle = FileOpen(fileName, FILE_READ | FILE_BIN | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   int handle = FileOpen(fileName, FILE_READ | FILE_BIN | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE, 0, CP_UTF8);
    if(handle != INVALID_HANDLE)
    {
       int fileSize = (int)FileSize(handle);
       if(fileSize > 0)
       {
          int count = MathMin(fileSize, bytesToRead);
+         if(IsStopped())
+         {
+            FileClose(handle);
+            return false;
+         }
+
+         ulong positionBefore = FileTell(handle);
+         ResetLastError();
          jsonPrefix = FileReadString(handle, count);
+         int readError = GetLastError();
+         ulong positionAfter = FileTell(handle);
+         bool readComplete = !IsStopped()
+            && readError == 0
+            && positionAfter >= positionBefore
+            && positionAfter - positionBefore >= (ulong)count;
+         FileClose(handle);
+         if(!readComplete)
+         {
+            jsonPrefix = "";
+            return false;
+         }
       }
-      FileClose(handle);
+      else
+         FileClose(handle);
       if(StringFind(jsonPrefix, "\"revision\"") >= 0)
          return true;
    }
 
-   handle = FileOpen(fileName, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   handle = FileOpen(fileName, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE, 0, CP_UTF8);
    if(handle == INVALID_HANDLE)
       return false;
 
    jsonPrefix = "";
    while(!FileIsEnding(handle) && StringLen(jsonPrefix) < bytesToRead)
-      jsonPrefix += FileReadString(handle);
+   {
+      if(IsStopped())
+      {
+         FileClose(handle);
+         jsonPrefix = "";
+         return false;
+      }
+
+      ulong positionBefore = FileTell(handle);
+      ResetLastError();
+      string chunk = FileReadString(handle);
+      int readError = GetLastError();
+      ulong positionAfter = FileTell(handle);
+      if(IsStopped() || readError != 0 || positionAfter <= positionBefore)
+      {
+         FileClose(handle);
+         jsonPrefix = "";
+         return false;
+      }
+      jsonPrefix += chunk;
+   }
    FileClose(handle);
    return StringLen(jsonPrefix) > 0;
 }
@@ -346,7 +431,7 @@ bool ReadJsonFileTail(string fileName, int maxBytes, string &jsonTail)
 {
    jsonTail = "";
    int bytesToRead = MathMax(4096, maxBytes);
-   int handle = FileOpen(fileName, FILE_READ | FILE_BIN | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   int handle = FileOpen(fileName, FILE_READ | FILE_BIN | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE, 0, CP_UTF8);
    if(handle == INVALID_HANDLE)
       return false;
 
@@ -354,10 +439,30 @@ bool ReadJsonFileTail(string fileName, int maxBytes, string &jsonTail)
    if(fileSize > 0)
    {
       int count = MathMin(fileSize, bytesToRead);
-      FileSeek(handle, fileSize - count, SEEK_SET);
+      if(IsStopped() || !FileSeek(handle, fileSize - count, SEEK_SET))
+      {
+         FileClose(handle);
+         return false;
+      }
+
+      ulong positionBefore = FileTell(handle);
+      ResetLastError();
       jsonTail = FileReadString(handle, count);
+      int readError = GetLastError();
+      ulong positionAfter = FileTell(handle);
+      bool readComplete = !IsStopped()
+         && readError == 0
+         && positionAfter >= positionBefore
+         && positionAfter - positionBefore >= (ulong)count;
+      FileClose(handle);
+      if(!readComplete)
+      {
+         jsonTail = "";
+         return false;
+      }
    }
-   FileClose(handle);
+   else
+      FileClose(handle);
    return StringLen(jsonTail) > 0;
 }
 
@@ -1623,24 +1728,24 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
    string cachedRevision = "";
    int cachedObjectCount = 0;
    bool hasMeta = TryReadSlotMeta(metaName, cachedFingerprint, cachedRevision, cachedObjectCount);
+   datetime now = TimeLocal();
+   bool reconcileDue = FullReconcileSeconds > 0 &&
+      (lastFullReconcile == 0 || now - lastFullReconcile >= FullReconcileSeconds);
    string probeRevision = "";
-   int probeExpectedCount = 0;
    string revisionProbe = "";
    bool snapshotReady = g_cycleSnapshotActive && g_cycleSnapshotProfile == g_activeProfile && StringLen(SnapshotJsonForSlot(slotName)) > 0;
    if(snapshotReady)
    {
       revisionProbe = SnapshotJsonForSlot(slotName);
       probeRevision = SnapshotRevisionForSlot(slotName);
-      probeExpectedCount = (int)StringToInteger(GetJsonValue(revisionProbe, "segment_count"));
    }
    else if(ReadJsonFilePrefix(fileName, RevisionProbeBytes, revisionProbe))
    {
       probeRevision = GetJsonValue(revisionProbe, "revision");
-      probeExpectedCount = (int)StringToInteger(GetJsonValue(revisionProbe, "segment_count"));
       string knownRevision = lastRevision;
       if(knownRevision == "" && hasMeta && cachedFingerprint == renderFingerprint)
          knownRevision = cachedRevision;
-      if(probeRevision != "" && probeRevision == knownRevision)
+      if(!reconcileDue && probeRevision != "" && probeRevision == knownRevision)
       {
          if(TrustCachedObjectsOnSwitch || SlotObjectsExist(actualPrefix, cachedObjectCount))
          {
@@ -1651,26 +1756,9 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
    }
 
    string json = "";
-   bool slotHasObjects = (ObjectFind(0, actualPrefix + "0") >= 0);
-   // MT5 can delete indicator-owned meta labels during a timeframe switch
-   // while preserving the trend-line objects. Existing lines are sufficient
-   // to use the tail path; requiring meta/lastRevision caused a full JSON scan
-   // and multi-second chart freeze on every period change.
-   bool useTailRead = slotHasObjects && probeRevision != "" && probeExpectedCount > 0;
-   if(useTailRead)
-   {
-      // FileSeek + FileReadString is unreliable for UTF-8 JSON on some MT5
-      // builds. Read once, then parse only the small suffix; this still avoids
-      // the expensive full segment-array scan and thousands of object checks.
-       if(snapshotReady)
-          json = SnapshotJsonForSlot(slotName);
-       else if(!ReadJsonFileText(fileName, json))
-          return DRAW_FAILED;
-      int tailChars = MathMin(16384, MathMax(4096, QuickTailReadBytes));
-      if(StringLen(json) > tailChars)
-         json = StringSubstr(json, StringLen(json) - tailChars);
-   }
-   else if(snapshotReady)
+   // A changed or unverified revision must reconcile the complete array.
+   // V30 source closure can revise historical rows outside any fixed tail.
+   if(snapshotReady)
       json = SnapshotJsonForSlot(slotName);
    else if(!ReadJsonFileText(fileName, json))
    {
@@ -1685,10 +1773,10 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
       return DRAW_FAILED;
    }
 
-   string revision = useTailRead ? probeRevision : GetJsonValue(json, "revision");
+   string revision = GetJsonValue(json, "revision");
    if(revision != "")
    {
-      if(hasMeta && cachedFingerprint == renderFingerprint && cachedRevision == revision)
+      if(!reconcileDue && hasMeta && cachedFingerprint == renderFingerprint && cachedRevision == revision)
       {
          if(TrustCachedObjectsOnSwitch || SlotObjectsExist(actualPrefix, cachedObjectCount))
          {
@@ -1699,7 +1787,6 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
    }
 
    string inner = json;
-   if(!useTailRead)
    {
       int segPos = FindSegmentArrayPosition(json);
       if(segPos < 0)
@@ -1708,7 +1795,7 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
          return DRAW_FAILED;
       }
       int bpos = StringFind(json, "[", segPos);
-      int epos = StringFind(json, "]", bpos);
+      int epos = (bpos < 0 ? -1 : FindMatchingJsonChar(json, bpos, 91, 93));
       if(bpos < 0 || epos < 0)
       {
          PrintFormat("[%s] segments 数组格式错误: %s", slotName, fileName);
@@ -1717,12 +1804,13 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
       inner = StringSubstr(json, bpos + 1, epos - bpos - 1);
    }
 
-   datetime now = TimeLocal();
-   bool fullReconcile = !slotHasObjects;
-   if(lastFullReconcile == 0)
-      lastFullReconcile = now;
-   if(!fullReconcile && FullReconcileSeconds > 0 && now - lastFullReconcile >= FullReconcileSeconds)
-      fullReconcile = true;
+   string previewInner = ExtractJsonArrayByKey(json, "preview_segments");
+   if(StringLen(Trim(previewInner)) > 0)
+   {
+      if(StringLen(Trim(inner)) > 0)
+         inner += ",";
+      inner += previewInner;
+   }
 
    string stagedNames[];
    bool stagedExisted[];
@@ -1734,7 +1822,8 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
    long stagedOldWidth[];
    long stagedOldStyle[];
    int stagedCount = 0;
-   int expectedCount = useTailRead ? probeExpectedCount : (int)StringToInteger(GetJsonValue(json, "segment_count"));
+   int expectedCount = (int)StringToInteger(GetJsonValue(json, "segment_count"))
+      + (int)StringToInteger(GetJsonValue(json, "preview_segment_count"));
    int stagingCapacity = MathMax(expectedCount, 1);
    ArrayResize(stagedNames, stagingCapacity);
    ArrayResize(stagedExisted, stagingCapacity);
@@ -1745,15 +1834,9 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
    ArrayResize(stagedOldColor, stagingCapacity);
    ArrayResize(stagedOldWidth, stagingCapacity);
    ArrayResize(stagedOldStyle, stagingCapacity);
-   int quickStartIndex = 0;
-   if(useTailRead)
-      quickStartIndex = MathMax(0, expectedCount - CountCompleteJsonObjects(inner));
-   else if(!fullReconcile && expectedCount > 0)
-      quickStartIndex = MathMax(0, expectedCount - MathMax(1, QuickTailSegmentCount));
-
    // ---- 增量更新：按索引对比，只改变化的部分 ----
    int p = 0;
-   int created = useTailRead ? quickStartIndex : 0;
+   int created = 0;
    int newObjects = 0;
    int updated = 0;
    int skipped = 0;
@@ -1766,9 +1849,9 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
          return DRAW_FAILED;
       }
 
-      int ostart = StringFind(inner, "{", p);
+      int ostart = StringFind(inner, StringFormat("%c", 123), p);
       if(ostart < 0) break;
-      int oend = StringFind(inner, "}", ostart);
+      int oend = FindMatchingJsonChar(inner, ostart, 123, 125);
       if(oend < 0)
       {
          PrintFormat("[%s] STAGING_ABORT incomplete segment object", slotName);
@@ -1778,12 +1861,6 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
       }
       string obj = StringSubstr(inner, ostart + 1, oend - ostart - 1);
       p = oend + 1;
-
-      if(created < quickStartIndex)
-      {
-         created++;
-         continue;
-      }
 
       string t1s = GetJsonValue(obj, "t1");
       string p1s = GetJsonValue(obj, "p1");
@@ -1803,8 +1880,9 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
       double p1 = (p1s == "" ? 0.0 : StringToDouble(p1s));
       double p2 = (p2s == "" ? 0.0 : StringToDouble(p2s));
       bool isSure = JsonBoolValue(obj, "is_sure", true);
-      ENUM_LINE_STYLE resolvedLineStyle = isSure ? lineStyle : IncompleteLineStyle;
-      int resolvedLineWidth = isSure ? lineWidth : MathMax(1, IncompleteLineWidth);
+      bool displayOnly = JsonBoolValue(obj, "display_only", false);
+      ENUM_LINE_STYLE resolvedLineStyle = displayOnly ? STYLE_DASH : (isSure ? lineStyle : IncompleteLineStyle);
+      int resolvedLineWidth = displayOnly ? 1 : (isSure ? lineWidth : MathMax(1, IncompleteLineWidth));
 
       string objName = actualPrefix + IntegerToString(created);
       int exists = ObjectFind(0, objName);
@@ -1874,7 +1952,7 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
              PrintFormat("[%s] STAGING_ABORT object creation failed", slotName);
              AbortStagingChanges(stagedNames, stagedExisted, stagedOldT1, stagedOldT2, stagedOldP1, stagedOldP2,
                                  stagedOldColor, stagedOldWidth, stagedOldStyle, stagedCount);
-            return false; // enum zero == DRAW_FAILED; preserve the legacy failure contract
+            return DRAW_FAILED;
          }
 
          ObjectSetInteger(0, objName, OBJPROP_COLOR, lineColor);
@@ -1887,6 +1965,14 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
       }
 
       created++;
+   }
+
+   if(created != expectedCount)
+   {
+      PrintFormat("[%s] STAGING_ABORT segment_count mismatch: expected=%d parsed=%d", slotName, expectedCount, created);
+      AbortStagingChanges(stagedNames, stagedExisted, stagedOldT1, stagedOldT2, stagedOldP1, stagedOldP2,
+                          stagedOldColor, stagedOldWidth, stagedOldStyle, stagedCount);
+      return DRAW_FAILED;
    }
 
    // 删除多余对象（JSON中已不存在的段）
@@ -1902,15 +1988,12 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
 
    if(revision != "")
       lastRevision = revision;
-   if(fullReconcile)
-      lastFullReconcile = now;
+   lastFullReconcile = now;
 
    WriteSlotMeta(metaName, renderFingerprint, revision, created);
 
    PrintFormat("[%s] 绘制完成（总数=%d 新建=%d 更新=%d 跳过=%d 删除=%d 文件=%s）",
                slotName, created, newObjects, updated, skipped, deleted, fileName);
-   if(useTailRead)
-      PrintFormat("[%s] tail fast path bytes=%d objects=%d", slotName, StringLen(inner), CountCompleteJsonObjects(inner));
    return (newObjects > 0 || updated > 0 || deleted > 0) ? DRAW_UPDATED : DRAW_UNCHANGED;
 }
 
@@ -2322,6 +2405,8 @@ bool DrawAllSegments()
    return refreshed;
 }
 
+#include "ChanFractalBsp.mqh"
+
 void DrawNextStage()
 {
    if(IsStopped())
@@ -2392,6 +2477,7 @@ void DrawNextStage()
          return;
       }
       CommitDataSource(g_activeProfile);
+      RefreshFormalFractalSignals();
       ChartRedraw();
       PrintFormat("[DRAW_CHAN_SOURCE] DRAW_COMPLETE symbol=%s profile=%s revs=%s|%s|%s|%s|%s",
                   _Symbol, SourceProfileName(g_activeProfile), g_lastRevision1, g_lastRevision2, g_lastRevision3, g_lastRevision4, g_lastRevision5);
@@ -2439,6 +2525,7 @@ void OnTimer()
 
    if(g_drawStage >= 6)
    {
+      RefreshFormalFractalSignals();
       g_drawStage = 0;
       EventKillTimer();
       EventSetMillisecondTimer(50);
@@ -2452,6 +2539,11 @@ void OnTimer()
 void OnDeinit(const int reason)
 {
    EventKillTimer();
+   // Keep objects and revision metadata for the next chart-period instance.
+   // Its normal slot reconciliation reuses unchanged lines in place.
+   if(reason == REASON_CHARTCHANGE)
+      return;
+   ClearFractalObjects();
    ClearAllLineObjects();
 }
 //+------------------------------------------------------------------+

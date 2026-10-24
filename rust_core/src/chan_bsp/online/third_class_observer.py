@@ -248,7 +248,7 @@ def observe_prospective_third_class_setups(
     events: list[dict[str, Any]] = []
     for center in centers:
         lifecycle = str(center.get("lifecycle_state") or "")
-        if lifecycle not in {"LIVE_TAIL_OPEN", "PARENT_BOUNDARY_NO_LEAVE"}:
+        if lifecycle not in {"", "LIVE_TAIL_OPEN", "PARENT_BOUNDARY_NO_LEAVE", "LEFT_INSIDE_PARENT"}:
             continue
         try:
             end_idx = int(center.get("end_seg_idx"))
@@ -256,7 +256,12 @@ def observe_prospective_third_class_setups(
             zg = float(center.get("zg"))
         except (TypeError, ValueError):
             continue
-        departure = l1_by_idx.get(end_idx)
+        center_end = l1_by_idx.get(end_idx)
+        try:
+            leave_idx = int(center.get("leave_seg_idx")) if center.get("leave_seg_idx") is not None else end_idx + 1
+        except (TypeError, ValueError):
+            continue
+        departure = l1_by_idx.get(leave_idx)
         try:
             member_indices = [
                 int(value)
@@ -270,7 +275,12 @@ def observe_prospective_third_class_setups(
             continue
         members = [l1_by_idx[index] for index in member_indices if index in l1_by_idx]
         if (
-            departure is None
+            center_end is None
+            or departure is None
+            or leave_idx != end_idx + 1
+            or not _confirmed(departure)
+            or not _continuous(center_end, departure)
+            or _direction(center_end) == _direction(departure)
             or len(members) < 3
             or any(not _confirmed(row) for row in members)
             or end_idx != max(member_indices)
@@ -281,16 +291,11 @@ def observe_prospective_third_class_setups(
         if (
             lifecycle == "LIVE_TAIL_OPEN"
             and center.get("parent_pending") is True
-            and center.get("leave_seg_idx") is not None
         ):
-            try:
-                return_idx = int(center.get("leave_seg_idx"))
-            except (TypeError, ValueError):
-                continue
+            return_idx = leave_idx + 1
             return_leg = l1_by_idx.get(return_idx)
             if (
                 return_leg is None
-                or return_idx != end_idx + 1
                 or not _continuous(departure, return_leg)
             ):
                 continue
@@ -404,7 +409,7 @@ def observe_prospective_third_class_setups(
                 "lifecycle_state_at_first_observation": lifecycle,
             },
             "leave_leg": {
-                "segment_idx": end_idx,
+                "segment_idx": leave_idx,
                 "direction": departure_direction,
                 "root_l0_segment_indices": departure_roots,
                 "source_fingerprint": source_fingerprint(
@@ -470,7 +475,7 @@ def observe_prospective_third_class_setups(
             },
             "trigger": {
                 "status": "BLOCKED",
-                "reason": "prospective_center_not_left_inside_parent_and_return_not_formal_l1",
+                "reason": "prospective_center_or_first_return_remains_revocable",
             },
             "delivery": {"status": "BLOCKED", "reason": "prospective_setup_not_formal"},
             "formal_third_class_qualified": False,

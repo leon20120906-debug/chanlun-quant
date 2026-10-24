@@ -74,7 +74,7 @@ def sortable_time_key(inp: str) -> int:
     if len(text) >= 19 and text[4] == "-" and text[7] == "-" and text[10] == " ":
         return int(text[:4] + text[5:7] + text[8:10] + text[11:13] + text[14:16] + text[17:19])
     if len(text) >= 16 and text[4] == "-" and text[7] == "-" and text[10] == " ":
-        return int(text[:4] + text[5:7] + text[8:10] + text[11:13] + text[14:16])
+        return int(text[:4] + text[5:7] + text[8:10] + text[11:13] + text[14:16]) * 100
     digits = "".join(ch for ch in text if ch.isdigit())
     if len(digits) >= 14:
         return int(digits[:14])

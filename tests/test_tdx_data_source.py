@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import json
 from datetime import datetime
 from pathlib import Path
 
@@ -61,6 +62,124 @@ def _valid_bars() -> list[dict]:
             "vol": 120,
         },
     ]
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_1300_batch_rotation_preserves_raw_response_and_failed_cache(monkeypatch, tmp_path, recover):
+    # The first batch contains duplicate 13:00 records and a legal row whose
+    # price differs from the replacement. None may leak into the good batch.
+    bad = _valid_bars()
+    bad[0]["datetime"] = "2026-07-30 13:00"
+    bad[0].update(year=2026, month=7, day=30, hour=13, minute=0)
+    bad.insert(1, dict(bad[0]))
+    bad[-1].update(open=90, high=92, low=89, close=91)
+    batches = [bad, _valid_bars()] if recover else [bad, bad, bad]
+    apis = [_FakeApi([batch]) for batch in batches]
+    endpoints = [(f"host-{i}", 7709) for i in range(len(apis))]
+    for api, endpoint in zip(apis, endpoints):
+        api._chan_tdx_endpoint = endpoint
+    connections = []
+    monkeypatch.setattr(data_sources, "_load_pytdx_hq", lambda: (
+        object, _Params, [(host, host, port) for host, port in endpoints]))
+    monkeypatch.setattr(data_sources.time, "sleep", lambda _: None)
+    monkeypatch.setattr(data_sources, "_TDX_REJECTED_RESPONSE_ROOT", tmp_path / "rejected", raising=False)
+    monkeypatch.setattr(data_sources, "_tdx_hq_mark_unhealthy", lambda _: pytest.fail("symbol error poisoned host health"))
+
+    def connect(**kwargs):
+        i = len(connections)
+        assert set(kwargs["exclude_endpoints"]) == set(endpoints[:i])
+        connections.append(kwargs)
+        return apis[i]
+
+    monkeypatch.setattr(data_sources, "_connect_tdx_hq", connect)
+    cache = kline_cache.write_cached_klines(tmp_path / "cache", "sh.600009", [{
+        "time": "2026-07-29 15:00:00", "open": 10, "high": 11, "low": 9, "close": 10, "volume": 10}])
+    before = cache.read_bytes()
+    def fetch():
+        return kline_cache.load_or_fetch_symbol_klines(
+            symbol="sh.600009", cache_root=tmp_path / "cache", refresh=True,
+            start_dt=datetime(2026, 7, 1), end_dt_exclusive=datetime(2026, 7, 31),
+            max_retry=99, max_bars=800, min_rows_for_cache=1)
+
+    if recover:
+        rows = fetch()
+        assert rows[-1]["close"] == 10.2
+        assert all("13:00" not in row["time"] and row["close"] < 90 for row in rows)
+    else:
+        with pytest.raises(kline_cache.KlineValidationError, match="13:00:00") as failure:
+            fetch()
+        context = failure.value.failure_context["endpoint_recovery"]
+        assert context["attempt_limit"] == 3 and context["exhausted"] is True
+        assert len(context["rejected_responses"]) == 3
+        assert cache.read_bytes() == before
+        from a_share_scanner.scanner import _exception_failure_code
+        assert _exception_failure_code(failure.value) == ("invalid_kline", "deterministic")
+    assert len(connections) == (2 if recover else 3)
+    assert all(api.disconnected for api in apis)
+    saved = sorted((tmp_path / "rejected").rglob("*.json"))
+    assert len(saved) == (1 if recover else 3)
+    payload = json.loads(saved[0].read_text(encoding="utf-8"))
+    assert payload["raw_pages"][0]["rows"] == bad
+    assert payload["raw_sha256"] == data_sources._tdx_evidence_sha(bad)
+    assert payload["endpoint"] == "host-0:7709"
+    assert payload["range"] == {"start_dt": "2026-07-01T00:00:00", "end_dt_exclusive": "2026-07-31T00:00:00"}
+    assert payload["attempt"] == 1 and payload["attempt_limit"] == 3
+    assert payload["failure_context"]["provider_time_evidence"]["raw_timestamp_occurrences"] == 2
+    assert not list((tmp_path / "rejected").rglob("*.tmp"))
+
+
+@pytest.mark.parametrize("failure_kind", ["other_time", "ohlc", "save_error"])
+def test_1300_recovery_does_not_retry_other_validation_or_unsaved_response(monkeypatch, tmp_path, failure_kind):
+    bars = _valid_bars()
+    if failure_kind == "ohlc":
+        bars[0]["high"] = 1
+    else:
+        bars[0]["datetime"] = "2026-07-30 13:00" if failure_kind == "save_error" else "2026-07-30 12:00"
+    api = _FakeApi([bars])
+    api._chan_tdx_endpoint = ("bad-host", 7709)
+    calls = []
+    monkeypatch.setattr(data_sources, "_load_pytdx_hq", lambda: (object, _Params, [("bad", "bad-host", 7709)]))
+    monkeypatch.setattr(data_sources, "_connect_tdx_hq", lambda **kwargs: calls.append(kwargs) or api)
+    monkeypatch.setattr(data_sources, "_TDX_REJECTED_RESPONSE_ROOT", tmp_path / "rejected", raising=False)
+    if failure_kind == "save_error":
+        def cannot_save(**kwargs):
+            raise OSError("disk unavailable")
+        monkeypatch.setattr(data_sources, "_persist_tdx_rejected_response", cannot_save, raising=False)
+    with pytest.raises(kline_cache.KlineValidationError) as failure:
+        kline_cache.fetch_symbol_klines(symbol="sh.600009", start_dt=datetime(2026, 7, 1),
+                                       end_dt_exclusive=datetime(2026, 7, 31), max_retry=3)
+    assert len(calls) == 1 and api.disconnected
+    if failure_kind == "save_error":
+        assert "disk unavailable" in failure.value.failure_context["evidence_save_error"]
+    assert not list((tmp_path / "rejected").rglob("*.json"))
+
+
+def test_1300_recovery_short_batch_does_not_restart_retry_budget(monkeypatch, tmp_path):
+    bad = _valid_bars()
+    bad[0]["datetime"] = "2026-07-30 13:00"
+    apis = [_FakeApi([bad]), _FakeApi([_valid_bars()])]
+    for i, api in enumerate(apis):
+        api._chan_tdx_endpoint = (f"host-{i}", 7709)
+    calls = []
+    monkeypatch.setattr(data_sources, "_load_pytdx_hq", lambda: (
+        object, _Params, [(f"host-{i}", f"host-{i}", 7709) for i in range(2)]))
+    monkeypatch.setattr(data_sources.time, "sleep", lambda _: None)
+    monkeypatch.setattr(data_sources, "_TDX_REJECTED_RESPONSE_ROOT", tmp_path / "rejected")
+
+    def connect(**kwargs):
+        i = len(calls)
+        calls.append(kwargs)
+        assert i < 2, "short batch restarted the TDX retry budget"
+        return apis[i]
+
+    monkeypatch.setattr(data_sources, "_connect_tdx_hq", connect)
+    from a_share_scanner.scanner import scan_symbol
+    result = scan_symbol(stock={"symbol": "sh.600009"}, config={
+        "cache_root": str(tmp_path / "cache"), "end_date": "2026-07-30",
+        "refresh": True, "max_retry": 3, "min_kline_count": 800, "max_bars": 800})
+    assert result["ok"] is False and result["reason"] == "kline_count_below_800: 2"
+    assert len(calls) == 2 and all(api.disconnected for api in apis)
+    assert len(list((tmp_path / "rejected").rglob("*.json"))) == 1
 
 
 def test_tdx_empty_first_page_rotates_and_retries(

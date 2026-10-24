@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from datetime import datetime, timedelta
@@ -103,6 +104,14 @@ def resolve_incremental_fetch_plan(
     warmup_days: int = DEFAULT_INCREMENTAL_WARMUP_DAYS,
 ) -> dict[str, Any]:
     """Compute incremental/full plan from pre-loaded summary + L2 — avoids loading 80MB combined_klines."""
+    pending_only = os.environ.get("CHAN_INCREMENTAL_SCOPE", "").strip().lower() == "pending_only"
+    if pending_only:
+        tail_l2_segment_count = int(os.environ.get("CHAN_PENDING_WINDOW_L2_COUNT", "2"))
+        if tail_l2_segment_count not in (1, 2):
+            raise ValueError("pending_window_l2_count_must_be_1_or_2")
+        # This is the shared structural window. Do not turn indicator warmup
+        # into extra L0/L1/L2 structural input.
+        warmup_days = 0
     if cache_summary is None or int(cache_summary.get("total_rows", 0)) == 0:
         return {
             "mode": "full",
@@ -111,6 +120,11 @@ def resolve_incremental_fetch_plan(
             "requested_replace_start_dt": requested_start_dt,
             "reason": "missing_cache",
         }
+
+    if pending_only:
+        if not previous_l2_segments:
+            raise ValueError("pending_common_window_requires_l2_anchor")
+        tail_l2_segment_count = min(tail_l2_segment_count, len(previous_l2_segments))
 
     if len(previous_l2_segments) < max(1, int(tail_l2_segment_count)):
         return {
@@ -125,6 +139,8 @@ def resolve_incremental_fetch_plan(
         previous_l2_segments[-int(tail_l2_segment_count)]["t1"]
     )
     if requested_replace_start_dt is None:
+        if pending_only:
+            raise ValueError("pending_common_window_l2_time_invalid")
         return {
             "mode": "full",
             "fetch_start_dt": requested_start_dt,
@@ -140,13 +156,25 @@ def resolve_incremental_fetch_plan(
     if fetch_start_dt >= requested_end_dt_exclusive:
         fetch_start_dt = max(requested_start_dt, requested_replace_start_dt)
 
-    return {
+    plan = {
         "mode": "incremental",
         "fetch_start_dt": fetch_start_dt,
         "analysis_start_dt": fetch_start_dt,
         "requested_replace_start_dt": requested_replace_start_dt,
         "reason": "tail_recompute_from_last_l2_segments",
     }
+    if pending_only:
+        plan.update(
+            requested_replace_start_dt=fetch_start_dt,
+            incremental_scope="pending_only",
+            common_window_start_dt=fetch_start_dt,
+            common_window_end_dt_exclusive=requested_end_dt_exclusive,
+            common_window_l2_segment_count=int(tail_l2_segment_count),
+            common_window_levels=["L0", "L1", "L2"],
+            structural_warmup_days=0,
+            reason="pending_only_shared_l2_time_window",
+        )
+    return plan
 
 def merge_kline_rows(chunks: Sequence[Sequence[dict]]) -> list[dict]:
     merged: dict[str, dict] = {}

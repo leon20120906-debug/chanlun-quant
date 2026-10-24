@@ -189,7 +189,7 @@ def test_unrelated_latest_higher_level_segment_is_not_used_as_context():
     assert triggered["trigger"]["score"] == 70
 
 
-def test_second_class_break_of_first_extreme_reduces_risk_but_not_validity():
+def test_incomplete_legacy_second_class_evidence_is_hard_blocked():
     from chan_bsp.triggering import trigger_confirmed_bsp_event
 
     levels, event = _confirmed_event("second")
@@ -197,16 +197,18 @@ def test_second_class_break_of_first_extreme_reduces_risk_but_not_validity():
         "holds_first_extreme": False,
         "classification_effect": "quality_only_not_structural_validity",
     }
-    triggered = trigger_confirmed_bsp_event(
+    result = trigger_confirmed_bsp_event(
         event=event,
         levels=levels,
         as_of_root_l0_idx=5,
         decision_revision="decision-v1",
     )
 
-    assert triggered["analysis_state"] == "TRIGGERED"
-    assert triggered["trigger"]["score_breakdown"]["setup_quality_adjustment"] == -10
-    assert triggered["trigger"]["risk_multiplier"] == 0.25
+    assert result["analysis_state"] == result["state"] == "INVALIDATED"
+    assert result["trigger"]["status"] == "BLOCKED"
+    assert result["delivery"]["status"] == "BLOCKED"
+    assert result["formal_bsp"] is False
+    assert result["execution_allowed"] is False
 
 
 def test_original_text_semantic_uncertainty_blocks_execution_but_not_local_timing_audit():

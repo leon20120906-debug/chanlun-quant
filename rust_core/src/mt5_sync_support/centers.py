@@ -20,11 +20,14 @@ def _display_segment_mapping(segment: dict, target_segment_idx: int, level: str)
     """
     idx = int(target_segment_idx)
     name = str(segment.get("name") or f"seg{idx + 1}")
+    low, high = _segment_low_high_for_center_export(segment)
     geometry = {
         "t1": str(segment.get("t1") or ""),
         "t2": str(segment.get("t2") or ""),
         "p1": float(segment.get("p1", 0.0) or 0.0),
         "p2": float(segment.get("p2", 0.0) or 0.0),
+        "low": float(low),
+        "high": float(high),
         "dir": _segment_direction_for_center_export(segment),
         "is_sure": bool(segment.get("is_sure", True)),
     }
@@ -49,7 +52,17 @@ def _segment_direction_for_center_export(segment: Mapping[str, Any]) -> str:
 def _segment_low_high_for_center_export(segment: Mapping[str, Any]) -> tuple[float, float]:
     p1 = float(segment.get("p1", 0.0) or 0.0)
     p2 = float(segment.get("p2", 0.0) or 0.0)
-    return min(p1, p2), max(p1, p2)
+    endpoint_low = min(p1, p2)
+    endpoint_high = max(p1, p2)
+    try:
+        low = float(segment.get("low"))
+    except (TypeError, ValueError):
+        low = endpoint_low
+    try:
+        high = float(segment.get("high"))
+    except (TypeError, ValueError):
+        high = endpoint_high
+    return min(endpoint_low, low), max(endpoint_high, high)
 
 def _build_recent_l2_display_provenance(l1_segments: Sequence[dict], l2_segments: Sequence[dict], recent_l2_count: int) -> dict[str, Any]:
     selected_start = max(0, len(l2_segments) - max(1, int(recent_l2_count)))

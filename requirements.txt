@@ -4,8 +4,7 @@
 
 -e ./delivery
 
-# Test / tooling
-pytest>=8.0
+# Development tests are optional: pip install -r requirements-ver9-dev.txt
 
 # Optional: only needed for A-share TDX / Baostock paths already in package deps
 # MetaTrader5 is Windows-only and listed in delivery/pyproject.toml

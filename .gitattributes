@@ -1,7 +1,4 @@
-* text=auto
-*.ps1 text eol=crlf
-*.cmd text eol=crlf
-*.sh text eol=lf
-*.py text eol=lf
-*.rs text eol=lf
-*.md text eol=lf
+# Preserve the validated source bytes, including their existing line endings.
+# V51 rule fingerprints hash source bytes; autocrlf must not change them.
+# Shell entry scripts are stored with LF; Windows scripts accept their stored endings.
+* -text

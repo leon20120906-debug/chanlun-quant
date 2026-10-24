@@ -1,203 +1,93 @@
-# chan.py_ver8
+# chanlun-quant V51
 
-缠论结构分析工程：**Rust** 负责行情/L0 主链路，**Python** `chan_recursive_engine` 是 L0→L4 同级别规则与交付层的正式源。
+当前正式规则：`ver9_legal_whole_priority_v51_cold_recursive_legal_refinement`。
 
-适合：本地研究、MT5 画线同步、A 股扫描实验。默认高层级引擎为 `sidepath`（L0→L4）。
+项目包含 Python L0→L4 递归规则/审计/交付核心、Rust 行情与 L0 工具、MT5 同步运行时、MQL5 指标/EA 源码，以及 A 股扫描与研究入口。生成中走势从本层真实 p1/p2 方向极值开始；合法完成证据、来源确认、DD/GG、九成员、角色、BSP、反向破起点和 exact-once 等结构门保留。规则变化时正式运行仍须完整重基线和发布事务，旧切口不会直接复用。
 
-> Clone 后请先跑安装脚本与 `verify_clone`，不要假设本机已有行情缓存或 MT5 路径。
+## 目录
 
----
+| 路径 | 内容 |
+|---|---|
+| `delivery/src/chan_recursive_engine` | 208 个正式 Python 核心文件 |
+| `rust_core/crates` | Rust workspace；`Cargo.lock` 固定依赖 |
+| `rust_core/src`、`rust_core/scripts` | MT5/A 股运行时、状态和预检 |
+| `delivery/mql` | MT5 指标、公共 include 与 EA 源码 |
+| `scripts`、`tests` | 离线工具、A 股入口与测试 |
 
-## 致谢与上游依赖
+运行状态、行情、缓存、账户配置和 MT5 用户目录不在源码仓库中；新电脑首次运行会建立自己的状态。
 
-本仓库的**底层缠论结构实现**建立在开源项目 **[chan.py](https://github.com/Vespa314/chan.py)**（作者 [Vespa314](https://github.com/Vespa314)）之上。
+## 新电脑要求
 
-| 说明 | 内容 |
-|------|------|
-| 上游项目 | [https://github.com/Vespa314/chan.py](https://github.com/Vespa314/chan.py) |
-| 关系 | 笔 / 段 / 中枢 / K 线合并等经典结构层，源自或大量参考该项目的设计与实现 |
-| 本仓库增量 | L0→L4 同级别递推、Rust 加速与 MT5/A 股交付链路、sidepath 规则与工程化脚本等 |
+完整 MT5 链路需要 Windows 10/11 64 位、Python 3.11+ 64 位、Rust stable（支持 Rust 1.85/edition 2024）、Visual Studio Build Tools 的“使用 C++ 的桌面开发”和 Windows SDK，以及已安装并登录的 MetaTrader 5。依赖安装与首次 Rust 构建需要网络；本仓库没有 `wheelhouse`，不承诺脱网安装。
 
-**特别感谢 Vespa314 与 chan.py 社区** 将缠论工程化并开源，使后续研究与改造成为可能。  
-使用或二次开发时，请同时尊重上游项目的许可证与署名要求；本仓库的改动与扩展并不代表上游作者观点。
+MT5 品种名由券商决定。固定 18 品种配置中的中文、空格、后缀必须与 Market Watch 完全一致。
 
-若你从本仓库受益，也请考虑给上游点星、阅读其文档，或按上游 LICENSE 履行义务：
+## Windows 安装
 
-```text
-https://github.com/Vespa314/chan.py
+在仓库根目录执行：
+
+```bat
+setup_new_machine.cmd
 ```
 
----
+该命令创建 `.venv`、安装完整 Python 包、按 `Cargo.lock` 构建 `seg_runner.exe` 和 `cache_filter.exe`，最后执行不连接 MT5/broker 的 V51 离线 L0→L4 自检。它不会启动同步，不会迁移旧状态，也不会复制指标到用户终端。
 
-## 30 秒了解结构
+Windows/Python 3.11 默认使用随包 `constraints-windows-py311.txt` 中本次实际安装的依赖版本。其他 Python 版本按 pyproject 重新解析，未在本次验证范围内。
 
-```text
-delivery/          Python 包 chan_recursive_engine + MQL (delivery/mql)
-rust_core/         Rust workspace + Python 桥 (mt5_sync_engine 等)
-scripts/           编排入口 (_paths.py 为路径中枢)
-tests/             跨层集成测试
-docs/              架构与操作说明
-var/ output/       运行时（gitignore，需本地生成）
-```
-
-| 能力 | 最低依赖 |
-|------|----------|
-| Python 规则 / 单测 / 离线分析 | Python 3.11+ |
-| L0 高速计算 + MT5 同步 | + Rust toolchain + MetaTrader5 (Windows) |
-| A 股日频扫描 | + 数据源配置与缓存 |
-
----
-
-## 快速开始（推荐）
-
-### Windows
+开发依赖可用：
 
 ```powershell
-git clone <YOUR_REPO_URL> chan.py_ver8
-cd chan.py_ver8
-
-# 安装 Python 依赖、生成 local 配置模板、创建运行时目录
-powershell -ExecutionPolicy Bypass -File scripts\setup_clone.ps1
-
-# 自检（不需要 MT5）
-python scripts\verify_clone.py
-
-# 可选：编译 Rust 二进制（MT5 / L0 runner 需要）
-powershell -ExecutionPolicy Bypass -File scripts\setup_clone.ps1 -BuildRust
-
-# 可选：离线聚焦测试
-powershell -ExecutionPolicy Bypass -File scripts\setup_clone.ps1 -RunTests
+powershell -ExecutionPolicy Bypass -File scripts\setup_clone.ps1 -BuildRust -Dev
 ```
 
-### Linux / macOS
+Windows 安装器默认显式使用 MSVC，不修改全局 Rust 默认值。已有完整 MSYS2 MinGW64 的电脑也可在当前窗口把其 `mingw64\bin` 加入 PATH，执行 `setup_new_machine.cmd -RustToolchain stable-x86_64-pc-windows-gnu`；缺少 gcc/dlltool 时会明确拒绝。本次隔离构建实际使用 GNU/MSYS2，MSVC 新机仍需按上述要求安装 C++ Build Tools。
 
-```bash
-git clone <YOUR_REPO_URL> chan.py_ver8
-cd chan.py_ver8
-bash scripts/setup_clone.sh
-python3 scripts/verify_clone.py
-# MT5 同步链路以 Windows 为主；Linux 可做 Python/Rust 算法侧开发
-```
+Linux/macOS 只能运行算法侧：`bash scripts/setup_clone.sh --build-rust`。MetaTrader5 Python 包和完整 MT5 链路为 Windows 路径。
 
-手动等价步骤：
+## 离线复核
 
 ```powershell
-python -m pip install -r requirements.txt
-# 从 *.template.json 复制并编辑 local 配置（setup 脚本会自动做）
-cargo build --manifest-path rust_core\Cargo.toml --workspace --bins --release
+.\.venv\Scripts\python.exe scripts\verify_clone.py
 ```
 
----
+自检核对必要源码、V51 精确版本、仓库相对路径、公开 API 边界，并以保存小样本跑一次 L0→L4、来源覆盖、真实起点、独立审计和契约。它不会下载行情、登录 broker 或写 MT5。
 
-## MT5 最小烟雾测试（Windows）
+## MT5 配置与启动
 
-前置：本机安装 MetaTrader 5、已登录、Python 包 `MetaTrader5` 可用。
+自动发现使用 `%APPDATA%\MetaQuotes\Terminal\*\MQL5\Files` 中最近使用的终端。多终端时先显式设置：
 
 ```powershell
-# 1) 编译
-cargo build --manifest-path rust_core\Cargo.toml --workspace --bins --release
-
-# 2) 编辑本地配置（勿提交）
-#    rust_core\config\mt5_sync.local.json
-#    将 mt5_files_dir 设为 AUTO 或你的 MQL5\Files 路径
-
-# 3) 单品种 smoke（默认写临时目录，不污染真实终端 Files）
-python scripts\mt5\smoke_sync_once.py --symbol EURUSD --base-level 1M --days 3
+$env:MT5_FILES_DIR = 'C:\你的终端数据目录\MQL5\Files'
+$env:MT5_PREFLIGHT_ONLY = '1'
+cmd /c run_mt5_sync_18_once.cmd
+Remove-Item Env:\MT5_PREFLIGHT_ONLY
 ```
 
-成功时大致应看到 `status=ok`、非零 bars、以及 L0/L1/… 显示用 JSON。
+预检通过后再执行单轮或前台周期运行：
 
-周期同步入口：
+```bat
+run_mt5_sync_18_once.cmd
+run_mt5_sync_18_half_hourly.cmd
+```
+
+兼容入口 `run_mt5_sync_once.bat`、`run_mt5_sync_half_hourly.bat` 委托给同一固定 18 品种流程，不接受品种参数。需要其他券商/品种时复制 `rust_core\config\mt5_sync.18.json`，修改 symbols、输出目录和 MT5 路径，再直接使用 `rust_core\scripts\run_mt5_periodic_sync.py`。不要把旧 state/manifest/receipt 混入新输出目录。
+
+指标安装是显式步骤：
 
 ```powershell
-python rust_core\scripts\run_mt5_periodic_sync.py --help
-# 或 delivery 包装 cmd（相对路径）
-delivery\run_once.cmd
+.\.venv\Scripts\python.exe delivery\scripts\setup_new_machine.py --install-indicator
 ```
 
----
+随后在 MetaEditor 打开安装脚本打印的 `indicator_dir`（目标终端 `MQL5\Indicators\Free Indicators`）里的 `DrawChanSidepathL0L4.mq5` 与 `DrawChanSidepathCentersL0L4.mq5`，按 F7 编译。确认同一终端目录出现对应 `.ex5` 后刷新导航器、加载到图表。核心包不携带旧 `.ex5`；只编译项目 `delivery\mql` 目录会把产物留在项目内。
 
-## 路径约定（贡献代码必读）
+## A 股与更多入口
 
-**禁止**硬编码 `D:\trading\...`、嵌套 legacy release 目录或时间戳 release 路径；生产代码统一使用 flat V8 `delivery/src`。
+`run_stock_v24.cmd`、`run_stock_v24_watch.cmd`、`run_stock_v24_web.cmd` 使用仓库 `.venv`；详细配置见 `docs/A_SHARE_PRODUCTION_RUNBOOK.md` 和 `docs/A_SHARE_MAJOR_INDICES_DAILY.md`。API/推送凭据只放环境变量或 `*.local.json`，不要提交。
 
-```python
-from _paths import REPO_ROOT, DELIVERY_SRC, RUST_CORE_ROOT, add_project_paths
-add_project_paths()
-```
+## 验证边界
 
-`scripts/_paths.py` 是唯一路径中枢。`pytest.ini` 已注入：
+V51 已有保存全历史 18 品种隔离验收：93468 根物理 L0、18/18 通过、72 个执行层审计 0 失败、15877 条正式投影 0 错误。正式接入后的恒指 22811、天然气 5.070 以及欧元/纽元/纳指目标切口已做定向复验。该记录不代表新电脑的 broker、券商品种映射、历史数据权限或 MetaEditor 编译已经自动验证。
 
-```text
-pythonpath = delivery/src ; rust_core/src ; scripts
-```
+许可证、上游署名与贡献约定见 `LICENSE`、`ACKNOWLEDGMENTS.md`、`CONTRIBUTING.md`。
 
-包名稳定（勿为了目录美观改名）：
-
-- `chan_recursive_engine`
-- `mt5_sync_engine` / `mt5_sync_support`
-
----
-
-## 配置与密钥
-
-| 文件 | 是否入库 | 说明 |
-|------|----------|------|
-| `*.defaults.json` / `*.template.json` | 是 | 安全模板 |
-| `*.local.json` / `config/telegram.local.json` | **否** | 本机路径、Telegram token |
-| `.env` | **否** | 环境密钥 |
-
-模板：
-
-- `rust_core/config/mt5_sync.local.template.json`
-- `rust_core/config/a_share_production.local.template.json`
-- `delivery/config/mt5_sync.local.template.json`
-- `config/telegram.local.template.json`
-
-Telegram 等凭据请用环境变量或 local 文件，**不要 push**。
-
----
-
-## 常用脚本
-
-```text
-scripts/sidepath/     L0→L4 sidepath job / 校验
-scripts/audit/        复盘 HTML、规则审计
-scripts/a_share/      A 股日频 / 督导任务
-scripts/mt5/          MT5 smoke
-```
-
-顶层 `scripts/*.py` 多为兼容 shim，旧命令仍可运行。
-
----
-
-## 文档
-
-- [docs/QUICKSTART.md](docs/QUICKSTART.md) — clone 后逐步验收
-- [docs/ARCHITECTURE_BOUNDARIES.md](docs/ARCHITECTURE_BOUNDARIES.md) — 模块边界
-- [docs/VER7_MIGRATION.md](docs/VER7_MIGRATION.md) — 历史迁移审计（只读参考）
-- [docs/SIDEPATH_OPERATIONS.md](docs/SIDEPATH_OPERATIONS.md) — sidepath 运维
-
----
-
-## 开发自检
-
-```powershell
-python scripts\verify_clone.py
-pytest -q delivery/tests/test_json_contract.py delivery/tests/test_sidepath_mt5_indicator.py
-# 全量较慢，且部分用例需要 fixtures / MT5 / 已编译 seg_runner
-```
-
----
-
-## 许可证
-
-见 [LICENSE](LICENSE)。第三方依赖遵循各自许可证。
-
-底层结构相关代码与思路依赖 **[Vespa314/chan.py](https://github.com/Vespa314/chan.py)**，请一并遵守该上游项目的开源许可与致谢要求。
-
----
-
-## 免责声明
-
-本项目仅供技术研究与结构分析，**不构成投资建议**。实盘交易风险自负。
+完整更新记录见 [V51 发布说明](docs/V51_RELEASE.md)，本次安装/源码核对摘要见 [VALIDATION.json](release/VALIDATION.json)，文件清单见 [CORE_MANIFEST.json](release/CORE_MANIFEST.json)。

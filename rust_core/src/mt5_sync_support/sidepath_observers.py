@@ -69,7 +69,16 @@ def observe_official_bsp_prefix(
     closed = kline_close_time(last_row, base_level=base_level)
     bar_seq = int(calendar.timegm(opened.utctimetuple()))
     previous_clock = dict(previous.get("last_clock") or {})
-    if previous_clock and bar_seq <= int(previous_clock.get("as_of_bar_seq") or -1):
+    previous_rules_revision = str(previous_clock.get("rules_revision") or "")
+    rules_revision_changed = bool(
+        previous_rules_revision and previous_rules_revision != BSP_RULES_REVISION
+    )
+    same_bar_rule_upgrade = bool(
+        rules_revision_changed
+        and bar_seq == int(previous_clock.get("as_of_bar_seq") or -1)
+    )
+    if (previous_clock and bar_seq <= int(previous_clock.get("as_of_bar_seq") or -1)
+            and not same_bar_rule_upgrade):
         current_revision = str(event_bundle.get("snapshot_revision") or "")
         previous_revision = str(
             previous_clock.get("snapshot_revision") or ""
@@ -100,6 +109,7 @@ def observe_official_bsp_prefix(
         exact_duplicate = bool(
             current_revision
             and current_revision == previous_revision
+            and previous_rules_revision == BSP_RULES_REVISION
             and (
                 same_market_identity
                 or (
@@ -152,6 +162,14 @@ def observe_official_bsp_prefix(
         blocked_reason = str(
             event_bundle.get("reason") or "official_bsp_event_bundle_not_ok"
         )
+        if same_bar_rule_upgrade:
+            result = observer.invalidate_nonadvancing_observation(
+                reason=blocked_reason,
+                details={"rules_revision_changed": True},
+            )
+            result["observation_status"] = "blocked"
+            result["observation_reason"] = "official_bsp_event_bundle_not_ok"
+            return result
         result = observer.record_blocked_observation(
             clock=clock,
             reason=blocked_reason,
@@ -163,11 +181,6 @@ def observe_official_bsp_prefix(
         result["observation_status"] = "blocked"
         result["observation_reason"] = "official_bsp_event_bundle_not_ok"
         return result
-    previous_rules_revision = str(previous_clock.get("rules_revision") or "")
-    rules_revision_changed = bool(
-        previous_rules_revision
-        and previous_rules_revision != BSP_RULES_REVISION
-    )
     blocked_gap_recovery = bool(previous.get("pending_blocked_gap_recovery"))
     try:
         result = observer.observe(
@@ -176,6 +189,14 @@ def observe_official_bsp_prefix(
             warmup=not bool(previous_clock) or rules_revision_changed,
         )
     except ValueError as exc:
+        if same_bar_rule_upgrade:
+            result = observer.invalidate_nonadvancing_observation(
+                reason="official_bsp_observation_contract_failed",
+                details={"error": str(exc), "rules_revision_changed": True},
+            )
+            result["observation_status"] = "blocked"
+            result["observation_reason"] = f"official_bsp_observation_contract_failed: {exc}"
+            return result
         result = observer.record_blocked_observation(
             clock=clock,
             reason="official_bsp_observation_contract_failed",
@@ -480,13 +501,43 @@ class SidepathObserverStage:
         event_bundle: Mapping[str, Any],
         klines: Sequence[Mapping[str, Any]],
     ) -> dict[str, Any]:
-        return observe_official_bsp_prefix(
-            event_bundle=event_bundle,
-            symbol=self.symbol,
-            base_level=self.base_level,
-            state_path=self.online_state_path,
-            klines=klines,
+        previous_private = {}
+        if self.online_state_path.exists():
+            previous_private = json.loads(self.online_state_path.read_text(encoding="utf-8-sig"))
+        result = observe_official_bsp_prefix(
+            event_bundle=event_bundle, symbol=self.symbol, base_level=self.base_level,
+            state_path=self.online_state_path, klines=klines,
         )
+        if "live_nesting_observations" in event_bundle:
+            from chan_bsp.online.nesting_positioning import observe_live_nesting_positioning, live_nesting_revision
+            from chan_bsp.online.journal import atomic_write_state
+            from mt5_sync_support.closed_bars import parse_kline_open_time, kline_close_time
+            prior = dict(previous_private.get("live_nesting_positioning") or {})
+            if str(result.get("observation_status")) in {"rule_upgrade_warmup", "blocked_gap_recovery_warmup"}:
+                prior["gap"] = True
+            payload = dict(event_bundle.get("live_nesting_observations") or {})
+            if str(result.get("observation_status")) == "blocked" or str(event_bundle.get("status")) != "ok":
+                payload.update(status="unavailable", reason="formal_prefix_contract_unavailable")
+            if klines:
+                opened = parse_kline_open_time(klines[-1].get("time") or klines[-1].get("time_key"))
+                closed = kline_close_time(klines[-1], base_level=self.base_level)
+                clock = {"as_of_bar_seq": int(calendar.timegm(opened.utctimetuple())),
+                    "as_of_bar_close_time": closed.strftime("%Y-%m-%d %H:%M:%S"),
+                    "generation_seq": int((prior.get("last_clock") or {}).get("generation_seq", 0)) + 1,
+                    "snapshot_revision": _canonical_revision({"structure": event_bundle.get("snapshot_revision"), "native_source": payload.get("native_source_revision"), "status": payload.get("status")}),
+                    "rules_revision": _canonical_revision({"positioning": live_nesting_revision(), "source_policy": payload.get("source_policy_revision")})}
+                positioning = observe_live_nesting_positioning(payload=payload, clock=clock,
+                    previous_state=prior, klines=klines, formal_events=event_bundle.get("events") or [])
+            else:
+                positioning = deepcopy(prior)
+                positioning.update(gap=True, new_alerts=[], observation_status="blocked", observation_reason="no_proven_closed_kline")
+            private = json.loads(self.online_state_path.read_text(encoding="utf-8-sig")) if self.online_state_path.exists() else dict(result)
+            private["live_nesting_positioning"] = positioning
+            atomic_write_state(self.online_state_path, private)
+            result["live_nesting_positioning"] = positioning
+            # The parent publisher exports this in the existing bsp_events file.
+            event_bundle["live_nesting_positioning"] = positioning
+        return result
 
     def observe_macd_early_warning(
         self,

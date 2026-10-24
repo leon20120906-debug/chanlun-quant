@@ -24,7 +24,7 @@ from .same_level_delivery import (
     sidepath_algorithm_revision,
     write_l0_to_l4_delivery,
 )
-from .same_level_recursive import validate_same_level_state
+from .same_level_recursive import ANALYSIS_CHAIN, validate_same_level_state
 from .same_level_sidepath_contracts import validate_l0_to_l4_sidepath_bundle
 
 
@@ -398,7 +398,8 @@ def _cached_outputs_are_valid(output_dir: Path, stub: str) -> bool:
             return False
         if payloads[f"{stub}_L0_to_L4_sidepath_anomalies.json"].get("rows") != full_bundle.get("anomalies"):
             return False
-        return True
+        current_bundle = _load_current_sidepath_bundle(output_dir, stub)
+        return bool(validate_l0_to_l4_sidepath_bundle(current_bundle).get("passed"))
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return False
 
@@ -441,6 +442,128 @@ def _cached_incremental_outputs_are_valid(output_dir: Path, stub: str) -> bool:
         return False
 
 
+def _current_pending_analysis_payload(
+    level_payload: Mapping[str, Any], level: str
+) -> dict[str, Any]:
+    evidence = level_payload.get("pending_analysis_evidence")
+    if not isinstance(evidence, Mapping):
+        raise ValueError(f"{level}: missing current pending analysis evidence")
+    core = {key: value for key, value in evidence.items() if key != "revision"}
+    if evidence.get("schema_version") != "same_level_pending_analysis_evidence_v1":
+        raise ValueError(f"{level}: invalid pending analysis evidence schema")
+    if str(evidence.get("level") or "") != level:
+        raise ValueError(f"{level}: pending analysis evidence level mismatch")
+    if str(evidence.get("revision") or "") != _revision(core):
+        raise ValueError(f"{level}: pending analysis evidence revision mismatch")
+
+    watch_rows = level_payload.get("watch_segments")
+    if not isinstance(watch_rows, list) or any(
+        not isinstance(row, Mapping) for row in watch_rows
+    ):
+        raise ValueError(f"{level}: invalid current watch segment evidence")
+    watch_by_idx = {
+        int(row.get("idx", -1)): row
+        for row in watch_rows
+        if row.get("idx") is not None
+    }
+    if str(evidence.get("watch_segment_revision") or "") != str(
+        level_payload.get("watch_segment_revision") or ""
+    ) or str(level_payload.get("watch_segment_revision") or "") != _revision(
+        watch_rows
+    ):
+        raise ValueError(f"{level}: pending evidence watch revision mismatch")
+    try:
+        source_indices = [
+            int(value) for value in evidence.get("source_segment_indices") or []
+        ]
+    except (TypeError, ValueError):
+        source_indices = []
+    if source_indices and source_indices != list(
+        range(source_indices[0], source_indices[-1] + 1)
+    ):
+        raise ValueError(f"{level}: pending source indices are not contiguous")
+    if any(index not in watch_by_idx for index in source_indices):
+        raise ValueError(f"{level}: pending source escapes current watch numbering")
+    pending = evidence.get("final_boundary_pending_units")
+    if not isinstance(pending, list) or any(
+        not isinstance(unit, Mapping) for unit in pending
+    ):
+        raise ValueError(f"{level}: invalid pending unit evidence")
+    seen_indices: set[int] = set()
+    for unit in pending:
+        try:
+            indices = [int(value) for value in unit.get("segment_indices") or []]
+        except (TypeError, ValueError):
+            indices = []
+        if not indices or indices != list(range(indices[0], indices[-1] + 1)):
+            raise ValueError(f"{level}: pending evidence indices are not contiguous")
+        if any(index not in watch_by_idx for index in indices):
+            raise ValueError(f"{level}: pending evidence escapes current watch numbering")
+        if seen_indices.intersection(indices):
+            raise ValueError(f"{level}: pending evidence indices overlap")
+        seen_indices.update(indices)
+        side = str(unit.get("boundary_pending_side") or "")
+        if side not in {"prefix", "suffix"}:
+            raise ValueError(f"{level}: invalid pending evidence side")
+        if not source_indices:
+            raise ValueError(f"{level}: pending unit lacks current source evidence")
+        if side == "prefix" and indices[0] != source_indices[0]:
+            raise ValueError(f"{level}: pending prefix is not at current source boundary")
+        if side == "suffix" and indices[-1] != source_indices[-1]:
+            raise ValueError(f"{level}: pending suffix is not at current source boundary")
+        if (
+            str(unit.get("unit_type") or "") != "boundary_pending"
+            or unit.get("is_sure") is not False
+            or unit.get("recursive_projection_blocked") is not True
+            or str(unit.get("direction") or "") not in {"up", "down"}
+        ):
+            raise ValueError(f"{level}: invalid pending unit semantics")
+    return {
+        "segments": [dict(watch_by_idx[index]) for index in source_indices],
+        "final_boundary_pending_units": [dict(unit) for unit in pending],
+    }
+
+
+def _current_authoritative_chain_evidence(
+    level_payload: Mapping[str, Any],
+    level: str,
+    *,
+    expected_revision: str,
+) -> dict[str, Any]:
+    evidence = level_payload.get("authoritative_chain_evidence")
+    if not isinstance(evidence, Mapping):
+        raise ValueError(f"{level}: missing current authoritative chain evidence")
+    core = {key: value for key, value in evidence.items() if key != "revision"}
+    if evidence.get("schema_version") != (
+        "same_level_authoritative_chain_evidence_v1"
+    ):
+        raise ValueError(f"{level}: invalid authoritative chain evidence schema")
+    if str(evidence.get("analysis_chain") or "") != ANALYSIS_CHAIN:
+        raise ValueError(f"{level}: authoritative chain marker mismatch")
+    if str(evidence.get("level") or "") != level:
+        raise ValueError(f"{level}: authoritative chain evidence level mismatch")
+    revision = str(evidence.get("revision") or "")
+    if not revision or revision != _revision(core):
+        raise ValueError(f"{level}: authoritative chain evidence revision mismatch")
+    if revision != str(expected_revision or ""):
+        raise ValueError(
+            f"{level}: authoritative chain evidence is not manifest-bound"
+        )
+    entry = evidence.get("entry")
+    if entry is not None:
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"{level}: authoritative report entry is invalid")
+        if str(entry.get("level") or "") != level:
+            raise ValueError(f"{level}: authoritative report entry level mismatch")
+        if not isinstance(entry.get("payload"), Mapping):
+            raise ValueError(f"{level}: authoritative report payload is invalid")
+        if not isinstance(entry.get("next_segments"), list):
+            raise ValueError(f"{level}: authoritative WATCH projection is invalid")
+        if not isinstance(entry.get("formal_next_segments"), list):
+            raise ValueError(f"{level}: authoritative formal projection is invalid")
+    return dict(evidence)
+
+
 def _load_current_sidepath_bundle(output_dir: Path, stub: str) -> dict[str, Any]:
     """Rebuild a current bundle from the manifest-bound per-level outputs.
 
@@ -455,16 +578,40 @@ def _load_current_sidepath_bundle(output_dir: Path, stub: str) -> dict[str, Any]
     )
     levels: dict[str, Any] = {}
     centers: dict[str, list[Any]] = {}
+    watch_segments: dict[str, list[Any]] = {}
+    watch_centers: dict[str, list[Any]] = {}
     mt5_segments: dict[str, Any] = {}
     mt5_centers: dict[str, Any] = {}
+    analysis_levels: list[dict[str, Any]] = []
+    authoritative_evidence: list[dict[str, Any]] = []
+    evidence_revisions = manifest.get("analysis_chain_evidence_revisions") or {}
+    is_single_chain = str(manifest.get("analysis_chain") or "") == ANALYSIS_CHAIN
+    if is_single_chain and not isinstance(evidence_revisions, Mapping):
+        raise ValueError("manifest authoritative chain evidence revisions are invalid")
     for level in ("L0", "L1", "L2", "L3", "L4"):
         levels[level] = json.loads(
             (output_dir / f"{stub}_{level}_sidepath.json").read_text(encoding="utf-8")
         )
+        watch_segments[level] = list(levels[level].get("watch_segments") or [])
+        analysis_levels.append(
+            {
+                "level": level,
+                "payload": _current_pending_analysis_payload(levels[level], level),
+            }
+        )
+        if is_single_chain:
+            authoritative_evidence.append(
+                _current_authoritative_chain_evidence(
+                    levels[level],
+                    level,
+                    expected_revision=str(evidence_revisions.get(level) or ""),
+                )
+            )
         center_payload = json.loads(
             (output_dir / f"{stub}_{level}_centers_sidepath.json").read_text(encoding="utf-8")
         )
         centers[level] = list(center_payload.get("centers") or [])
+        watch_centers[level] = list(center_payload.get("watch_centers") or [])
         mt5_segments[level] = json.loads(
             (output_dir / f"{stub}_{level}.json").read_text(encoding="utf-8")
         )
@@ -483,6 +630,34 @@ def _load_current_sidepath_bundle(output_dir: Path, stub: str) -> dict[str, Any]
     anomalies = json.loads(
         (output_dir / f"{stub}_L0_to_L4_sidepath_anomalies.json").read_text(encoding="utf-8")
     )
+    if is_single_chain:
+        envelopes = [
+            {
+                "schema_version": evidence.get("report_schema_version"),
+                "symbol": evidence.get("report_symbol"),
+                "requested_max_level": evidence.get("requested_max_level"),
+                "rules": evidence.get("report_rules"),
+                "highest_materialized_level": evidence.get(
+                    "highest_materialized_level"
+                ),
+            }
+            for evidence in authoritative_evidence
+        ]
+        if not envelopes or any(envelope != envelopes[0] for envelope in envelopes[1:]):
+            raise ValueError("authoritative chain report envelope mismatch")
+        analysis_report = {
+            **envelopes[0],
+            "levels": [
+                dict(evidence["entry"])
+                for evidence in authoritative_evidence
+                if isinstance(evidence.get("entry"), Mapping)
+            ],
+        }
+    else:
+        analysis_report = {
+            "schema_version": "same_level_current_pending_analysis_v1",
+            "levels": analysis_levels,
+        }
     return {
         "schema_version": "same_level_l0_to_l4_sidepath_bundle_v1",
         "generated_at": str(manifest.get("generated_at") or ""),
@@ -491,14 +666,16 @@ def _load_current_sidepath_bundle(output_dir: Path, stub: str) -> dict[str, Any]
         "status": str(manifest.get("status") or "complete"),
         "manifest": manifest,
         "levels": levels,
+        "watch_segments_by_level": watch_segments,
         "centers_by_level": centers,
+        "watch_centers_by_level": watch_centers,
         "mt5_segments_by_level": mt5_segments,
         "mt5_centers_by_level": mt5_centers,
         "mt5_combined_display": mt5_display,
         "mt5_generation": mt5_generation,
         "provenance": list(provenance.get("rows") or []),
         "anomalies": list(anomalies.get("rows") or []),
-        "analysis_report": {},
+        "analysis_report": analysis_report,
         "contract_validation": dict(manifest.get("contract_validation") or {}),
     }
 

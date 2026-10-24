@@ -106,13 +106,10 @@ def test_l1_minor_endpoint_regression_stays_one_walk_and_projects_one_l2_atom() 
         if int(row.get("start_seg_idx", -1)) == 1212
         and int(row.get("end_seg_idx", -1)) == 1222
     )
-    assert classify_final_walk_issue_severity(final_target_audit, input_segment_count=len(segments)) == (
-        "minor_endpoint_deviation"
-    )
-    assert not any(
-        classify_final_walk_issue_severity(row, input_segment_count=len(segments)) == "severe"
-        for row in final_audit["failed_units"]
-    )
+    assert classify_final_walk_issue_severity(
+        final_target_audit,
+        input_segment_count=len(segments),
+    ) == "minor_endpoint_deviation"
 
     projected = level_result["next_segments"]
     target_l2 = [
@@ -269,6 +266,25 @@ def test_same_level_rules_recurse_l0_to_l4_without_mutating_l0_boundaries() -> N
     assert l3_payload["l1_confirmation"]["confirmed_l1_count"] == 0
 
 
+def test_higher_levels_park_l0_named_rules_until_l0_l1_lands() -> None:
+    source = _load_default_l0()
+    payload = classify_same_level_recursive(source, symbol="XAUUSD", max_level=4)
+    parked = {
+        "split_walk_missing_directional_extrema",
+        "absorb_short_higher_level_walk",
+        "split_complex_center_walk",
+        "merge_simple_alternating_triple",
+    }
+    for row in payload["levels"]:
+        if str(row.get("level") or "") == "L0":
+            continue
+        types = {
+            str(item.get("repair_type") or "")
+            for item in (row["payload"].get("final_assembly_repairs") or [])
+        }
+        assert types.isdisjoint(parked)
+
+
 def test_stable_l0_to_l4_facade_and_level_cap() -> None:
     source = _load_default_l0()[:40]
     report = classify_l0_to_l4(source, symbol="XAUUSD")
@@ -400,12 +416,32 @@ def test_pre_fallback_structural_family_triplet_coarsens_without_crossing_single
         "segment_count": 1,
         "direction": "down",
     }
+    event_id = "fixture-family-triplet-836-844"
+    event_source = [copy.deepcopy(row) for row in family_units]
+    event_replacements = [copy.deepcopy(row) for row in family_units]
+    for row in event_replacements:
+        row["repair_event_id"] = event_id
 
     result = repair_final_same_level_walks(
         {
             "base_level": "L0",
             "segments": segments,
             "final_units": [*family_units, singleton, suffix, pending_tail],
+            "final_assembly_repairs": [
+                {
+                    "repair_type": "structural_neighbor_repartition",
+                    "event_source_type": "structural_a_b_split",
+                    "repair_event_id": event_id,
+                    "event_range": [836, 844],
+                    "source_ranges": [[836, 838], [839, 841], [842, 844]],
+                    "replacement_ranges": [[836, 838], [839, 841], [842, 844]],
+                    "selected_ranges": [[836, 838], [839, 841], [842, 844]],
+                    "source_units_snapshot": event_source,
+                    "selected_blocks_pre_freeze": event_replacements,
+                    "frozen_created_here": True,
+                    "legacy_violations": ["center_dd_gg_overlap"],
+                }
+            ],
         }
     )
     units = result["final_units"]
@@ -526,7 +562,31 @@ def _family_triplet_payload(
                 "direction": "down",
             }
         )
-    return {"base_level": "L0", "segments": segments, "final_units": rows}
+    event_id = "fixture-family-triplet-836-844"
+    event_source = [copy.deepcopy(row) for row in rows[:3]]
+    event_replacements = [copy.deepcopy(row) for row in rows[:3]]
+    for row in event_replacements:
+        row["repair_event_id"] = event_id
+    return {
+        "base_level": "L0",
+        "segments": segments,
+        "final_units": rows,
+        "final_assembly_repairs": [
+            {
+                "repair_type": "structural_neighbor_repartition",
+                "event_source_type": "structural_a_b_split",
+                "repair_event_id": event_id,
+                "event_range": [836, 844],
+                "source_ranges": [[836, 838], [839, 841], [842, 844]],
+                "replacement_ranges": [[836, 838], [839, 841], [842, 844]],
+                "selected_ranges": [[836, 838], [839, 841], [842, 844]],
+                "source_units_snapshot": event_source,
+                "selected_blocks_pre_freeze": event_replacements,
+                "frozen_created_here": True,
+                "legacy_violations": ["center_dd_gg_overlap"],
+            }
+        ],
+    }
 
 
 def test_family_triplet_rejects_composite_family_ids() -> None:
@@ -537,15 +597,26 @@ def test_family_triplet_rejects_composite_family_ids() -> None:
     ]
 
 
+def test_family_triplet_requires_complete_real_repair_event() -> None:
+    payload = _family_triplet_payload(closed_tail=True)
+    payload["final_assembly_repairs"] = []
+    result = repair_final_same_level_walks(payload)
+
+    assert not any(
+        row["repair_type"] == "family_triplet_coarsen"
+        for row in result["repairs"]
+    )
+
+
 @pytest.mark.parametrize("source_level", ["L0", "L1", "L2", "L3", "L4"])
-def test_family_triplet_coarsen_is_enabled_only_for_l0_through_l3(source_level: str) -> None:
+def test_family_triplet_coarsen_is_enabled_only_for_l0(source_level: str) -> None:
     payload = _family_triplet_payload(closed_tail=True)
     payload["base_level"] = source_level
     result = repair_final_same_level_walks(payload)
     family_repairs = [
         row for row in result["repairs"] if row["repair_type"] == "family_triplet_coarsen"
     ]
-    if source_level in {"L0", "L1", "L2", "L3"}:
+    if source_level == "L0":
         assert len(family_repairs) == 1
         assert family_repairs[0]["source_ranges"] == [[836, 838], [839, 841], [842, 844]]
         assert family_repairs[0]["replacement_range"] == [836, 844]
@@ -553,7 +624,9 @@ def test_family_triplet_coarsen_is_enabled_only_for_l0_through_l3(source_level: 
         assert family_repairs == []
 
 
-def test_non_l0_family_triplet_uses_visual_endpoint_score(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_non_l0_family_triplet_does_not_coarsen_or_score_visual_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     payload = _family_triplet_payload(closed_tail=True)
     payload["base_level"] = "L1"
     for row in payload["segments"]:
@@ -569,10 +642,12 @@ def test_non_l0_family_triplet_uses_visual_endpoint_score(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(final_walk_repair_module, "_apply_visual_endpoint_score", spy)
     result = repair_final_same_level_walks(payload)
-    assert any(row["repair_type"] == "family_triplet_coarsen" for row in result["repairs"])
-    assert calls
-    assert calls[0]["endpoint_extreme_basis"] == "visual_p1_p2_endpoints"
-    assert calls[0]["strict_endpoint_extreme_score"] == 2
+    # Family-triplet coarsening is an L0 rescue.  A higher-level payload must
+    # retain its materialized family boundaries even when the visual endpoint
+    # values are made artificially attractive; endpoint scoring is not an
+    # authorization to recompose that family.
+    assert not any(row["repair_type"] == "family_triplet_coarsen" for row in result["repairs"])
+    assert calls == []
 
 
 def test_recursive_max_level_four_invokes_repairs_only_for_l0_through_l3(

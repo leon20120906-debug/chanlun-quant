@@ -15,7 +15,10 @@ from chan_recursive_engine.pipeline.same_level_delivery import (
 from chan_recursive_engine.pipeline.official_same_level_delivery import (
     prepare_official_same_level_bundle,
 )
-from chan_recursive_engine.pipeline.same_level_sidepath_contracts import validate_l0_to_l4_sidepath_bundle
+from chan_recursive_engine.pipeline.same_level_sidepath_contracts import (
+    derive_center_lifecycle_metadata,
+    validate_l0_to_l4_sidepath_bundle,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -42,9 +45,9 @@ def test_legacy_500_prefix_normalizes_closed_l0_rows_without_mutating_input() ->
     validation = validate_l0_to_l4_sidepath_bundle(prepared)
     assert rows == original
     assert all(row.get("is_sure") is True for row in prepared["levels"]["L0"]["segments"])
-    assert len(prepared["centers_by_level"]["L0"]) == 44
+    assert len(prepared["centers_by_level"]["L0"]) == 57
     assert len(prepared["centers_by_level"]["L3"]) == 0
-    assert len(prepared["watch_centers_by_level"]["L3"]) == 1
+    assert len(prepared["watch_centers_by_level"]["L3"]) == 0
     assert validation["passed"] is True
 
 
@@ -86,6 +89,7 @@ def _lifecycle_case(
     parent_scope: tuple[int, ...] = (1, 2, 3),
     parent_is_global_last: bool = True,
     parent_is_sure: bool | None = True,
+    parent_is_confirmed: bool | None = None,
     child_tail: int = 3,
     terminal_child_is_sure: bool | None = True,
 ) -> dict[str, object]:
@@ -108,6 +112,7 @@ def _lifecycle_case(
         parent=parent,
         source_segments=source_segments,
         parent_is_global_last=parent_is_global_last,
+        parent_is_confirmed=parent_is_confirmed,
     )
 
 
@@ -115,11 +120,11 @@ def test_center_lifecycle_state_matrix_is_explicit_and_conservative() -> None:
     assert _lifecycle_case(leave_seg_idx=4, parent_scope=(1, 2, 3, 4))["lifecycle_state"] == "LEFT_INSIDE_PARENT"
     assert _lifecycle_case(leave_seg_idx=None, parent_is_global_last=False)["lifecycle_state"] == "PARENT_BOUNDARY_NO_LEAVE"
     assert _lifecycle_case(leave_seg_idx=None, child_tail=4)["lifecycle_state"] == "PARENT_BOUNDARY_NO_LEAVE"
-    assert _lifecycle_case(leave_seg_idx=None)["lifecycle_state"] == "LIVE_TAIL_OPEN"
+    assert _lifecycle_case(leave_seg_idx=None)["lifecycle_state"] == "PARENT_BOUNDARY_NO_LEAVE"
     assert _lifecycle_case(leave_seg_idx=None, parent_is_sure=False)["lifecycle_state"] == "LIVE_TAIL_OPEN"
     live = _lifecycle_case(leave_seg_idx=None, terminal_child_is_sure=False)
-    assert live["lifecycle_state"] == "LIVE_TAIL_OPEN"
-    assert live["is_live_tail"] is True
+    assert live["lifecycle_state"] == "PARENT_BOUNDARY_NO_LEAVE"
+    assert live["is_live_tail"] is False
     assert live["is_sure"] is False
     unknown = _lifecycle_case(leave_seg_idx=None, parent_is_sure=None, terminal_child_is_sure=None)
     assert unknown["lifecycle_state"] == "LIVE_TAIL_OPEN"
@@ -241,8 +246,10 @@ def test_official_boundary_pending_parent_exposes_watch_only_live_center() -> No
     assert immature_center["lifecycle_state"] == "LIVE_TAIL_OPEN"
     assert immature_center["eligible_for_leave_based_bsp"] is False
 
+
+def test_confirmed_direct_parent_is_not_downgraded_by_next_level_pending() -> None:
     # A separate mature-prefix fixture supplies bilateral context: the same
-    # center has six source atoms, including an in-parent leave at atom 6, and
+    # center has six source atoms, including an in-parent leave, and
     # the parent itself is final/sure.  This proves the production final-parent
     # rescan still exposes the real LEFT_INSIDE_PARENT semantics once context
     # exists; it does not weaken the pending-edge rule above.
@@ -295,10 +302,12 @@ def test_official_boundary_pending_parent_exposes_watch_only_live_center() -> No
         parent_level="L2",
         source_segments=mature_source,
         parent_segments=mature_parent,
+        # The next-level payload says neither direct parent has yet formed a
+        # completed higher-level walk.  That must not downgrade either direct
+        # parent, whose own explicit confirmation is already true.
         parent_level_payload={
             "final_units": [
-                {"unit_type": "walk", "segment_indices": [1]},
-                {"unit_type": "walk", "segment_indices": [2]},
+                {"unit_type": "boundary_pending", "segment_indices": [1, 2]},
             ]
         },
     )
@@ -307,8 +316,9 @@ def test_official_boundary_pending_parent_exposes_watch_only_live_center() -> No
         for center in mature_centers
         if center["core_segment_indices"] == [2, 3, 4]
     )
-    assert mature["leave_seg_idx"] == 6
+    assert mature["leave_seg_idx"] is not None
     assert mature["lifecycle_state"] == "LEFT_INSIDE_PARENT"
+    assert mature["is_sure"] is True
     assert mature["scope_rule"] == (
         "rescan_from_scratch_inside_one_final_parent_segment"
     )
@@ -470,7 +480,9 @@ def test_validator_rejects_mt5_formal_center_time_boundary_drift() -> None:
 
 
 def test_sidepath_contract_rejects_broken_recursive_parent_child_mapping() -> None:
-    segments = json.loads(SOURCE.read_text(encoding="utf-8"))["segments"][:100]
+    # Keep a mature prefix so the corruption targets a real L2 child rather
+    # than an empty/terminal level produced by a short fixture.
+    segments = json.loads(SOURCE.read_text(encoding="utf-8"))["segments"][:500]
     bundle = build_l0_to_l4_delivery(segments, symbol="XAUUSD", base_level="1M")
 
     wrong_source_level = copy.deepcopy(bundle)
@@ -750,7 +762,9 @@ def test_l0_through_l3_centers_are_scoped_to_one_official_parent_unit() -> None:
 
 
 def test_sidepath_contract_rejects_abnormal_group_geometry_parity_and_late_mt5_rows() -> None:
-    segments = json.loads(SOURCE.read_text(encoding="utf-8"))["segments"][:100]
+    # The singleton and late-row corruption checks require the mature 500-seg
+    # fixture, which deterministically materializes those source shapes.
+    segments = json.loads(SOURCE.read_text(encoding="utf-8"))["segments"][:500]
     bundle = build_l0_to_l4_delivery(segments, symbol="XAUUSD", base_level="1M")
 
     bad_direction = copy.deepcopy(bundle)
@@ -797,3 +811,142 @@ def test_sidepath_contract_rejects_abnormal_group_geometry_parity_and_late_mt5_r
     mixed_generation["mt5_generation"]["revision"] = _revision(generation_core)
     report = validate_l0_to_l4_sidepath_bundle(mixed_generation)
     assert "MT5 generation: L2 segment revision mismatch" in report["errors"]
+
+
+def _nzdusd_l2_center_33_context() -> dict[str, object]:
+    """Rebuild the NZDUSD L2 center-33 context from saved formal streams."""
+    evidence = (
+        REPO_ROOT
+        / "var"
+        / "ver9_v20_mt5_batch18"
+        / "full"
+        / "evidence"
+        / "NZDUSD_KL_TYPE_K_1M"
+        / "json"
+    )
+    l2 = json.loads((evidence / "NZDUSD_KL_TYPE_K_1M_L2_sidepath.json").read_text(encoding="utf-8"))
+    l3 = json.loads((evidence / "NZDUSD_KL_TYPE_K_1M_L3_sidepath.json").read_text(encoding="utf-8"))
+    centers = json.loads((evidence / "NZDUSD_KL_TYPE_K_1M_L2_centers_sidepath.json").read_text(encoding="utf-8"))
+    parent = next(row for row in l3["segments"] if int(row["idx"]) == 44)
+    center = next(row for row in centers["centers"] if int(row.get("center_id", -1)) == 33)
+    return {
+        "center": center,
+        "parent": parent,
+        "formal_children": l2["segments"],
+        "watch_children": l2["watch_segments"],
+        "parent_is_global_last": int(parent["idx"]) == max(int(row["idx"]) for row in l3["segments"]),
+    }
+
+
+def test_nzdusd_formal_lifecycle_uses_formal_child_tail_not_watch() -> None:
+    ctx = _nzdusd_l2_center_33_context()
+    parent = ctx["parent"]
+    formal_tail = max(int(row["idx"]) for row in ctx["formal_children"])
+    watch_tail = max(int(row["idx"]) for row in ctx["watch_children"])
+    parent_tail = max(int(value) for value in parent["source_level_local_indices"])
+    assert parent_tail == 308
+    assert watch_tail == 308
+    assert formal_tail == 309
+    written = ctx["center"]
+    assert written["start_seg_idx"] == 305
+    assert written["end_seg_idx"] == 307
+    assert written["lifecycle_state"] == "LEFT_INSIDE_PARENT"
+    assert written["parent_reaches_child_tail"] is False
+
+    produced = derive_center_lifecycle_metadata(
+        center=ctx["center"],
+        parent=parent,
+        source_segments=ctx["formal_children"],
+        parent_is_global_last=True,
+        parent_is_confirmed=True,
+    )
+    stale_watch = derive_center_lifecycle_metadata(
+        center=ctx["center"],
+        parent=parent,
+        source_segments=ctx["watch_children"],
+        parent_is_global_last=True,
+        parent_is_confirmed=True,
+    )
+    assert produced["lifecycle_state"] == "LEFT_INSIDE_PARENT"
+    assert produced["parent_reaches_child_tail"] is False
+    assert produced["is_live_tail"] is False
+    assert produced["eligible_for_leave_based_bsp"] is True
+    assert produced["is_sure"] is True
+    assert stale_watch["lifecycle_state"] == "LEFT_INSIDE_PARENT"
+    assert stale_watch["parent_reaches_child_tail"] is True
+    for field in (
+        "lifecycle_state",
+        "is_live_tail",
+        "eligible_for_leave_based_bsp",
+        "is_sure",
+        "parent_reaches_child_tail",
+        "has_in_parent_leave",
+        "parent_is_global_last",
+    ):
+        assert produced[field] == written[field]
+
+
+def test_center_lifecycle_none_is_not_false_and_leave_does_not_override_mutable() -> None:
+    live_unconfirmed = _lifecycle_case(
+        leave_seg_idx=4,
+        parent_scope=(1, 2, 3, 4),
+        parent_is_sure=False,
+        child_tail=4,
+    )
+    assert live_unconfirmed["lifecycle_state"] == "LIVE_TAIL_OPEN"
+    successor_children = [{"idx": idx, "is_sure": True} for idx in range(1, 6)]
+    parent = {"source_level_local_indices": [1, 2, 3, 4], "is_sure": True}
+    center = {"segment_indices": [1, 2, 3], "leave_seg_idx": 4}
+    missing = derive_center_lifecycle_metadata(
+        center=center,
+        parent=parent,
+        source_segments=successor_children,
+        parent_is_global_last=True,
+        parent_is_confirmed=None,
+    )
+    explicit_false = derive_center_lifecycle_metadata(
+        center=center,
+        parent=parent,
+        source_segments=successor_children,
+        parent_is_global_last=True,
+        parent_is_confirmed=False,
+    )
+    assert missing["parent_reaches_child_tail"] is False
+    assert missing["lifecycle_state"] == "LEFT_INSIDE_PARENT"
+    assert explicit_false["lifecycle_state"] == "LIVE_TAIL_OPEN"
+    explicit_true_overrides_parent_false = _lifecycle_case(
+        leave_seg_idx=None,
+        parent_is_sure=False,
+        parent_is_confirmed=True,
+    )
+    assert explicit_true_overrides_parent_false["lifecycle_state"] == (
+        "PARENT_BOUNDARY_NO_LEAVE"
+    )
+    stable_leave = _lifecycle_case(
+        leave_seg_idx=4,
+        parent_scope=(1, 2, 3, 4),
+        parent_is_global_last=False,
+        child_tail=4,
+    )
+    stable_no_leave = _lifecycle_case(
+        leave_seg_idx=None,
+        parent_scope=(1, 2, 3),
+        parent_is_global_last=False,
+        child_tail=3,
+    )
+    assert stable_leave["lifecycle_state"] == "LEFT_INSIDE_PARENT"
+    assert stable_no_leave["lifecycle_state"] == "PARENT_BOUNDARY_NO_LEAVE"
+
+
+def test_validator_accepts_nzdusd_written_lifecycle_against_formal_child_stream() -> None:
+    ctx = _nzdusd_l2_center_33_context()
+    parent = ctx["parent"]
+    produced = derive_center_lifecycle_metadata(
+        center={k: ctx["center"].get(k) for k in ("segment_indices", "leave_seg_idx", "start_seg_idx", "end_seg_idx")},
+        parent=parent,
+        source_segments=ctx["formal_children"],
+        parent_is_global_last=True,
+        parent_is_confirmed=True,
+    )
+    assert produced["lifecycle_state"] == "LEFT_INSIDE_PARENT"
+    assert produced["parent_reaches_child_tail"] is False

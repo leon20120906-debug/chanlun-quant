@@ -3,17 +3,21 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import threading
 import time
+import uuid
 from copy import deepcopy
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .mt5_chunked import fetch_mt5_klines_chunked
 
 
 SUPPORTED_DATA_SOURCES = {"file", "mt5", "baostock", "tdx", "yfinance"}
+_TDX_REJECTED_RESPONSE_ROOT = Path(__file__).resolve().parents[4] / "var/a_share/diagnostics/tdx_rejected"
 
 
 class TdxTransportError(ConnectionError):
@@ -268,6 +272,7 @@ def fetch_klines_from_source(
     max_bars: int = 120000,
     yfinance_auto_adjust: bool = False,
     evidence_sink: Callable[[Mapping[str, Any]], None] | None = None,
+    retry_invalid_5m_end: bool = False,
 ) -> list[dict[str, Any]]:
     source = normalize_data_source(data_source)
     level = validate_source_level(data_source=source, base_level=base_level)
@@ -300,6 +305,7 @@ def fetch_klines_from_source(
             max_retry=max_retry,
             max_bars=max_bars,
             evidence_sink=evidence_sink,
+            retry_invalid_5m_end=retry_invalid_5m_end,
         )
     if source == "yfinance":
         return fetch_yfinance_klines(
@@ -958,6 +964,26 @@ def _emit_tdx_evidence(sink: Callable[[Mapping[str, Any]], None] | None, event: 
         sink(dict(event))
 
 
+def _persist_tdx_rejected_response(*, symbol: str, payload: Mapping[str, Any]) -> Path:
+    """Save complete decoded pytdx pages before any endpoint replacement."""
+    clock = datetime.now()
+    market_id, code = _normalize_symbol_tdx_cn(symbol)
+    directory = _TDX_REJECTED_RESPONSE_ROOT / clock.strftime("%Y-%m-%d") / f"{'sh' if market_id == 1 else 'sz'}_{code}"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{clock.strftime('%H%M%S_%f')}_{uuid.uuid4().hex}.json"
+    temporary = path.with_suffix(".tmp")
+    try:
+        with temporary.open("x", encoding="utf-8", newline="\n") as handle:
+            json.dump(dict(payload), handle, ensure_ascii=False, indent=2, default=str, allow_nan=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return path
+
+
 def fetch_tdx_klines(
     *,
     symbol: str,
@@ -969,6 +995,7 @@ def fetch_tdx_klines(
     max_retry: int = 3,
     max_bars: int = 120000,
     evidence_sink: Callable[[Mapping[str, Any]], None] | None = None,
+    retry_invalid_5m_end: bool = False,
 ) -> list[dict[str, Any]]:
     market_text = str(market or "").strip().lower()
     if market_text not in {"cn", "hk", "us"}:
@@ -1013,10 +1040,18 @@ def fetch_tdx_klines(
     # poisoning the process-wide endpoint health cache.
     excluded_endpoints: set[tuple[str, int]] = set()
     retry_count = max(1, int(max_retry))
+    session_recovery = bool(retry_invalid_5m_end) and market_text == "cn" and base_level == "5M"
+    if session_recovery:
+        # One shared budget for whole-batch fetches, including transport and
+        # no-data retries. Never nest another loop around this recovery.
+        retry_count = min(3, retry_count)
+    rejected_responses: list[dict[str, Any]] = []
+    session_failure: BaseException | None = None
 
     for attempt in range(1, retry_count + 1):
         api = None
         endpoint_text = "unknown"
+        retry_session_failure = False
         try:
             if market_text == "cn":
                 _, params_obj, hosts = _load_pytdx_hq()
@@ -1039,6 +1074,10 @@ def fetch_tdx_klines(
                     connect_kwargs.pop("exclude_endpoints", None)
                     api = _connect_tdx_hq(**connect_kwargs)
                 endpoint = _tdx_hq_endpoint(api)
+                if session_failure is not None and endpoint in excluded_endpoints:
+                    # Narrow legacy connection adapters may ignore exclusions.
+                    # Do not fetch from an endpoint already rejected here.
+                    raise session_failure
                 if endpoint is not None:
                     endpoint_text = f"{endpoint[0]}:{endpoint[1]}"
                 category = _category_from_params(params_obj)
@@ -1089,9 +1128,12 @@ def fetch_tdx_klines(
                 symbol_out = code
 
             raw_bars: list[dict[str, Any]] = []
+            raw_pages: list[dict[str, Any]] = []
             for start in range(0, int(target_bars), int(chunk_size)):
                 bars = fetch_method(start, int(chunk_size))
                 page_rows = list(bars or [])
+                if session_recovery:
+                    raw_pages.append({"start": start, "count_requested": int(chunk_size), "rows": page_rows})
                 _emit_tdx_evidence(evidence_sink, {
                     "symbol": str(symbol),
                     "endpoint": endpoint_text,
@@ -1202,6 +1244,20 @@ def fetch_tdx_klines(
                     volume=volume_value,
                     symbol=symbol_out,
                 )
+                if market_text == "cn" and interval_level == "5M":
+                    from ..a_share.kline_cache import _valid_5m_session
+
+                    if not _valid_5m_session(dt_val, bar_time_semantics="end"):
+                        # Keep the failing provider evidence for the strict
+                        # caller. Do not shift, discard, or accept the row.
+                        merged[key]["_provider_time_evidence"] = {
+                            "endpoint": endpoint_text, "attempt": attempt,
+                            "raw_timestamp_fields": {field: row.get(field) for field in
+                                ("datetime", "year", "month", "day", "hour", "minute")},
+                            "response_sha256": _tdx_evidence_sha(raw_bars),
+                            "raw_timestamp_occurrences": sum(
+                                str(other.get("datetime")) == str(row.get("datetime")) for other in raw_bars),
+                        }
 
             rows = [merged[item] for item in sorted(merged.keys())]
             if use_hour_as_source:
@@ -1220,6 +1276,46 @@ def fetch_tdx_klines(
                     f"start={start_dt.isoformat()}; "
                     f"end={end_dt_exclusive.isoformat()}"
                 )
+            if session_recovery:
+                from ..a_share.kline_cache import KlineValidationError, validate_kline_rows
+
+                try:
+                    validate_kline_rows(rows, base_level="5M", bar_time_semantics="end", market="cn_sh_sz")
+                except KlineValidationError as exc:
+                    context = dict(getattr(exc, "failure_context", {}) or {})
+                    invalid_time = _parse_any_datetime(str(context.get("invalid_time") or ""))
+                    # Only this exact session error has an authorized recovery.
+                    # OHLC, schema, other session times and semantics still fail.
+                    if (context.get("code") == "invalid_5m_session" and invalid_time is not None
+                            and str(context.get("invalid_time")).endswith("T13:00:00")):
+                        payload = {
+                            "schema_version": "tdx_rejected_5m_end_response_v1",
+                            "response_format": "pytdx_decoded_pages",
+                            "symbol": str(symbol), "endpoint": endpoint_text,
+                            "attempt": attempt, "attempt_limit": retry_count,
+                            "range": {"start_dt": start_dt.isoformat(), "end_dt_exclusive": end_dt_exclusive.isoformat()},
+                            "observed_at": datetime.now().isoformat(),
+                            "error": str(exc), "failure_context": context,
+                            "raw_sha256": _tdx_evidence_sha(raw_bars),
+                            "raw_pages": raw_pages, "normalized_rows": rows,
+                        }
+                        try:
+                            evidence_path = _persist_tdx_rejected_response(symbol=symbol, payload=payload)
+                        except Exception as save_error:
+                            context["evidence_save_error"] = f"{type(save_error).__name__}: {save_error}"
+                            exc.failure_context = context
+                            raise exc from save_error
+                        rejected_responses.append({"attempt": attempt, "endpoint": endpoint_text,
+                                                   "evidence_path": str(evidence_path), "error": str(exc)})
+                        context["endpoint_recovery"] = {"attempt_limit": retry_count,
+                            "rejected_responses": list(rejected_responses), "exhausted": attempt >= retry_count}
+                        exc.failure_context = context
+                        session_failure = exc
+                        endpoint = _tdx_hq_endpoint(api)
+                        if endpoint is not None:
+                            excluded_endpoints.add(endpoint)
+                            retry_session_failure = True
+                    raise
             _emit_tdx_evidence(evidence_sink, {
                 "symbol": str(symbol),
                 "endpoint": endpoint_text,
@@ -1232,6 +1328,7 @@ def fetch_tdx_klines(
                 "count": len(rows),
                 "sentinel_count": sum(1 for row in rows if is_tdx_cn_zero_sentinel(row.get("volume"))),
                 "rejected": [],
+                "endpoint_recovery": {"attempt_limit": retry_count, "rejected_responses": list(rejected_responses)},
             })
             return rows
         except Exception as exc:
@@ -1264,9 +1361,9 @@ def fetch_tdx_klines(
                 endpoint = _tdx_hq_endpoint(api)
                 if endpoint is not None:
                     excluded_endpoints.add(endpoint)
-            # Never retry/rotate a protocol or schema failure.  The typed
-            # transport boundary above is the only retryable path.
-            if _tdx_error_is_protocol_failure(exc):
+            # The narrowly checked 13:00 rejection is the sole validation
+            # exception; its raw response was persisted before rotation.
+            if not retry_session_failure and _tdx_error_is_protocol_failure(exc):
                 raise
             if attempt < retry_count:
                 time.sleep(0.8)
@@ -1276,6 +1373,11 @@ def fetch_tdx_klines(
                     api.disconnect()
                 except Exception:
                     pass
+    if session_failure is not None:
+        # Keep a deterministic validation failure after the shared budget is
+        # spent, preventing scanner/cache retry loops from restarting it.
+        session_failure.failure_context["endpoint_recovery"]["exhausted"] = True
+        raise session_failure
     if isinstance(last_exc, TdxTransportError):
         raise last_exc
     if last_exc is not None and _tdx_error_is_transport_failure(last_exc):

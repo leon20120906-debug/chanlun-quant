@@ -12,6 +12,12 @@ from typing import Any, Mapping, Sequence
 
 from .events import BSP_RULES_REVISION, bsp_event_revision, source_fingerprint, stable_bsp_event_id
 from .macd import completed_leg_directional_macd_area_proxy
+from .outer_intervals import (
+    center_range_violations,
+    complete_outer_intervals,
+    interval_macd_metrics,
+    interval_span,
+)
 from .semantics import engineering_semantic_mapping
 
 
@@ -50,6 +56,21 @@ def _roots(row: Mapping[str, Any]) -> list[int]:
 
 def _confirmed(row: Mapping[str, Any]) -> bool:
     return row.get("is_sure") is True and str(row.get("unit_type") or "").lower() != "boundary_pending"
+
+
+def _contiguous_legs(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    left_roots, right_roots = _roots(left), _roots(right)
+    if (
+        not left_roots
+        or not right_roots
+        or max(left_roots) + 1 != min(right_roots)
+        or str(left.get("t2") or "") != str(right.get("t1") or "")
+    ):
+        return False
+    try:
+        return abs(float(left.get("p2")) - float(right.get("p1"))) <= 1e-10
+    except (TypeError, ValueError):
+        return False
 
 
 def _metric_matches_leg(metric: Mapping[str, Any], leg: Mapping[str, Any], *, macd_revision: str) -> bool:
@@ -285,15 +306,14 @@ def detect_first_class_events(
     snapshot_revision: str = "",
     macd_revision: str = "",
     require_stable_parent_scope: bool = False,
+    enumerate_history: bool = False,
+    authority_unit_scope: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Detect first buys/sells from a >=2-center trend and strict MACD divergence.
 
-    For the last two centers in a same-direction non-overlapping run, compare
-    the same-direction complete leg immediately before the current center core
-    with the current center's final member.  They are the comparable b/c
-    occurrences around the latest center.  A complete connecting walk may
-    separate the two centers, so the comparison leg need not be the previous
-    center's final member.  ``leave`` is not borrowed across a parent boundary.
+    Compare the complete V33 role-bound A/C intervals around the current
+    center.  Live mode checks only the terminal center pair in each parent;
+    explicit history mode checks every adjacent center pair in each parent.
     """
     level = str(target_level).upper()
     segments = sorted(_rows(levels.get(level), "segments"), key=_idx)
@@ -316,32 +336,70 @@ def detect_first_class_events(
         # BSP trend component.
         if str(center.get("lifecycle_state") or "") == "LIVE_TAIL_OPEN":
             continue
-        parent_key, parent_scope = _parent_scope(
-            center,
-            target_level=level,
-            levels=levels,
-            l0_by_root=l0_by_root,
-        )
+        if authority_unit_scope is not None:
+            parent_scope = dict(authority_unit_scope)
+            try:
+                authority_roots = [
+                    int(root) for root in parent_scope["root_l0_segment_indices"]
+                ]
+            except (KeyError, TypeError, ValueError):
+                continue
+            if (
+                parent_scope.get("binding")
+                != "authoritative_v40_unit_role_provenance"
+                or not authority_roots
+                or authority_roots != list(range(authority_roots[0], authority_roots[-1] + 1))
+                or len(authority_roots) != len(set(authority_roots))
+                or any(root not in l0_by_root for root in authority_roots)
+                or str(parent_scope.get("completion_state") or "") not in {"complete", "forming"}
+                or not str(parent_scope.get("source_fingerprint") or "")
+            ):
+                continue
+            parent_key = (
+                "authoritative_v40_unit_role_provenance",
+                str(parent_scope.get("final_unit_id")),
+                str(parent_scope["source_fingerprint"]),
+            )
+        else:
+            parent_key, parent_scope = _parent_scope(
+                center,
+                target_level=level,
+                levels=levels,
+                l0_by_root=l0_by_root,
+            )
         if (
             require_stable_parent_scope
-            and parent_scope.get("binding") != "final_parent_provenance"
+            and parent_scope.get("binding") not in {
+                "final_parent_provenance",
+                "authoritative_v40_unit_role_provenance",
+            }
         ):
             continue
         centers_by_parent.setdefault(parent_key, []).append(center)
         parent_scope_by_key[parent_key] = parent_scope
-    terminal_pairs = [
-        (parent_key, group[-2:])
+    center_pairs = [
+        (parent_key, group, pair)
         for parent_key, group in centers_by_parent.items()
         if parent_key[-1] and len(group) >= 2
+        for pair in (
+            list(zip(group, group[1:]))
+            if enumerate_history
+            else [tuple(group[-2:])]
+        )
     ]
-    for parent_key, (previous_center, current_center) in terminal_pairs:
+    for parent_key, parent_centers, (previous_center, current_center) in center_pairs:
+        if center_range_violations(parent_centers, segment_by_idx):
+            # DD/GG overlap or contact anywhere inside this authoritative
+            # parent invalidates the trend owner; a later clean pair cannot
+            # hide an earlier conflicting center.
+            continue
         trend_direction = _center_relation(previous_center, current_center)
         parent_direction = str(current_center.get("parent_direction") or "").strip().lower()
         if not trend_direction or parent_direction != trend_direction:
             continue
         try:
             core_start_idx = int(current_center["core_start_seg_idx"])
-            exit_idx = int(current_center["end_seg_idx"])
+            center_end_idx = int(current_center["end_seg_idx"])
             previous_end_idx = int(previous_center["end_seg_idx"])
         except (KeyError, TypeError, ValueError):
             continue
@@ -349,28 +407,56 @@ def detect_first_class_events(
         current_members = _confirmed_center_members(current_center, segment_by_idx)
         if not previous_members or not current_members:
             continue
-        core_start_pos = position_by_idx.get(core_start_idx)
-        if core_start_pos is None or core_start_pos <= 0:
+        center_end_pos = position_by_idx.get(center_end_idx)
+        if center_end_pos is None:
             continue
-        entry_idx = _idx(segments[core_start_pos - 1])
-        entry_leg, exit_leg = segment_by_idx.get(entry_idx), segment_by_idx.get(exit_idx)
+        try:
+            entry_rows, exit_rows = complete_outer_intervals(
+                previous_center,
+                current_center,
+                segment_by_idx,
+                direction=trend_direction,
+            )
+            entry_span = interval_span(entry_rows, direction=trend_direction)
+            exit_span = interval_span(exit_rows, direction=trend_direction)
+        except (KeyError, TypeError, ValueError):
+            continue
+        entry_leg = entry_rows[-1]
+        exit_leg = exit_rows[-1]
+        entry_idx = _idx(entry_leg)
+        exit_idx = _idx(exit_leg)
+        center_first_leg = segment_by_idx.get(core_start_idx)
+        center_end_leg = segment_by_idx.get(center_end_idx)
         current_member_indices = [int(value) for value in (current_center.get("segment_indices") or [])]
         if (
-            entry_leg is None
-            or exit_leg is None
-            or not _confirmed(entry_leg)
-            or not _confirmed(exit_leg)
-            or _direction(entry_leg) != trend_direction
-            or _direction(exit_leg) != trend_direction
+            center_first_leg is None
+            or center_end_leg is None
+            or any(not _confirmed(row) for row in entry_rows)
+            or any(not _confirmed(row) for row in exit_rows)
+            or not _confirmed(center_end_leg)
+            or _direction(center_end_leg) == trend_direction
             or not current_member_indices
-            or exit_idx != current_member_indices[-1]
+            or center_end_idx != current_member_indices[-1]
+            or not _contiguous_legs(entry_leg, center_first_leg)
+            or not _contiguous_legs(center_end_leg, exit_rows[0])
         ):
             continue
-        previous_extreme = _high(entry_leg) if trend_direction == "up" else _low(entry_leg)
-        current_extreme = _high(exit_leg) if trend_direction == "up" else _low(exit_leg)
+        previous_extreme = float(entry_span["high"] if trend_direction == "up" else entry_span["low"])
+        current_extreme = float(exit_span["high"] if trend_direction == "up" else exit_span["low"])
+        terminal_extreme = _high(exit_leg) if trend_direction == "up" else _low(exit_leg)
+        if abs(terminal_extreme - current_extreme) > 1e-10:
+            # The first-class point belongs to the terminal authoritative C
+            # atom.  An earlier C extreme is historical morphology only.
+            continue
         price_extreme_break = current_extreme > previous_extreme if trend_direction == "up" else current_extreme < previous_extreme
-        entry_metric, exit_metric = metrics.get(entry_idx, {}), metrics.get(exit_idx, {})
-        if not _metric_matches_leg(entry_metric, entry_leg, macd_revision=macd_revision) or not _metric_matches_leg(exit_metric, exit_leg, macd_revision=macd_revision):
+        try:
+            entry_metric = interval_macd_metrics(
+                entry_rows, metrics, direction=trend_direction, revision=macd_revision,
+            )
+            exit_metric = interval_macd_metrics(
+                exit_rows, metrics, direction=trend_direction, revision=macd_revision,
+            )
+        except (KeyError, TypeError, ValueError):
             continue
         macd = completed_leg_directional_macd_area_proxy(
             entry_metric,
@@ -381,7 +467,17 @@ def detect_first_class_events(
             continue
         side = "sell" if trend_direction == "up" else "buy"
         roots = _roots(exit_leg)
-        entry_roots = _roots(entry_leg)
+        entry_roots = list(entry_span["source_root_l0_segment_indices"])
+        exit_interval_roots = list(exit_span["source_root_l0_segment_indices"])
+        try:
+            parent_roots = [
+                int(root) for root in
+                parent_scope_by_key[parent_key]["root_l0_segment_indices"]
+            ]
+        except (KeyError, TypeError, ValueError):
+            # Complete A/C evidence is only meaningful inside one immutable
+            # authority parent.  Legacy labels are not a source boundary.
+            continue
         previous_center_roots = _center_source_roots(previous_center, segment_by_idx)
         current_center_roots = _center_source_roots(current_center, segment_by_idx)
         previous_core = {
@@ -412,9 +508,13 @@ def detect_first_class_events(
             or not reference_context_roots
             or sorted(roots) != list(range(min(roots), max(roots) + 1))
             or sorted(entry_roots) != list(range(min(entry_roots), max(entry_roots) + 1))
-            or max(entry_roots) >= min(roots)
-            or max(roots) > int(as_of_root_l0_idx)
-            or any(root not in l0_by_root for root in set(center_roots + entry_roots + roots))
+            or max(entry_roots) >= min(exit_interval_roots)
+            or max(exit_interval_roots) > int(as_of_root_l0_idx)
+            or any(root not in l0_by_root for root in set(center_roots + entry_roots + exit_interval_roots))
+            or any(
+                root not in set(parent_roots)
+                for root in set(center_roots + entry_roots + exit_interval_roots)
+            )
         ):
             continue
         center_fp = source_fingerprint([l0_by_root[root] for root in sorted(set(center_roots))])
@@ -423,11 +523,14 @@ def detect_first_class_events(
         )
         entry_fp = source_fingerprint([l0_by_root[root] for root in entry_roots])
         exit_fp = source_fingerprint([l0_by_root[root] for root in roots])
+        exit_interval_fp = source_fingerprint(
+            [l0_by_root[root] for root in exit_interval_roots]
+        )
         bsp_type = "first_sell" if side == "sell" else "first_buy"
         event_id = stable_bsp_event_id(
             symbol=symbol, base_level=base_level, target_level=level, bsp_type=bsp_type,
             center_source_fingerprint=center_fp, leave_source_fingerprint=entry_fp,
-            critical_source_fingerprint=exit_fp,
+            critical_source_fingerprint=exit_interval_fp,
         )
         snapshot_roots = sorted(l0_by_root)
         verified_snapshot = bool(
@@ -462,10 +565,23 @@ def detect_first_class_events(
             "structural_candidate": {
                 "trend_direction": trend_direction,
                 "center_count_minimum": 2,
-                "comparison_scope": "last_two_same_direction_non_overlapping_centers",
+                "comparison_scope": (
+                    "all_adjacent_same_direction_non_overlapping_centers"
+                    if enumerate_history
+                    else "last_two_same_direction_non_overlapping_centers"
+                ),
                 "parent_scope": parent_scope_by_key[parent_key],
                 "entry_leg": {"segment_idx": entry_idx, "source_fingerprint": entry_fp},
                 "exit_leg": {"segment_idx": exit_idx, "source_fingerprint": exit_fp},
+                "entry_interval": {
+                    **entry_span,
+                    "source_fingerprint": entry_fp,
+                },
+                "exit_interval": {
+                    **exit_span,
+                    "source_fingerprint": exit_interval_fp,
+                },
+                "current_center_end_segment_idx": center_end_idx,
                 "previous_center_end_segment_idx": previous_end_idx,
                 "connecting_gap_segment_count": max(
                     0, entry_idx - previous_end_idx - 1
@@ -477,9 +593,11 @@ def detect_first_class_events(
             "evidence": {
                 "trend_definition": "two_same_direction_non_overlapping_official_centers",
                 "comparison_direction": trend_direction,
-                "comparison_leg_selection": "same_direction_leg_immediately_before_current_center_core",
+                "comparison_leg_selection": "complete_V33_role_bound_A_C_intervals",
                 "entry_leg_segment_idx": entry_idx,
                 "exit_leg_segment_idx": exit_idx,
+                "entry_interval_segment_indices": [int(row["idx"]) for row in entry_rows],
+                "exit_interval_segment_indices": [int(row["idx"]) for row in exit_rows],
                 "previous_price_extreme": round(previous_extreme, 8),
                 "current_price_extreme": round(current_extreme, 8),
                 "price_extreme_break": True,
@@ -487,10 +605,10 @@ def detect_first_class_events(
             },
             "structure_evidence": {
                 "status": "MORPHOLOGY_CONFIRMED",
-                "rule": "target_level_two_center_trend_completed_leg_area_proxy",
+                "rule": "target_level_two_center_trend_complete_A_C_area",
                 "price_extreme_break": True,
                 "strict_macd_divergence": True,
-                "strength_method": "completed_leg_directional_macd_area_proxy",
+                "strength_method": "complete_A_C_directional_macd_area",
                 "macd_is_auxiliary_evidence": True,
                 "comparison_leg_segment_idx": entry_idx,
                 "terminal_leg_segment_idx": exit_idx,

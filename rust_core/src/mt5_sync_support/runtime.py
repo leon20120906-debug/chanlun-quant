@@ -4,7 +4,6 @@ import csv
 import json
 import subprocess
 from pathlib import Path
-from typing import Any, Mapping, cast
 
 def _rust_freq_from_base_level(base_level: str) -> str:
     key = str(base_level or "").strip().upper()
@@ -55,20 +54,3 @@ def run_cache_filter(
         raise RuntimeError(f"cache_filter timed out after {timeout_seconds}s") from exc
     with open(out_path, encoding="utf-8") as f:
         return json.load(f)
-
-def run_python_l1l2(segments: list[dict], symbol: str, base_level: str, max_depth: int) -> dict:
-    from chan_recursive_engine.production_api import run_legacy_l1_l2_flow
-    return run_legacy_l1_l2_flow(
-        source_segments=cast(list[Mapping[str, Any]], [dict(item) for item in segments]),
-        ab_min_run_len=1,
-        ab_confirm_opposite_len=1,
-        connect_group_gaps=True,
-        mark_connected_groups=True,
-        enable_singleton_contained_merge=True,
-        enable_adjacent_same_direction_merge=True,
-        enable_recursive_refinement=True,
-        recursive_payload={
-            "info": {"symbol": symbol, "base_level": base_level, "max_depth": max_depth},
-            "layers": [],
-        },
-    )

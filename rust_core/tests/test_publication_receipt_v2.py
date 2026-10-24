@@ -15,10 +15,11 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 
-def _seed_receipt_tree(tmp_path: Path) -> tuple[object, dict[str, Path], dict]:
+def _seed_receipt_tree(
+    tmp_path: Path, stub: str = "XAUUSD_KL_TYPE_K_1M"
+) -> tuple[object, dict[str, Path], dict]:
     from mt5_sync_support import higher_level as module
 
-    stub = "XAUUSD_KL_TYPE_K_1M"
     symbol_dir = tmp_path / "symbol"
     mt5_dir = tmp_path / "mt5"
     audit_dir = symbol_dir / module.SIDEPATH_AUDIT_DIRNAME
@@ -34,11 +35,13 @@ def _seed_receipt_tree(tmp_path: Path) -> tuple[object, dict[str, Path], dict]:
     manifest = {
         "revision": "sha256:manifest",
         "input_revision": "sha256:input",
+        "quality_gate": {"sidepath_production_ready": True},
     }
     state = {
         "revision": "sha256:state",
         "current_manifest_revision": "sha256:manifest",
         "market_input_revision": "sha256:market",
+        "incremental_scope": "pending_only",
     }
     (symbol_dir / f"{stub}_L0_to_L4_sidepath_state.json").write_text(
         json.dumps(state), encoding="utf-8"
@@ -88,7 +91,21 @@ def _seed_receipt_tree(tmp_path: Path) -> tuple[object, dict[str, Path], dict]:
     }
 
 
-def _proof(module, paths: dict[str, Path], metadata: dict) -> tuple:
+def test_bsp_rule_upgrade_expires_signals_without_invalidating_structure(tmp_path):
+    module, paths, metadata = _seed_receipt_tree(tmp_path)
+    receipt = json.loads(paths["receipt"].read_text(encoding="utf-8"))
+    assert module._bsp_receipt_rules_are_current(receipt)
+    assert _proof(module, paths, metadata)[0] is True
+    receipt["bsp_rules_revision"] = "chan-l1-bsp-history-all-families-current-nesting-l0-movement-v10"
+    receipt["self_revision"] = module._receipt_self_revision(receipt)
+    module._atomic_write_json_file(paths["receipt"], receipt)
+    assert module._receipt_is_trusted(receipt)
+    assert _proof(module, paths, metadata)[0] is True
+    assert not module._bsp_receipt_rules_are_current(receipt)
+    assert not module._bsp_receipt_rules_are_current({})
+
+
+def _proof(module, paths: dict[str, Path], metadata: dict, **kwargs) -> tuple:
     return module._cache_proof_is_valid(
         symbol_dir=paths["symbol_dir"],
         mt5_dir=paths["mt5_dir"],
@@ -96,7 +113,78 @@ def _proof(module, paths: dict[str, Path], metadata: dict) -> tuple:
         stub=metadata["stub"],
         current_input_revision="sha256:input",
         current_market_input_revision="sha256:market",
+        **kwargs,
     )
+
+
+@pytest.mark.parametrize("symbol", ["XAUUSD", "EURUSD"])
+def test_legacy_checkpoint_migrates_without_retroactive_display_requirement(tmp_path, symbol):
+    module, paths, metadata = _seed_receipt_tree(tmp_path, f"{symbol}_KL_TYPE_K_1M")
+    stub = metadata["stub"]
+    display_name = f"{stub}_live_nesting.json"
+    receipt = json.loads(paths["receipt"].read_text(encoding="utf-8"))
+    receipt.pop("file_contract_version")
+    receipt["required_files"] = [
+        row for row in receipt["required_files"]
+        if (row["scope"], row["name"]) != ("mt5", display_name)
+    ]
+    receipt["self_revision"] = module._receipt_self_revision(receipt)
+    module._atomic_write_json_file(paths["receipt"], receipt)
+    display_path = paths["mt5_dir"] / display_name
+    display_path.unlink(missing_ok=True)
+    before = paths["receipt"].read_bytes()
+
+    # Migration may consume the old checkpoint, but XAU cannot reuse it as
+    # a current cache hit or publish a new receipt without the new display.
+    assert _proof(module, paths, metadata)[0] is (symbol != "XAUUSD")
+    assert module._verify_pending_checkpoint(
+        symbol_dir=paths["symbol_dir"], mt5_dir=paths["mt5_dir"], stub=stub,
+        previous_state=metadata["state"], baseline_bundle=None,
+    ) is None
+    assert paths["receipt"].read_bytes() == before
+    build_kwargs = dict(
+        symbol_dir=paths["symbol_dir"], mt5_dir=paths["mt5_dir"],
+        audit_dir=paths["audit_dir"], stub=stub, manifest=metadata["manifest"],
+        state=metadata["state"], market_input_revision="sha256:market",
+        audit_names=[metadata["audit_name"]],
+    )
+    if symbol == "XAUUSD":
+        assert module._build_publication_receipt(**build_kwargs) is None
+        display_path.write_text("{}", encoding="utf-8")
+    current = module._build_publication_receipt(**build_kwargs)
+    assert current["file_contract_version"] == module.PUBLICATION_FILE_CONTRACT_VERSION
+
+
+@pytest.mark.parametrize("failure", [
+    "current_missing_display_entry", "legacy_missing_core_entry",
+    "legacy_bound_display_missing", "legacy_core_corrupt", "legacy_untrusted",
+])
+def test_legacy_checkpoint_compatibility_preserves_file_guards(tmp_path, failure):
+    module, paths, metadata = _seed_receipt_tree(tmp_path)
+    receipt = json.loads(paths["receipt"].read_text(encoding="utf-8"))
+    stub = metadata["stub"]
+    display = f"{stub}_live_nesting.json"
+    if failure != "current_missing_display_entry":
+        receipt.pop("file_contract_version")
+    if failure != "legacy_bound_display_missing":
+        receipt["required_files"] = [
+            row for row in receipt["required_files"]
+            if (row["scope"], row["name"]) != ("mt5", display)
+        ]
+    if failure == "legacy_missing_core_entry":
+        receipt["required_files"] = [
+            row for row in receipt["required_files"]
+            if (row["scope"], row["name"]) != ("mt5", f"{stub}_L0.json")
+        ]
+    elif failure == "legacy_bound_display_missing":
+        (paths["mt5_dir"] / display).unlink()
+    elif failure == "legacy_core_corrupt":
+        (paths["mt5_dir"] / f"{stub}_L0.json").write_text("corrupt", encoding="utf-8")
+    receipt["self_revision"] = module._receipt_self_revision(receipt)
+    if failure == "legacy_untrusted":
+        receipt["self_revision"] = "sha256:untrusted"
+    module._atomic_write_json_file(paths["receipt"], receipt)
+    assert _proof(module, paths, metadata, allow_legacy_checkpoint=True)[0] is False
 
 
 def test_receipt_v2_unchanged_stats_do_not_hash_any_file(

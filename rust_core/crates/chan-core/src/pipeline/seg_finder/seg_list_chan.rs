@@ -2,6 +2,7 @@
 use crate::{
     AnalysisContext, CSegConfig, Element, ElementProvider, SegProvider, SegReason,
     common::{Direction, Result, SegType},
+    domain::SegmentFeatureSequenceEvidence,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -367,20 +368,31 @@ where
                 return Ok(());
             }
 
-            // 设置最后添加线段的特征序列 - 对齐 Python: self.lst[-1].eigen_fx = fx_eigen
+            // 保存本次 `can_be_end` 实际消费的特征序列快照；不重跑或推导分段判定。
             let tracker = match direction {
                 Direction::Up => &self.up_feature_tracker,
                 Direction::Down => &self.down_feature_tracker,
             };
+            let primary = tracker.evidence_snapshot(ctx, test_option);
+            let third_idx = primary.third_stroke_idx;
+            let third_is_sure = primary.third_stroke_sure;
+            let evidence = SegmentFeatureSequenceEvidence {
+                direction: primary.direction,
+                elements: primary.elements,
+                stroke_indices: primary.stroke_indices,
+                last_evidence_stroke_idx: primary.last_evidence_stroke_idx,
+                can_be_end: primary.can_be_end,
+                all_strokes_sure: primary.all_strokes_sure,
+                third_stroke_idx: primary.third_stroke_idx,
+                third_stroke_sure: primary.third_stroke_sure,
+                actual_break_satisfied: primary.actual_break_satisfied,
+                reversal_evidence: tracker.last_reversal_evidence.clone(),
+            };
 
-            if let Some(ref third_element) = tracker.ele[2] {
-                let third_idx = third_element.end_index;
-                let third_is_sure = T::get_element_list(ctx)[third_idx].is_sure();
-
-                if let Some(last_seg) = T::get_seg_list_mut(ctx).last_mut() {
-                    last_seg.last_eigen_third_element_idx = Some(third_idx);
-                    last_seg.last_eigen_third_was_sure = third_is_sure;
-                }
+            if let Some(last_seg) = T::get_seg_list_mut(ctx).last_mut() {
+                last_seg.last_eigen_third_element_idx = third_idx;
+                last_seg.last_eigen_third_was_sure = third_is_sure;
+                last_seg.feature_sequence_evidence = Some(evidence);
             }
 
             // 对应Python: if is_true

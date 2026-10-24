@@ -44,6 +44,16 @@ def _bundle(*, crossed: bool = False, extended: bool = False) -> dict:
         l0.append(_l0(7, 109, 109.5, "up"))
     l1 = [
         {
+            "idx": 9,
+            "direction": "down",
+            "p1": 110,
+            "p2": 100,
+            "t1": "2026-01-01 08:59:00",
+            "t2": l0[0]["t1"],
+            "is_sure": True,
+            "source_root_l0_segment_indices": [0],
+        },
+        {
             "idx": 10,
             "direction": "up",
             "p1": 100,
@@ -75,6 +85,10 @@ def _bundle(*, crossed: bool = False, extended: bool = False) -> dict:
         },
     ]
     pending_indices = list(range(4, 8 if extended else 7))
+    l0.insert(0, {
+        **_l0(0, 110, 100, 'down'),
+        't1': '2026-01-01 08:59:00', 't2': '2026-01-01 09:00:00',
+    })
     return {
         "levels": {
             "L0": {"segments": l0},
@@ -84,12 +98,12 @@ def _bundle(*, crossed: bool = False, extended: bool = False) -> dict:
                     {
                         "idx": 1,
                         "direction": "up",
-                        "p1": 100,
+                        "p1": 110,
                         "p2": 112,
                         "t1": l0[0]["t1"],
-                        "t2": l0[2]["t2"],
+                        "t2": l0[3]["t2"],
                         "is_sure": True,
-                        "source_root_l0_segment_indices": [1, 2, 3],
+                        "source_root_l0_segment_indices": [0, 1, 2, 3],
                     }
                 ]
             },
@@ -98,13 +112,14 @@ def _bundle(*, crossed: bool = False, extended: bool = False) -> dict:
             "L1": [
                 {
                     "center_id": 99,
-                    "start_seg_idx": 10,
-                    "end_seg_idx": 12,
-                    "segment_indices": [10, 11, 12],
-                    "core_segment_indices": [10, 11, 12],
+                    "start_seg_idx": 9,
+                    "end_seg_idx": 11,
+                    "segment_indices": [9, 10, 11],
+                    "core_segment_indices": [9, 10, 11],
+                    "leave_seg_idx": 12,
                     "zd": 104,
                     "zg": 108,
-                    "lifecycle_state": "PARENT_BOUNDARY_NO_LEAVE",
+                    "lifecycle_state": "LEFT_INSIDE_PARENT",
                     "parent_level": "L2",
                     "parent_segment_idx": 1,
                     "parent_is_sure": True,
@@ -135,7 +150,8 @@ def _third_tail_metrics(
     bundle: dict, *, divergent: bool = True, side: str = "buy"
 ) -> dict:
     l0 = bundle["levels"]["L0"]["segments"]
-    previous, terminal = l0[3], l0[5]
+    by_idx = {row['idx']: row for row in l0}
+    previous, terminal = by_idx[4], by_idx[6]
     values = (
         {
             4: {
@@ -471,6 +487,7 @@ def _first_bundle() -> dict:
                 {
                     "center_id": 1,
                     "start_seg_idx": 10,
+                    "core_start_seg_idx": 10,
                     "end_seg_idx": 12,
                     "segment_indices": [10, 11, 12],
                     "core_segment_indices": [10, 11, 12],
@@ -484,6 +501,7 @@ def _first_bundle() -> dict:
                 {
                     "center_id": 2,
                     "start_seg_idx": 13,
+                    "core_start_seg_idx": 13,
                     "end_seg_idx": 15,
                     "segment_indices": [13, 14, 15],
                     "core_segment_indices": [13, 14, 15],
@@ -690,7 +708,7 @@ def test_third_buy_enters_watch_before_the_return_is_an_official_l1_segment() ->
     assert event["delivery"]["status"] == "BLOCKED"
     assert event["critical_leg"]["segment_idx"] is None
     assert event["center"]["lifecycle_state_at_first_observation"] == (
-        "PARENT_BOUNDARY_NO_LEAVE"
+        "LEFT_INSIDE_PARENT"
     )
 
     crossed = observe_prospective_third_class_setups(
@@ -717,8 +735,8 @@ def test_third_buy_watches_confirmed_return_inside_live_pending_parent() -> None
             "p2": 109,
             "low": 109,
             "high": 112,
-            "t1": bundle["levels"]["L0"]["segments"][3]["t1"],
-            "t2": bundle["levels"]["L0"]["segments"][5]["t2"],
+            "t1": bundle["levels"]["L0"]["segments"][4]["t1"],
+            "t2": bundle["levels"]["L0"]["segments"][6]["t2"],
             "is_sure": True,
             "source_root_l0_segment_indices": [4, 5, 6],
         }
@@ -727,13 +745,13 @@ def test_third_buy_watches_confirmed_return_inside_live_pending_parent() -> None
     center = bundle["centers_by_level"]["L1"][0]
     center.update(
         {
-            "leave_seg_idx": 13,
+            "leave_seg_idx": 12,
             "lifecycle_state": "LIVE_TAIL_OPEN",
             "parent_segment_idx": 1,
             "parent_pending": True,
             "parent_is_sure": False,
             "eligible_for_leave_based_bsp": False,
-            "parent_source_root_l0_segment_indices": [1, 2, 3, 4, 5, 6],
+            "parent_source_root_l0_segment_indices": [0, 1, 2, 3, 4, 5, 6],
         }
     )
 
@@ -820,7 +838,7 @@ def test_third_l0_positioning_does_not_treat_missing_is_sure_as_confirmed() -> N
     )
 
     bundle = _bundle()
-    bundle["levels"]["L0"]["segments"][3].pop("is_sure")
+    next(row for row in bundle["levels"]["L0"]["segments"] if row['idx'] == 4).pop("is_sure")
     event = observe_prospective_third_class_setups(
         bundle=bundle,
         symbol="XAUUSD",
@@ -937,9 +955,9 @@ def test_third_hypothesis_does_not_drift_when_live_parent_tail_extends() -> None
     extended_bundle = _bundle()
     parent = extended_bundle["levels"]["L2"]["segments"][0]
     parent["is_sure"] = False
-    parent["source_root_l0_segment_indices"] = [1, 2, 3, 4]
-    parent["t2"] = extended_bundle["levels"]["L0"]["segments"][3]["t2"]
-    parent["p2"] = extended_bundle["levels"]["L0"]["segments"][3]["p2"]
+    parent["source_root_l0_segment_indices"] = [0, 1, 2, 3, 4]
+    parent["t2"] = extended_bundle["levels"]["L0"]["segments"][4]["t2"]
+    parent["p2"] = extended_bundle["levels"]["L0"]["segments"][4]["p2"]
     extended = observe_prospective_third_class_setups(
         bundle=extended_bundle,
         symbol="XAUUSD",

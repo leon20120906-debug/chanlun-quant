@@ -27,8 +27,6 @@ from .stage2_operations import (  # noqa: F401
     detect_first_bs_point_completion,
     detect_first_completion_signal,
     detect_inter_center_full_range_overlap_then_balance,
-    render_complex_group_stage2_markdown,
-    run_complex_group_stage2_analysis,
     snap_completion_to_boundary,
     split_complex_group_stage2,
 )
@@ -73,7 +71,6 @@ from .stage2_operations import (  # noqa: F401
     _has_inter_center_overlap,
     _has_post_overlap_balance,
     _is_valid_l0_block,
-    _load_flow_context,
     _local_extreme,
     _normalize_stage2_partition,
     _range_side_against_center_core,

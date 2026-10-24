@@ -54,23 +54,38 @@ def test_centers_only_indicator_is_async_and_does_not_draw_segments() -> None:
     assert "OBJ_TREND" not in source
 
 
-def test_lines_v2_refreshes_frequently_and_aborts_on_object_create_failure() -> None:
+def test_lines_v2_reconciles_changed_revisions_and_aborts_failed_staging() -> None:
     source = _source("DrawChanLinesv1_v2.mq5")
     assert "input int    RefreshSeconds = 30;" in source
     assert "MathMin(RefreshSeconds, 30)" in source
+    # Keep obsolete inputs for saved-chart compatibility, but never use them to
+    # skip historical rows when a new revision is rendered.
     assert "QuickTailSegmentCount" in source
     assert "QuickTailReadBytes" in source
-    assert "json = StringSubstr(json, StringLen(json) - tailChars);" in source
     assert "DRAW_UPDATED" in source
-    assert 'bool useTailRead = slotHasObjects && probeRevision != "" && probeExpectedCount > 0;' in source
     assert "FullReconcileSeconds" in source
-    assert "quickStartIndex" in source
-    assert "slotHasObjects" in source
-    assert "int created = useTailRead ? quickStartIndex : 0;" in source
     segment_body = _function_body(source, "ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot")
+    assert "json = StringSubstr(json, StringLen(json) - tailChars);" not in segment_body
+    assert "useTailRead" not in segment_body
+    assert "quickStartIndex" not in segment_body
+    assert "int created = 0;" in segment_body
+    assert "bool reconcileDue" in segment_body
+    assert segment_body.index("bool reconcileDue") < segment_body.index("return DRAW_UNCHANGED;")
+    assert "if(!reconcileDue && probeRevision != \"\" && probeRevision == knownRevision)" in segment_body
+    assert "if(!reconcileDue && hasMeta && cachedFingerprint == renderFingerprint && cachedRevision == revision)" in segment_body
+    assert "if(created != expectedCount)" in segment_body
+    assert "FindMatchingJsonChar(json, bpos, 91, 93)" in segment_body
+    assert "FindMatchingJsonChar(inner, ostart, 123, 125)" in segment_body
+    assert segment_body.index("if(created != expectedCount)") < segment_body.index("// 删除多余对象")
+    mismatch_block = segment_body[segment_body.index("if(created != expectedCount)") :]
+    mismatch_block = mismatch_block[: mismatch_block.index("// 删除多余对象")]
+    assert "AbortStagingChanges" in mismatch_block
+    assert "return DRAW_FAILED;" in mismatch_block
+    assert "lastFullReconcile = now;" in segment_body
     create_failure = segment_body[segment_body.index("if(!ObjectCreate") :]
     create_failure = create_failure[: create_failure.index("ObjectSetInteger")]
-    assert "return false;" in create_failure
+    assert "return DRAW_FAILED;" in create_failure
+    assert "return false;" not in create_failure
     assert "continue;" not in create_failure
 
 

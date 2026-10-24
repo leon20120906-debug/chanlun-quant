@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left
 from typing import Any, Callable, Mapping, Sequence
 
 from .l0_same_level_partition_solver import (
@@ -13,6 +14,88 @@ STRUCTURE_CONNECTOR = "connector"
 RELATION_UP_NON_OVERLAP = "up_non_overlap"
 RELATION_DOWN_NON_OVERLAP = "down_non_overlap"
 RELATION_OVERLAP_OR_EXPANSION = "overlap_or_expansion"
+from .l0_extreme_seg_guard import (
+    INITIAL_EXTREME_OVERLAP_FAILURE, INITIAL_EXTREME_OVERLAP_POLICY,
+    initial_extreme_segment_witnesses,
+)
+
+NON_EXTREME_FRONT_MEMBERS_OMITTED = "non_extreme_front_members_omitted"
+NON_EXTREME_FRONT_MEMBERS_POLICY = (
+    "confirmed_non_extreme_connector_tail_pair_must_remain_in_earlier_fixed_core"
+)
+
+L0_V2_HARD_STRUCTURE_ISSUES = frozenset(
+    {
+        "center_segment_count_gte_9",
+        "entry_contains_complete_center",
+        "inter_center_connector_contains_complete_center",
+        "terminal_leave_contains_complete_center",
+        "center_dd_gg_overlap",
+        NON_EXTREME_FRONT_MEMBERS_OMITTED,
+        INITIAL_EXTREME_OVERLAP_FAILURE,
+        "unresolved_upgrade_a_center_gte_9",
+        "unresolved_upgrade_b_ggdd_overlap",
+        "illegal_segment_count",
+    }
+)
+V2_STRUCTURE_POLICY_LEGACY = "legacy"
+V2_STRUCTURE_POLICY_VER9 = "ver9"
+V2_STRUCTURE_POLICIES = frozenset(
+    {V2_STRUCTURE_POLICY_LEGACY, V2_STRUCTURE_POLICY_VER9}
+)
+
+
+def _validate_v2_structure_policy(policy: str) -> str:
+    value = str(policy).strip().lower()
+    if value not in V2_STRUCTURE_POLICIES:
+        raise ValueError(
+            f"invalid V2 structure policy {policy!r}; "
+            f"expected one of {sorted(V2_STRUCTURE_POLICIES)!r}"
+        )
+    return value
+
+
+def _v2_later_chain_contains_ddgg_pairs(
+    conflict_pairs: Sequence[
+        tuple[Mapping[str, Any], Mapping[str, Any]]
+    ],
+    later_centers: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Return whether one later role chain contains every full DD/GG pair.
+
+    V9 absorption is pair-based: both sides of one overlapping pair must be
+    contained by the same later center member set.  The same later set may
+    therefore explain both sides; matching each side with ``pop`` would turn
+    a complete containment proof into a false negative.
+    """
+    later_member_sets: list[set[int]] = []
+    for center in later_centers:
+        try:
+            member_set = {
+                int(value) for value in center.get("member_relative_offsets") or []
+            }
+        except (TypeError, ValueError):
+            return False
+        if member_set:
+            later_member_sets.append(member_set)
+    if not later_member_sets or not conflict_pairs:
+        return False
+    for left, right in conflict_pairs:
+        try:
+            required = {
+                int(value)
+                for value in [
+                    *(left.get("member_relative_offsets") or []),
+                    *(right.get("member_relative_offsets") or []),
+                ]
+            }
+        except (TypeError, ValueError):
+            return False
+        if not required or not any(
+            later_set.issuperset(required) for later_set in later_member_sets
+        ):
+            return False
+    return True
 
 def _ordered_segments(source_segments: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
@@ -35,6 +118,80 @@ def _seg_low(segment: Mapping[str, Any]) -> float:
     return min(float(segment.get("p1", 0.0)), float(segment.get("p2", 0.0)))
 
 
+def _v33_non_extreme_front_pair_facts(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    walk_direction: str,
+    connector_start: int,
+    selected_core_start: int,
+) -> dict[str, Any] | None:
+    """Return the local confirmed front-pair/extreme comparison for V33.
+
+    This helper deliberately knows nothing about centers or alternative role
+    chains.  The caller separately proves that the earlier three-row core is
+    geometrically valid and its fixed-zone extension covers the selected
+    core.  ``None`` means the pair must remain open (missing entry, malformed
+    direction, or any unconfirmed pair/current-core atom).
+    """
+    direction = str(walk_direction).lower()
+    if direction not in {"up", "down"}:
+        return None
+    start = int(connector_start)
+    selected_start = int(selected_core_start)
+    earlier_start = selected_start - 2
+    front_end = selected_start - 1
+    formation_end = selected_start + 2
+    if (
+        start < 0
+        or earlier_start <= start
+        or formation_end >= len(rows)
+    ):
+        return None
+    if any(
+        rows[offset].get("is_sure") is False
+        for offset in range(earlier_start, formation_end + 1)
+    ):
+        return None
+
+    def row_direction(row: Mapping[str, Any]) -> str:
+        raw = str(row.get("direction") or row.get("dir") or "").lower()
+        if raw in {"up", "down"}:
+            return raw
+        first = float(row["p1"])
+        second = float(row["p2"])
+        return "up" if second > first else "down" if second < first else ""
+
+    prior_offsets = [
+        offset
+        for offset in range(start, earlier_start)
+        if row_direction(rows[offset]) == direction
+    ]
+    if not prior_offsets:
+        return None
+    prior_prices = [float(rows[offset]["p2"]) for offset in prior_offsets]
+    terminal = float(rows[front_end]["p2"])
+    previous_extreme = max(prior_prices) if direction == "up" else min(prior_prices)
+    creates_new_extreme = (
+        terminal > previous_extreme
+        if direction == "up"
+        else terminal < previous_extreme
+    )
+    return {
+        "connector_start_relative_offset": start,
+        "earlier_core_start_relative_offset": earlier_start,
+        "front_pair_end_relative_offset": front_end,
+        "formation_end_relative_offset": formation_end,
+        "prior_same_direction_relative_offsets": prior_offsets,
+        "walk_direction": direction,
+        "front_pair_terminal_p2": terminal,
+        "previous_directional_p2_extreme": float(previous_extreme),
+        "front_pair_creates_new_extreme": bool(creates_new_extreme),
+        "equal_extreme_counts_as_non_extreme": True,
+        "source_atoms_confirmed": True,
+        "requires_front_member_preservation": not creates_new_extreme,
+    }
+
+
 def _overlap_bounds(segments: Sequence[Mapping[str, Any]]) -> tuple[float, float] | None:
     if len(segments) < 3:
         return None
@@ -55,6 +212,88 @@ def _segment_external_side(segment: Mapping[str, Any], *, zd: float, zg: float) 
     if _seg_high(segment) < float(zd):
         return "down"
     return None
+
+
+def _next_nonoverlapping_core_index(
+    ordered: Sequence[Mapping[str, Any]],
+    start: int,
+    *,
+    zd: float,
+    zg: float,
+    core_segment_count: int,
+) -> int | None:
+    window = max(3, int(core_segment_count))
+    for index in range(max(0, int(start)), len(ordered) - window + 1):
+        bounds = _overlap_bounds(ordered[index : index + window])
+        if bounds is None:
+            continue
+        next_zd, next_zg = float(bounds[0]), float(bounds[1])
+        if next_zd >= next_zg:
+            continue
+        if next_zg < float(zd) or next_zd > float(zg):
+            return int(index)
+    return None
+
+
+def _segment_is_one_way_leave(segment: Mapping[str, Any], *, zd: float, zg: float) -> bool:
+    end = float(segment.get("p2", _seg_low(segment)))
+    return end < float(zd) or end > float(zg)
+
+
+def _returns_to_center_before(
+    ordered: Sequence[Mapping[str, Any]],
+    start: int,
+    limit: int,
+    *,
+    zd: float,
+    zg: float,
+) -> bool:
+    for index in range(max(0, int(start)), min(int(limit), len(ordered))):
+        if _segment_overlaps_interval(ordered[index], zd=float(zd), zg=float(zg)):
+            return True
+    return False
+
+
+def _should_stop_center_extension(
+    ordered: Sequence[Mapping[str, Any]],
+    start: int,
+    *,
+    zd: float,
+    zg: float,
+    core_segment_count: int,
+) -> bool:
+    """Stop extension when a row starts the connector to another center."""
+    if start < 0 or start >= len(ordered):
+        return True
+    if any(
+        str(item.get("source") or "") == "recursive_same_level_confirmed_walk"
+        or str(item.get("source_level") or "") in {"L0", "L1", "L2", "L3"}
+        for item in ordered
+    ):
+        return not _segment_overlaps_interval(ordered[start], zd=float(zd), zg=float(zg))
+    row = ordered[start]
+    next_core = _next_nonoverlapping_core_index(
+        ordered,
+        start,
+        zd=float(zd),
+        zg=float(zg),
+        core_segment_count=core_segment_count,
+    )
+    if next_core is None:
+        return not _segment_overlaps_interval(row, zd=float(zd), zg=float(zg))
+    if start >= next_core:
+        return True
+    if not _segment_overlaps_interval(row, zd=float(zd), zg=float(zg)):
+        return True
+    if _segment_is_one_way_leave(row, zd=float(zd), zg=float(zg)) and not _returns_to_center_before(
+        ordered,
+        start + 1,
+        next_core,
+        zd=float(zd),
+        zg=float(zg),
+    ):
+        return True
+    return False
 
 
 def _find_center_candidate(
@@ -221,6 +460,44 @@ def _find_detector_center_candidate(
     for pos in range(max(0, int(start_pos)), len(ordered) - max(3, int(core_segment_count)) + 1):
         candidate = _center_candidate_at(ordered, pos, core_segment_count=core_segment_count)
         if candidate is not None:
+            return candidate
+    return None
+
+
+def _find_detector_independent_candidate(
+    ordered: Sequence[Mapping[str, Any]],
+    start_pos: int,
+    *,
+    center: Mapping[str, Any],
+    core_segment_count: int,
+) -> dict[str, Any] | None:
+    """Find the first core wholly outside the previous fixed center interval.
+
+    A sliding window beginning with a connector can itself have a common
+    overlap.  It is not an independent center: the connector's price range is
+    deliberately ignored when deciding whether the next center overlaps the
+    previous one.  Requiring every core row to be on the same external side
+    prevents that window from absorbing the connector into the previous
+    center.
+    """
+    old_zd = float(center["zd"])
+    old_zg = float(center["zg"])
+    count = max(3, int(core_segment_count))
+    for pos in range(max(0, int(start_pos)), len(ordered) - count + 1):
+        candidate = _center_candidate_at(ordered, pos, core_segment_count=count)
+        if candidate is None:
+            continue
+        relation = _classify_center_relation(center, candidate)
+        if relation == RELATION_UP_NON_OVERLAP:
+            side = "up"
+        elif relation == RELATION_DOWN_NON_OVERLAP:
+            side = "down"
+        else:
+            continue
+        if all(
+            _segment_external_side(row, zd=old_zd, zg=old_zg) == side
+            for row in ordered[pos : int(candidate["end_pos"]) + 1]
+        ):
             return candidate
     return None
 
@@ -573,6 +850,2560 @@ def detect_l0_center_third_bsps(
             break
 
     return events
+
+def _detect_complete_walk_internal_centers(
+    rows: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Describe centers inside one complete contiguous odd-length walk.
+
+    This is an audit-only helper.  It deliberately emits relative offsets and
+    center price facts rather than source segment ids, so callers can compare
+    a local structural explanation without feeding manual labels or a case
+    identity back into production partitioning.
+
+    A complete walk reserves its last segment as the terminal leave.  A
+    center starts at the first three-segment overlap after at least one entry
+    connector whose first segment direction is opposite to the walk's first
+    segment.  Extensions touch the fixed core ``[ZD, ZG]``; a connector before
+    a later independent core is never included in either center envelope.
+    """
+    raw_rows = [dict(row) for row in rows]
+    for fallback_offset, row in enumerate(raw_rows):
+        if row.get("idx") is None:
+            row["idx"] = int(fallback_offset + 1)
+    # The shared extension stop helper has a production-specific provenance
+    # branch.  This audit detector must be invariant to such metadata, so it
+    # deliberately passes only local segment structure into every geometry
+    # operation below.
+    structural_rows = [
+        {
+            key: row[key]
+            for key in (
+                "idx",
+                "p1",
+                "p2",
+                "high",
+                "low",
+                "dir",
+                "direction",
+            )
+            if key in row
+        }
+        for row in raw_rows
+    ]
+    ordered = _ordered_segments(structural_rows)
+    count = int(len(ordered))
+    relative_offsets = list(range(count))
+    result: dict[str, Any] = {
+        "schema_version": "l0_complete_walk_internal_centers_v1",
+        "valid": False,
+        "reason": None,
+        "segment_count": count,
+        "relative_offsets": relative_offsets,
+        "direction": None,
+        "walk_direction": None,
+        "segment_roles": [],
+        "centers": [],
+        "connector_relative_offsets": [],
+        "leave_relative_offsets": [],
+        "terminal_leave_relative_offsets": [],
+        "candidate_selection": {
+            "strategy": "complete_candidate_role_order_score_v2",
+            "candidates": [],
+            "selected_relative_start": None,
+        },
+        "rules": {
+            "candidate": "complete_contiguous_odd_walk_at_least_five_segments",
+            "first_core": "first_three_segment_overlap_after_entry_connector_with_opposite_direction",
+            "extension": "each_pre_terminal_segment_must_touch_fixed_core_zd_zg",
+            "terminal_leave": "last_segment_is_reserved_as_leave",
+            "connector_envelope": "entry_and_inter_center_connectors_are_excluded_from_dd_gg",
+            "output": "relative_offsets_and_explicit_center_price_facts_only",
+        },
+    }
+
+    if count < 5:
+        result["reason"] = "walk_segment_count_lt_5"
+    elif count % 2 == 0:
+        result["reason"] = "walk_segment_count_even"
+    elif len({int(row["idx"]) for row in ordered}) != count:
+        result["reason"] = "walk_segment_indices_duplicate"
+    elif any(
+        right != left + 1
+        for left, right in zip(
+            (int(row["idx"]) for row in ordered),
+            (int(row["idx"]) for row in ordered[1:]),
+        )
+    ):
+        result["reason"] = "walk_segment_indices_not_contiguous"
+    if result["reason"] is not None:
+        return result
+
+    def direction_of(row: Mapping[str, Any]) -> str | None:
+        raw = str(row.get("dir") or row.get("direction") or "").strip().lower()
+        if raw in {"up", "down"}:
+            return raw
+        try:
+            p1 = float(row.get("p1"))
+            p2 = float(row.get("p2"))
+        except (TypeError, ValueError):
+            return None
+        if p2 > p1:
+            return "up"
+        if p2 < p1:
+            return "down"
+        return None
+
+    walk_direction = direction_of(ordered[0])
+    result["direction"] = walk_direction
+    result["walk_direction"] = walk_direction
+    if walk_direction is None:
+        result["reason"] = "walk_first_segment_direction_unavailable"
+        return result
+    required_core_direction = "down" if walk_direction == "up" else "up"
+
+    def is_strictly_separate(
+        candidate: Mapping[str, Any],
+        previous_bounds: tuple[float, float] | None,
+    ) -> bool:
+        if previous_bounds is None:
+            return True
+        return float(candidate["zg"]) < float(previous_bounds[0]) or float(candidate["zd"]) > float(previous_bounds[1])
+
+    def find_core(
+        start: int,
+        previous_bounds: tuple[float, float] | None = None,
+        *,
+        require_direction: bool,
+    ) -> dict[str, Any] | None:
+        # The final segment is reserved for terminal leave, so a core may
+        # start no later than the third-to-last relative offset.
+        for position in range(max(1, int(start)), count - 3):
+            candidate = _center_candidate_at(ordered, position, core_segment_count=3)
+            if candidate is None or not is_strictly_separate(candidate, previous_bounds):
+                continue
+            if require_direction and direction_of(ordered[position]) != required_core_direction:
+                continue
+            candidate = dict(candidate)
+            candidate["relative_start"] = int(position)
+            candidate["relative_end"] = int(position + 2)
+            return candidate
+        return None
+
+    centers: list[dict[str, Any]] = []
+    cursor = 1
+    previous_bounds: tuple[float, float] | None = None
+    while cursor <= count - 4:
+        candidate = find_core(
+            cursor,
+            previous_bounds,
+            require_direction=True,
+        )
+        if candidate is None:
+            break
+
+        core_start = int(candidate["relative_start"])
+        core_end = int(candidate["relative_end"])
+        zd, zg = float(candidate["zd"]), float(candidate["zg"])
+        next_any = find_core(
+            core_end + 1,
+            (zd, zg),
+            require_direction=False,
+        )
+        next_required = find_core(
+            core_end + 1,
+            (zd, zg),
+            require_direction=True,
+        )
+        extension_offsets: list[int] = []
+        scan_position = core_end + 1
+        while scan_position < count - 1:
+            # The independent core begins after connector rows.  Do not let
+            # those bridge rows enter the preceding center's envelope.
+            if next_any is not None and scan_position >= int(next_any["relative_start"]):
+                break
+            row = ordered[scan_position]
+            if not _segment_overlaps_interval(row, zd=zd, zg=zg):
+                break
+            if _should_stop_center_extension(
+                ordered,
+                scan_position,
+                zd=zd,
+                zg=zg,
+                core_segment_count=3,
+            ):
+                break
+            extension_offsets.append(int(scan_position))
+            scan_position += 1
+
+        member_offsets = list(range(core_start, core_end + 1)) + extension_offsets
+        member_rows = [ordered[offset] for offset in member_offsets]
+        center_id = len(centers)
+        centers.append(
+            {
+                "center_id": int(center_id),
+                "core_relative_offsets": list(range(core_start, core_end + 1)),
+                "extension_relative_offsets": list(extension_offsets),
+                "member_relative_offsets": list(member_offsets),
+                "zd": float(zd),
+                "zg": float(zg),
+                "dd": float(min(_seg_low(row) for row in member_rows)),
+                "gg": float(max(_seg_high(row) for row in member_rows)),
+                "member_count": int(len(member_offsets)),
+                "fixed_zd_zg": [float(zd), float(zg)],
+                "member_dd_gg": [
+                    float(min(_seg_low(row) for row in member_rows)),
+                    float(max(_seg_high(row) for row in member_rows)),
+                ],
+            }
+        )
+        previous_bounds = (zd, zg)
+        cursor = int(scan_position)
+
+        # If the next independent core is not the immediate cursor, the next
+        # loop will keep those rows as connectors.  A wrong-direction core is
+        # likewise a leave tail rather than a false center.
+        if next_required is None and next_any is None:
+            break
+
+    if not centers:
+        result["reason"] = "no_opposite_direction_three_segment_core"
+        return result
+
+    role_rows = [
+        {"relative_offset": int(offset), "role": "leave", "center_id": None}
+        for offset in relative_offsets
+    ]
+    first_core_start = int(centers[0]["core_relative_offsets"][0])
+    for offset in range(first_core_start):
+        role_rows[offset].update(role="connector")
+    for center in centers:
+        center_id = int(center["center_id"])
+        for offset in center["core_relative_offsets"]:
+            role_rows[int(offset)].update(role="center_member", center_id=center_id)
+        for offset in center["extension_relative_offsets"]:
+            role_rows[int(offset)].update(role="center_extension", center_id=center_id)
+    for previous, current in zip(centers, centers[1:]):
+        previous_end = int(previous["member_relative_offsets"][-1])
+        current_start = int(current["core_relative_offsets"][0])
+        for offset in range(previous_end + 1, current_start):
+            role_rows[offset].update(role="connector")
+
+    connector_offsets = [
+        int(row["relative_offset"])
+        for row in role_rows
+        if row["role"] == "connector"
+    ]
+    leave_offsets = [
+        int(row["relative_offset"])
+        for row in role_rows
+        if row["role"] == "leave"
+    ]
+    last_center_end = int(centers[-1]["member_relative_offsets"][-1])
+    terminal_leave_offsets = list(range(last_center_end + 1, count))
+    result.update(
+        {
+            "valid": True,
+            "segment_roles": role_rows,
+            "centers": centers,
+            "connector_relative_offsets": connector_offsets,
+            "leave_relative_offsets": leave_offsets,
+            "terminal_leave_relative_offsets": terminal_leave_offsets,
+        }
+    )
+    return result
+
+def _detect_complete_walk_internal_centers_v2(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    policy: str = V2_STRUCTURE_POLICY_LEGACY,
+    protect_terminal_complete_center: bool = False,
+    preserve_non_extreme_front_members: bool = False,
+    interpretation_validator: (
+        Callable[[Sequence[Mapping[str, Any]]], Sequence[str]] | None
+    ) = None,
+) -> dict[str, Any]:
+    """Parse roles in one complete L0 walk without using provenance labels.
+
+    The production rule is deliberately narrower than the sliding-window
+    center detector used by the historical audit.  A complete walk is an
+    alternating, contiguous odd-length sequence.  Its internal center, when
+    present, starts at a three-segment core whose first segment reverses the
+    walk direction.  Subsequent center members are accepted in *pairs* only;
+    a connector to another independent core is kept outside both centers and
+    the terminal tail is a leave.
+
+    ``preserve_non_extreme_front_members`` is the default ver9/
+    legacy-compatible V33 gate.  A confirmed connector-tail pair that did not
+    extend the walk-direction extreme cannot be discarded by shifting the
+    core right when the preceding three-row core and its fixed-zone pair
+    extension absorb the selected center.  Explicit strict and ver8 callers
+    leave this switch disabled.
+
+    ``centers=[]`` is a meaningful result: an otherwise valid walk can be a
+    connector-only walk.  Callers must therefore distinguish this result from
+    an unavailable/invalid parse instead of replacing it with a generic center
+    scan.  All output is derived from a local copy so the parser cannot alter
+    the source segment payload.
+    """
+    policy = _validate_v2_structure_policy(policy)
+    structural_rows: list[dict[str, Any]] = []
+    for fallback_offset, raw in enumerate(rows):
+        row = dict(raw)
+        if row.get("idx") is None:
+            row["idx"] = int(fallback_offset + 1)
+        structural_rows.append(row)
+    ordered = _ordered_segments(structural_rows)
+    count = int(len(ordered))
+    relative_offsets = list(range(count))
+    result: dict[str, Any] = {
+        "schema_version": "l0_complete_walk_internal_centers_v2",
+        "valid": False,
+        "reason": None,
+        "segment_count": count,
+        "relative_offsets": relative_offsets,
+        "direction": None,
+        "walk_direction": None,
+        "segment_roles": [],
+        "centers": [],
+        "connector_relative_offsets": [],
+        "leave_relative_offsets": [],
+        "terminal_leave_relative_offsets": [],
+        "protected_structure_violations": [],
+        "protected_max_member_extension_count": 0,
+        "protected_max_independent_center_count": 0,
+        "rules": {
+            "walk": "contiguous_odd_at_least_three_segments_no_upper_bound",
+            "core": "first_three_overlapping_segments_reversing_walk_direction",
+            "core_selection": (
+                "earliest_complete_hard_clean_role_interpretation_across_all_admissible_cores"
+                if policy == V2_STRUCTURE_POLICY_VER9
+                else "complete_candidate_role_order_score"
+            ),
+            "extension": (
+                "maximal_consecutive_pairs_touching_fixed_core_before_successor_core"
+                if policy == V2_STRUCTURE_POLICY_VER9
+                else "only_consecutive_pairs_touching_fixed_core_zd_zg"
+            ),
+            "connector": (
+                "entry_and_inter_center_connectors_cannot_contain_complete_centers;"
+                "terminal_leave_cannot_contain_nine_members"
+                if policy == V2_STRUCTURE_POLICY_VER9
+                else "prefix_and_inter_center_segments_excluded_from_center_members"
+            ),
+            "leave": (
+                "unconsumed_terminal_tail_after_last_center_cannot_hide_a_complete_center"
+                if policy == V2_STRUCTURE_POLICY_VER9
+                and protect_terminal_complete_center
+                else "unconsumed_terminal_tail_after_last_center_cannot_hide_a_nine_member_center"
+                if policy == V2_STRUCTURE_POLICY_VER9
+                else "unconsumed_terminal_tail_after_last_center"
+            ),
+            "zero_center": "valid_walk_with_no_qualified_core_returns_explicit_empty_centers",
+            "non_extreme_front_members": (
+                NON_EXTREME_FRONT_MEMBERS_POLICY
+                if policy == V2_STRUCTURE_POLICY_VER9
+                and preserve_non_extreme_front_members
+                else "not_applied"
+            ),
+        },
+    }
+
+    if count < 3:
+        result["reason"] = "walk_segment_count_lt_3"
+        return result
+    if count % 2 == 0:
+        result["reason"] = "walk_segment_count_even"
+        return result
+    indices = [int(row["idx"]) for row in ordered]
+    if len(set(indices)) != count:
+        result["reason"] = "walk_segment_indices_duplicate"
+        return result
+    if any(right != left + 1 for left, right in zip(indices, indices[1:])):
+        result["reason"] = "walk_segment_indices_not_contiguous"
+        return result
+
+    def direction_of(row: Mapping[str, Any]) -> str | None:
+        raw_direction = str(row.get("dir") or row.get("direction") or "").strip().lower()
+        if raw_direction in {"up", "down"}:
+            return raw_direction
+        try:
+            first = float(row.get("p1"))
+            second = float(row.get("p2"))
+        except (TypeError, ValueError):
+            return None
+        if second > first:
+            return "up"
+        if second < first:
+            return "down"
+        return None
+
+    walk_direction = direction_of(ordered[0])
+    result["direction"] = walk_direction
+    result["walk_direction"] = walk_direction
+    if walk_direction is None:
+        result["reason"] = "walk_first_segment_direction_unavailable"
+        return result
+    reverse_direction = "down" if walk_direction == "up" else "up"
+    row_directions = [direction_of(row) for row in ordered]
+    row_lows = [_seg_low(row) for row in ordered]
+    row_highs = [_seg_high(row) for row in ordered]
+
+    def candidate_at(position: int) -> dict[str, Any] | None:
+        if position < 1 or position > count - 4:
+            return None
+        if row_directions[position] != reverse_direction:
+            return None
+        zd = max(row_lows[position : position + 3])
+        zg = min(row_highs[position : position + 3])
+        if zd > zg:
+            return None
+        return {
+            "relative_start": int(position),
+            "relative_end": int(position + 2),
+            "zd": float(zd),
+            "zg": float(zg),
+            "width": float(max(0.0, zg - zd)),
+            "walk_direction": str(walk_direction),
+        }
+
+    def contained_nine_member_witness(
+        span_start: int,
+        span_end: int,
+    ) -> list[int] | None:
+        """Return a nine-member center wholly contained in one non-center span.
+
+        Each span is treated as its own odd complete walk: its first segment is
+        entry, a reverse-direction three-segment core establishes the fixed
+        overlap, the following three consecutive pairs touch that interval,
+        and at least one terminal segment remains after the nine members.  The
+        span may contain ordinary three-segment overlap; only this complete
+        local nine-member structure triggers upgrade.
+        """
+        start = max(0, int(span_start))
+        end = min(count - 1, int(span_end))
+        if end - start + 1 < 11:
+            return None
+        span_direction = row_directions[start]
+        if span_direction is None:
+            return None
+        reverse_span_direction = "down" if span_direction == "up" else "up"
+        witness_starts = nine_witness_starts_by_direction[reverse_span_direction]
+        witness_position = bisect_left(witness_starts, start + 1)
+        if (
+            witness_position < len(witness_starts)
+            and witness_starts[witness_position] <= end - 9
+        ):
+            core_start = int(witness_starts[witness_position])
+            return list(range(core_start, core_start + 9))
+        return None
+
+    def strictly_separate(
+        candidate: Mapping[str, Any],
+        previous_bounds: tuple[float, float] | None,
+    ) -> bool:
+        if previous_bounds is None:
+            return True
+        return bool(
+            float(candidate["zg"]) < float(previous_bounds[0])
+            or float(candidate["zd"]) > float(previous_bounds[1])
+        )
+
+    def next_candidate(
+        start_position: int,
+        previous_bounds: tuple[float, float] | None,
+    ) -> dict[str, Any] | None:
+        candidate_index = first_strictly_separate_candidate_index(
+            start_position,
+            previous_bounds,
+        )
+        return candidates[candidate_index] if candidate_index is not None else None
+
+    def paired_extension_end(candidate: Mapping[str, Any]) -> int:
+        """Return the last consumed extension offset, or core end on none."""
+        core_end = int(candidate["relative_end"])
+        scan = core_end + 1
+        last = core_end
+        zd, zg = float(candidate["zd"]), float(candidate["zg"])
+        # The candidate list is populated below, before this helper is called,
+        # so this closure intentionally reads the complete set.  V9 consumes
+        # every consecutive touching pair before assigning the remainder to
+        # a connector.  A later independent core only caps ownership at the
+        # row before that core; it cannot reserve an otherwise valid touching
+        # pair as a three-row connector.  Legacy callers retain the historical
+        # three-row reservation.
+        extension_limit = count - 2
+        independent_index = first_external_candidate_index(core_end + 1, zd, zg)
+        if independent_index is not None:
+            next_independent_start = int(
+                candidates[independent_index]["relative_start"]
+            )
+            if policy == V2_STRUCTURE_POLICY_VER9:
+                extension_limit = int(next_independent_start - 1)
+            else:
+                bridge_length = int(next_independent_start - core_end - 1)
+                if bridge_length >= 3:
+                    extension_limit = int(next_independent_start - 4)
+        # The final segment remains a leave.  A pair cannot cross a later
+        # independent core.  The independent-core scan happens *after* this
+        # pair pass; a pair that still touches the fixed core is an extension,
+        # not a second center candidate with overlapping role ownership.
+        while scan + 1 < count - 1 and scan + 1 <= extension_limit:
+            if not (
+                row_lows[scan] <= zg
+                and row_highs[scan] >= zd
+                and row_lows[scan + 1] <= zg
+                and row_highs[scan + 1] >= zd
+            ):
+                break
+            last = scan + 1
+            scan += 2
+        return int(last)
+
+    # Find all geometrically qualified cores first.  V9 later searches the
+    # earliest hard-clean role chain and may shift a core within the same
+    # overlap cluster; legacy callers retain the historical whole-candidate
+    # role scoring below.
+    candidates = [
+        candidate
+        for position in range(1, count - 3)
+        if (candidate := candidate_at(position)) is not None
+    ]
+    # A complete local nine-member witness depends only on its core start.
+    # Index those starts by core direction so every connector/leave span query
+    # becomes a binary search instead of rebuilding the same bounds.
+    nine_witness_starts_by_direction: dict[str, list[int]] = {
+        "up": [],
+        "down": [],
+    }
+    for core_start in range(1, max(1, count - 8)):
+        core_direction = row_directions[core_start]
+        if core_direction not in nine_witness_starts_by_direction:
+            continue
+        zd = max(row_lows[core_start : core_start + 3])
+        zg = min(row_highs[core_start : core_start + 3])
+        if zd > zg:
+            continue
+        if all(
+            row_lows[offset] <= zg and row_highs[offset] >= zd
+            for offset in range(core_start + 3, core_start + 9)
+        ):
+            nine_witness_starts_by_direction[str(core_direction)].append(core_start)
+
+    if not candidates:
+        role_rows = [
+            {"relative_offset": int(offset), "role": "connector", "center_id": None}
+            for offset in relative_offsets
+        ]
+        non_center_witness = (
+            contained_nine_member_witness(0, count - 1)
+            if policy == V2_STRUCTURE_POLICY_VER9
+            else None
+        )
+        protected_violations = (
+            ["center_segment_count_gte_9"] if non_center_witness else []
+        )
+        result.update(
+            {
+                "valid": True,
+                "reason": "no_opposite_direction_three_segment_core",
+                "segment_roles": role_rows,
+                "connector_relative_offsets": list(relative_offsets),
+                "protected_structure_violations": protected_violations,
+                "protected_max_member_extension_count": (
+                    9 if non_center_witness else 0
+                ),
+                **(
+                    {"non_center_nine_member_witnesses": (
+                    [
+                        {
+                            "span_type": "connector_only_walk",
+                            "span_relative_offsets": list(relative_offsets),
+                            "member_relative_offsets": list(non_center_witness),
+                        }
+                    ]
+                    if non_center_witness
+                    else []
+                    )}
+                    if policy == V2_STRUCTURE_POLICY_VER9
+                    else {}
+                ),
+            }
+        )
+        return result
+
+    candidate_starts = [int(candidate["relative_start"]) for candidate in candidates]
+    candidate_count = len(candidates)
+    use_indexed_search = candidate_count >= 16
+    tree_size = 1
+    while use_indexed_search and tree_size < candidate_count:
+        tree_size *= 2
+
+    def build_first_match_tree(
+        minimum_values: Sequence[float],
+        maximum_values: Sequence[float],
+    ) -> tuple[list[float], list[float]]:
+        minimum_tree = [float("inf")] * (tree_size * 2)
+        maximum_tree = [float("-inf")] * (tree_size * 2)
+        for index, (minimum_value, maximum_value) in enumerate(
+            zip(minimum_values, maximum_values)
+        ):
+            minimum_tree[tree_size + index] = float(minimum_value)
+            maximum_tree[tree_size + index] = float(maximum_value)
+        for node in range(tree_size - 1, 0, -1):
+            minimum_tree[node] = min(
+                minimum_tree[node * 2], minimum_tree[node * 2 + 1]
+            )
+            maximum_tree[node] = max(
+                maximum_tree[node * 2], maximum_tree[node * 2 + 1]
+            )
+        return minimum_tree, maximum_tree
+
+    if use_indexed_search:
+        fixed_min_tree, fixed_max_tree = build_first_match_tree(
+            [float(candidate["zg"]) for candidate in candidates],
+            [float(candidate["zd"]) for candidate in candidates],
+        )
+        first_segment_min_tree, first_segment_max_tree = build_first_match_tree(
+            [row_highs[start] for start in candidate_starts],
+            [row_lows[start] for start in candidate_starts],
+        )
+    else:
+        fixed_min_tree, fixed_max_tree = [], []
+        first_segment_min_tree, first_segment_max_tree = [], []
+
+    def first_match_index(
+        start_index: int,
+        lower: float,
+        upper: float,
+        minimum_tree: Sequence[float],
+        maximum_tree: Sequence[float],
+    ) -> int | None:
+        """Return the first suffix item below/above an open price interval."""
+        start = max(0, int(start_index))
+        if start >= candidate_count:
+            return None
+
+        def search(node: int, node_start: int, node_end: int) -> int | None:
+            if node_end <= start:
+                return None
+            if not (
+                float(minimum_tree[node]) < float(lower)
+                or float(maximum_tree[node]) > float(upper)
+            ):
+                return None
+            if node_end - node_start == 1:
+                return node_start if node_start < candidate_count else None
+            middle = (node_start + node_end) // 2
+            left = search(node * 2, node_start, middle)
+            if left is not None:
+                return left
+            return search(node * 2 + 1, middle, node_end)
+
+        return search(1, 0, tree_size)
+
+    def first_strictly_separate_candidate_index(
+        start_position: int,
+        previous_bounds: tuple[float, float] | None,
+    ) -> int | None:
+        start_index = bisect_left(
+            candidate_starts,
+            max(1, int(start_position)),
+        )
+        if previous_bounds is None:
+            return start_index if start_index < candidate_count else None
+        if not use_indexed_search:
+            for candidate_index in range(start_index, candidate_count):
+                if strictly_separate(candidates[candidate_index], previous_bounds):
+                    return candidate_index
+            return None
+        return first_match_index(
+            start_index,
+            float(previous_bounds[0]),
+            float(previous_bounds[1]),
+            fixed_min_tree,
+            fixed_max_tree,
+        )
+
+    def first_external_candidate_index(
+        start_position: int,
+        zd: float,
+        zg: float,
+    ) -> int | None:
+        """Find first core whose first row is wholly outside the fixed zone.
+
+        A core fixed zone lies inside each of its three rows.  Therefore a
+        first row wholly below/above the current fixed zone also proves the
+        candidate fixed zone is strictly separate; this is exactly the former
+        pair of predicates, indexed without changing strict/touch semantics.
+        """
+        start_index = bisect_left(
+            candidate_starts,
+            max(1, int(start_position)),
+        )
+        if not use_indexed_search:
+            for candidate_index in range(start_index, candidate_count):
+                row_start = candidate_starts[candidate_index]
+                if row_highs[row_start] < zd or row_lows[row_start] > zg:
+                    return candidate_index
+            return None
+        return first_match_index(
+            start_index,
+            float(zd),
+            float(zg),
+            first_segment_min_tree,
+            first_segment_max_tree,
+        )
+
+    for candidate in candidates:
+        extension_end = paired_extension_end(candidate)
+        pair_count = max(0, (extension_end - int(candidate["relative_end"])) // 2)
+        candidate["extension_end"] = int(extension_end)
+        candidate["extension_pair_count"] = int(pair_count)
+
+    def _candidate_center_facts(
+        first_candidate: Mapping[str, Any],
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Materialize hard facts for one complete candidate interpretation.
+
+        Sliding-window cores in one overlap cluster are role alternatives, not
+        independent centers.  Hard validation nevertheless has to see what a
+        candidate can establish before the role score chooses one of them;
+        otherwise a later, shorter candidate could make a nine-member center
+        or a DD/GG-overlapping pair disappear.  This helper intentionally
+        computes only local geometry and member/extension ownership.
+        """
+        parsed_centers: list[dict[str, Any]] = []
+        cursor = int(first_candidate["relative_start"])
+        previous_bounds: tuple[float, float] | None = None
+        while cursor <= count - 4:
+            candidate = (
+                first_candidate
+                if cursor == int(first_candidate["relative_start"])
+                else next_candidate(cursor, previous_bounds)
+            )
+            if candidate is None:
+                break
+            extension_end = int(candidate["extension_end"])
+            core_start = int(candidate["relative_start"])
+            core_end = int(candidate["relative_end"])
+            extension_offsets = list(range(core_end + 1, extension_end + 1))
+            member_offsets = list(range(core_start, core_end + 1)) + extension_offsets
+            member_rows = [ordered[offset] for offset in member_offsets]
+            member_dd = float(min(_seg_low(row) for row in member_rows))
+            member_gg = float(max(_seg_high(row) for row in member_rows))
+            parsed_centers.append(
+                {
+                    "relative_start": int(core_start),
+                    "relative_end": int(core_end),
+                    "extension_relative_offsets": extension_offsets,
+                    "member_relative_offsets": member_offsets,
+                    "member_count": int(len(member_offsets)),
+                    "member_dd": member_dd,
+                    "member_gg": member_gg,
+                    "zd": float(candidate["zd"]),
+                    "zg": float(candidate["zg"]),
+                }
+            )
+            previous_bounds = (float(candidate["zd"]), float(candidate["zg"]))
+            cursor = int(extension_end) + 1
+            if next_candidate(cursor, previous_bounds) is None:
+                break
+
+        hard_violations: list[str] = []
+        if any(int(center["member_count"]) >= 9 for center in parsed_centers):
+            hard_violations.append("center_segment_count_gte_9")
+        for left_pos, left in enumerate(parsed_centers):
+            for right in parsed_centers[left_pos + 1 :]:
+                if _price_ranges_overlap(
+                    left_low=float(left["member_dd"]),
+                    left_high=float(left["member_gg"]),
+                    right_low=float(right["member_dd"]),
+                    right_high=float(right["member_gg"]),
+                ):
+                    hard_violations.append("center_dd_gg_overlap")
+                    break
+            if "center_dd_gg_overlap" in hard_violations:
+                break
+        facts = {
+            "max_member_extension_count": int(
+                max(
+                    (int(center["member_count"]) for center in parsed_centers),
+                    default=0,
+                )
+            ),
+            "independent_center_count": int(len(parsed_centers)),
+            "hard_structure_violations": list(dict.fromkeys(hard_violations)),
+        }
+        return parsed_centers, facts
+
+    candidate_center_facts: dict[int, list[dict[str, Any]]] = {}
+    candidate_protection_facts: dict[int, dict[str, Any]] = {}
+    if policy == V2_STRUCTURE_POLICY_VER9:
+        # For a fixed candidate, the historical protection chain has one
+        # deterministic successor: the first later candidate after its maximal
+        # paired extension whose fixed zone is strictly separate.  Therefore
+        # all candidate chains form an acyclic suffix graph.  Materialize every
+        # local center once and memoize suffixes instead of rebuilding the same
+        # later chains for each possible first core.
+        candidate_index_by_identity_for_facts = {
+            id(candidate): int(index) for index, candidate in enumerate(candidates)
+        }
+        own_center_facts: list[dict[str, Any]] = []
+        successor_indices: list[int | None] = []
+        for candidate_index, candidate in enumerate(candidates):
+            core_start = int(candidate["relative_start"])
+            core_end = int(candidate["relative_end"])
+            extension_end = int(candidate["extension_end"])
+            member_offsets = list(range(core_start, extension_end + 1))
+            member_rows = [ordered[offset] for offset in member_offsets]
+            member_count = int(len(member_offsets))
+            own_center_facts.append(
+                {
+                    "relative_start": core_start,
+                    "relative_end": core_end,
+                    "extension_relative_offsets": list(
+                        range(core_end + 1, extension_end + 1)
+                    ),
+                    "member_relative_offsets": member_offsets,
+                    "member_count": member_count,
+                    "member_dd": float(min(_seg_low(row) for row in member_rows)),
+                    "member_gg": float(max(_seg_high(row) for row in member_rows)),
+                    "zd": float(candidate["zd"]),
+                    "zg": float(candidate["zg"]),
+                }
+            )
+            successor = next_candidate(
+                extension_end + 1,
+                (float(candidate["zd"]), float(candidate["zg"])),
+            )
+            successor_indices.append(
+                candidate_index_by_identity_for_facts[id(successor)]
+                if successor is not None
+                else None
+            )
+
+        chain_cache: dict[int, list[dict[str, Any]]] = {}
+        for candidate_index in range(len(candidates) - 1, -1, -1):
+            successor_index = successor_indices[candidate_index]
+            chain = [own_center_facts[candidate_index]]
+            if successor_index is not None:
+                # Successors always begin later, so reverse index order has
+                # already materialized the suffix without Python recursion.
+                chain.extend(chain_cache[int(successor_index)])
+            chain_cache[candidate_index] = chain
+
+        for candidate_index, candidate in enumerate(candidates):
+            parsed_centers = chain_cache[candidate_index]
+            hard_violations: list[str] = []
+            if any(int(center["member_count"]) >= 9 for center in parsed_centers):
+                hard_violations.append("center_segment_count_gte_9")
+            for left_position, left in enumerate(parsed_centers):
+                for right in parsed_centers[left_position + 1 :]:
+                    if _price_ranges_overlap(
+                        left_low=float(left["member_dd"]),
+                        left_high=float(left["member_gg"]),
+                        right_low=float(right["member_dd"]),
+                        right_high=float(right["member_gg"]),
+                    ):
+                        hard_violations.append("center_dd_gg_overlap")
+                        break
+                if "center_dd_gg_overlap" in hard_violations:
+                    break
+            protection = {
+                "max_member_extension_count": int(
+                    max(
+                        (int(center["member_count"]) for center in parsed_centers),
+                        default=0,
+                    )
+                ),
+                "independent_center_count": int(len(parsed_centers)),
+                "hard_structure_violations": list(dict.fromkeys(hard_violations)),
+            }
+            candidate_center_facts[candidate_index] = parsed_centers
+            candidate_protection_facts[candidate_index] = protection
+            candidate["protection_facts"] = dict(protection)
+    else:
+        for candidate_index, candidate in enumerate(candidates):
+            parsed_centers, protection = _candidate_center_facts(candidate)
+            candidate_center_facts[candidate_index] = parsed_centers
+            candidate_protection_facts[candidate_index] = protection
+            candidate["protection_facts"] = dict(protection)
+
+    protected_structure_violations: list[str] = []
+    protected_max_member_extension_count = 0
+    protected_max_independent_center_count = 0
+    protected_candidate_indices: list[int] = []
+    for candidate_index, protection in candidate_protection_facts.items():
+        protected_max_member_extension_count = max(
+            protected_max_member_extension_count,
+            int(protection.get("max_member_extension_count") or 0),
+        )
+        protected_max_independent_center_count = max(
+            protected_max_independent_center_count,
+            int(protection.get("independent_center_count") or 0),
+        )
+        candidate_violations = [
+            str(item)
+            for item in protection.get("hard_structure_violations") or []
+        ]
+        if candidate_violations:
+            protected_candidate_indices.append(int(candidate_index))
+            for violation in candidate_violations:
+                if violation not in protected_structure_violations:
+                    protected_structure_violations.append(violation)
+    result.update(
+        {
+            "protected_structure_violations": list(protected_structure_violations),
+            "protected_max_member_extension_count": int(
+                protected_max_member_extension_count
+            ),
+            "protected_max_independent_center_count": int(
+                protected_max_independent_center_count
+            ),
+        }
+    )
+
+    def _candidate_fixed_intervals_overlap(
+        left: Mapping[str, Any],
+        right: Mapping[str, Any],
+    ) -> bool:
+        return bool(
+            float(left["zd"]) <= float(right["zg"])
+            and float(right["zd"]) <= float(left["zg"])
+        )
+
+    def _strictly_contains(
+        outer: Mapping[str, Any],
+        inner: Mapping[str, Any],
+    ) -> bool:
+        return bool(
+            float(outer["zd"]) <= float(inner["zd"])
+            and float(outer["zg"]) >= float(inner["zg"])
+            and (
+                float(outer["zd"]) < float(inner["zd"])
+                or float(outer["zg"]) > float(inner["zg"])
+            )
+        )
+
+    def _extension_is_edge_anchored(candidate: Mapping[str, Any]) -> bool:
+        """Whether the first paired continuation is anchored to the walk edge.
+
+        The shared endpoint of the first continuation is directional: a
+        descending walk leaves the fixed core through ``ZG`` while an
+        ascending walk leaves through ``ZD``.  Using one hard-coded upper
+        edge made the role score asymmetric under a price mirror.  The
+        tolerance is relative to the fixed-zone width so the rule remains
+        usable across instruments and price scales.
+        """
+        if int(candidate.get("extension_pair_count") or 0) <= 0:
+            return False
+        extension_start = int(candidate["relative_end"]) + 1
+        if extension_start >= count:
+            return False
+        try:
+            start_price = float(ordered[extension_start]["p1"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        width = max(0.0, float(candidate["zg"]) - float(candidate["zd"]))
+        tolerance = max(1e-8, width * 0.01)
+        expected_edge = (
+            float(candidate["zd"])
+            if str(candidate.get("walk_direction") or "") == "up"
+            else float(candidate["zg"])
+        )
+        return abs(start_price - expected_edge) <= tolerance
+
+    # Build transitive fixed-zone overlap clusters for legacy selection and
+    # diagnostics. V9's complete-role search below is NOT restricted to the
+    # earliest cluster: later first cores may win when their entering span
+    # and the resulting entire role chain satisfy every applicable gate.
+    overlap_clusters: list[list[dict[str, Any]]] = []
+    candidate_cluster_indices: list[int] = []
+    cluster_min_zd = float("inf")
+    cluster_max_zg = float("-inf")
+    for candidate in candidates:
+        candidate_zd = float(candidate["zd"])
+        candidate_zg = float(candidate["zg"])
+        if (
+            not overlap_clusters
+            or candidate_zg < cluster_min_zd
+            or candidate_zd > cluster_max_zg
+        ):
+            overlap_clusters.append([candidate])
+            cluster_min_zd = candidate_zd
+            cluster_max_zg = candidate_zg
+        else:
+            overlap_clusters[-1].append(candidate)
+            cluster_min_zd = min(cluster_min_zd, candidate_zd)
+            cluster_max_zg = max(cluster_max_zg, candidate_zg)
+        candidate_cluster_indices.append(len(overlap_clusters) - 1)
+
+    for candidate_index, candidate in enumerate(candidates):
+        prefix_length = int(candidate["relative_start"])
+        prefix_connector_score = int(prefix_length >= 3 and prefix_length % 2 == 1)
+        extension_present = int(int(candidate.get("extension_pair_count") or 0) > 0)
+        anchored_extension = int(_extension_is_edge_anchored(candidate))
+        contains_later = int(
+            any(
+                _strictly_contains(later, candidate)
+                for later in candidates[candidate_index + 1 :]
+                if _candidate_fixed_intervals_overlap(candidate, later)
+            )
+        )
+        independent_index = first_external_candidate_index(
+            int(candidate["relative_end"]) + 1,
+            float(candidate["zd"]),
+            float(candidate["zg"]),
+        )
+        bridge_connector_score = 0
+        if independent_index is not None:
+            bridge_length = (
+                int(candidates[independent_index]["relative_start"])
+                - int(candidate["relative_end"])
+                - 1
+            )
+            # A three-or-more-segment bridge is a complete connector phase.
+            # It should keep the earlier core from being displaced by a
+            # later sliding window over that connector.
+            if bridge_length >= 3:
+                bridge_connector_score = 2
+        partial_overlap_with_prior = 0
+        for prior in candidates[:candidate_index]:
+            if not _candidate_fixed_intervals_overlap(candidate, prior):
+                continue
+            if not _strictly_contains(candidate, prior) and not _strictly_contains(prior, candidate):
+                partial_overlap_with_prior = 1
+                break
+        # A rich paired continuation at the very start is the classic
+        # connector-absorption false positive.  Once the prefix already
+        # forms a complete odd connector, the additional pair is evidence
+        # for the selected core and is not penalized.
+        rich_prefix_penalty = int(
+            prefix_connector_score == 0
+            and int(candidate.get("extension_pair_count") or 0) >= 2
+        )
+        role_order_score = int(
+            prefix_connector_score
+            + extension_present
+            + anchored_extension
+            + contains_later
+            + partial_overlap_with_prior
+            + bridge_connector_score
+            - rich_prefix_penalty * 2
+        )
+        candidate["role_order_features"] = {
+            "prefix_connector_score": int(prefix_connector_score),
+            "extension_present": bool(extension_present),
+            "anchored_extension": bool(anchored_extension),
+            "contains_later_overlapping_core": bool(contains_later),
+            "partial_overlap_with_prior_core": bool(partial_overlap_with_prior),
+            "bridge_connector_score": int(bridge_connector_score),
+            "rich_prefix_penalty": int(rich_prefix_penalty),
+        }
+        candidate["role_order_score"] = int(role_order_score)
+
+    if policy == V2_STRUCTURE_POLICY_VER9:
+        candidate_index_by_identity = {
+            id(candidate): int(index) for index, candidate in enumerate(candidates)
+        }
+
+        def cluster_containing(
+            target: Mapping[str, Any],
+        ) -> list[dict[str, Any]]:
+            target_index = candidate_index_by_identity[id(target)]
+            return overlap_clusters[candidate_cluster_indices[target_index]]
+
+        materialized_center_templates: list[dict[str, Any]] = []
+        for candidate_index, candidate in enumerate(candidates):
+            fact = own_center_facts[candidate_index]
+            member_dd = float(fact["member_dd"])
+            member_gg = float(fact["member_gg"])
+            materialized_center_templates.append(
+                {
+                    "center_id": -1,
+                    "core_relative_offsets": list(
+                        range(
+                            int(fact["relative_start"]),
+                            int(fact["relative_end"]) + 1,
+                        )
+                    ),
+                    "extension_relative_offsets": list(
+                        fact["extension_relative_offsets"]
+                    ),
+                    "member_relative_offsets": list(fact["member_relative_offsets"]),
+                    "zd": float(candidate["zd"]),
+                    "zg": float(candidate["zg"]),
+                    "dd": member_dd,
+                    "gg": member_gg,
+                    "member_count": int(fact["member_count"]),
+                    "fixed_zd_zg": [
+                        float(candidate["zd"]),
+                        float(candidate["zg"]),
+                    ],
+                    "member_dd_gg": [member_dd, member_gg],
+                    "candidate_index": int(candidate_index),
+                }
+            )
+
+        def materialize_center(candidate: Mapping[str, Any]) -> dict[str, Any]:
+            candidate_index = candidate_index_by_identity[id(candidate)]
+            return dict(materialized_center_templates[candidate_index])
+
+        def next_role_options(
+            cursor: int,
+            previous_bounds: tuple[float, float],
+        ) -> list[dict[str, Any]]:
+            earliest_index = first_strictly_separate_candidate_index(
+                cursor,
+                previous_bounds,
+            )
+            if earliest_index is None:
+                return []
+            # A fixed-zone cluster is a search hint, not an irreversible role.
+            # Later cores can be chosen only if the actual connector remains
+            # center-free; search_role_chain performs that independent check.
+            return [
+                candidate
+                for candidate in candidates[earliest_index:]
+                if int(candidate["relative_start"]) >= int(cursor)
+                and strictly_separate(candidate, previous_bounds)
+            ]
+
+        # Rejected canonical chains remain diagnostic evidence only. DD/GG
+        # is recomputed for ALL independent centers of ONE selected chain in
+        # interpretation_violations. Never union mutually exclusive parses.
+        alternative_ddgg_indices = [
+            int(index) for index, facts in candidate_protection_facts.items()
+            if "center_dd_gg_overlap" in facts.get("hard_structure_violations", [])
+        ]
+
+        def entry_center_witness(entry_end: int) -> dict[str, Any] | None:
+            """A prefix needs entry, a reverse core and leave to hide a center.
+
+            The earliest qualified core suffices: later cores cannot fit in a
+            prefix where this one does not.  Three overlapping prefix rows
+            alone are allowed.  There is no maximum entry length when it has
+            no complete center.  This gate applies only to the initial prefix,
+            not to inter-center connectors or the terminal leave.
+            """
+            first = candidates[0]
+            core_start = int(first["relative_start"])
+            core_end = int(first["relative_end"])
+            if core_end >= entry_end:
+                return None
+            member_end = core_end
+            scan = core_end + 1
+            zd, zg = float(first["zd"]), float(first["zg"])
+            while scan + 1 < entry_end:
+                if not all(
+                    row_lows[offset] <= zg and row_highs[offset] >= zd
+                    for offset in (scan, scan + 1)
+                ):
+                    break
+                member_end = scan + 1
+                scan += 2
+            return {
+                "span_type": "entry",
+                "span_relative_offsets": list(range(entry_end + 1)),
+                "enter_relative_offset": core_start - 1,
+                "core_relative_offsets": list(range(core_start, core_end + 1)),
+                "member_relative_offsets": list(range(core_start, member_end + 1)),
+                "leave_relative_offset": member_end + 1,
+                "fixed_zd_zg": [zd, zg],
+            }
+
+        def connector_center_witness(
+            span_start: int,
+            span_end: int,
+        ) -> dict[str, Any] | None:
+            """Return the first complete center inside an actual connector.
+
+            A hidden center needs one entering row, a reverse three-row overlap
+            core, maximal touching extension pairs, and one structural leave.
+            Connector length itself is unrestricted when no such structure is
+            present.
+            """
+            start = max(0, int(span_start))
+            end = min(count - 1, int(span_end))
+            if end - start + 1 < 5:
+                return None
+            span_direction = row_directions[start]
+            if span_direction is None:
+                return None
+            reverse_span_direction = (
+                "down" if span_direction == "up" else "up"
+            )
+            for core_start in range(start + 1, end - 2):
+                if row_directions[core_start] != reverse_span_direction:
+                    continue
+                core_end = core_start + 2
+                zd = max(row_lows[core_start : core_end + 1])
+                zg = min(row_highs[core_start : core_end + 1])
+                if zd > zg:
+                    continue
+                member_end = core_end
+                scan = core_end + 1
+                while scan + 1 < end:
+                    if not all(
+                        row_lows[offset] <= zg and row_highs[offset] >= zd
+                        for offset in (scan, scan + 1)
+                    ):
+                        break
+                    member_end = scan + 1
+                    scan += 2
+                return {
+                    "span_type": "inter_center_connector",
+                    "span_relative_offsets": list(range(start, end + 1)),
+                    "enter_relative_offset": core_start - 1,
+                    "core_relative_offsets": list(
+                        range(core_start, core_end + 1)
+                    ),
+                    "member_relative_offsets": list(
+                        range(core_start, member_end + 1)
+                    ),
+                    "leave_relative_offset": member_end + 1,
+                    "fixed_zd_zg": [float(zd), float(zg)],
+                }
+            return None
+
+        candidate_by_start = {
+            int(candidate["relative_start"]): candidate
+            for candidate in candidates
+        }
+
+        def non_extreme_front_member_witnesses(
+            centers: Sequence[Mapping[str, Any]],
+        ) -> list[dict[str, Any]]:
+            """Prove that a selected core illegally discarded its front pair.
+
+            The comparison is local to the selected center's actual entering
+            span: either the walk entry or the connector after the previous
+            center.  At least one entering atom must remain before the earlier
+            core, so this rule never reaches across the candidate start or the
+            preceding center.  Missing/explicitly unconfirmed atoms are left
+            open for future structure and never create a V33 lock.
+            """
+            if not preserve_non_extreme_front_members:
+                return []
+            witnesses: list[dict[str, Any]] = []
+            previous_member_end = -1
+            for center_position, center in enumerate(centers):
+                core_offsets = [
+                    int(value)
+                    for value in center.get("core_relative_offsets") or []
+                ]
+                member_offsets = [
+                    int(value)
+                    for value in center.get("member_relative_offsets") or []
+                ]
+                if len(core_offsets) != 3 or not member_offsets:
+                    previous_member_end = (
+                        int(member_offsets[-1])
+                        if member_offsets else previous_member_end
+                    )
+                    continue
+                connector_start = (
+                    0 if center_position == 0 else previous_member_end + 1
+                )
+                selected_core_start = int(core_offsets[0])
+                comparison = _v33_non_extreme_front_pair_facts(
+                    ordered,
+                    walk_direction=str(walk_direction),
+                    connector_start=connector_start,
+                    selected_core_start=selected_core_start,
+                )
+                if comparison is None:
+                    previous_member_end = int(member_offsets[-1])
+                    continue
+                earlier_core_start = int(
+                    comparison["earlier_core_start_relative_offset"]
+                )
+                front_pair_end = int(
+                    comparison["front_pair_end_relative_offset"]
+                )
+                earlier_candidate = candidate_by_start.get(earlier_core_start)
+                if earlier_candidate is None:
+                    previous_member_end = int(member_offsets[-1])
+                    continue
+                # The earlier fixed interval only has to absorb the displaced
+                # core's three atoms.  Any later extension pair is re-owned by
+                # the full earlier-core role chain; an unknown/future pair
+                # cannot unlock an already confirmed front pair.
+                if int(earlier_candidate["extension_end"]) < int(core_offsets[-1]):
+                    previous_member_end = int(member_offsets[-1])
+                    continue
+                if not bool(comparison["requires_front_member_preservation"]):
+                    previous_member_end = int(member_offsets[-1])
+                    continue
+                prior_same_direction_offsets = list(
+                    comparison["prior_same_direction_relative_offsets"]
+                )
+                required_member_end = int(earlier_candidate["extension_end"])
+                witnesses.append(
+                    {
+                        **dict(comparison),
+                        "center_position": int(center_position),
+                        "selected_core_relative_offsets": list(core_offsets),
+                        "selected_core_global_indices": [
+                            int(ordered[offset]["idx"])
+                            for offset in core_offsets
+                        ],
+                        "omitted_front_pair_relative_offsets": [
+                            int(earlier_core_start), int(front_pair_end)
+                        ],
+                        "omitted_front_pair_global_indices": [
+                            int(ordered[earlier_core_start]["idx"]),
+                            int(ordered[front_pair_end]["idx"]),
+                        ],
+                        "prior_same_direction_global_indices": [
+                            int(ordered[offset]["idx"])
+                            for offset in prior_same_direction_offsets
+                        ],
+                        "required_earlier_core_relative_offsets": list(
+                            range(earlier_core_start, earlier_core_start + 3)
+                        ),
+                        "required_earlier_core_global_indices": [
+                            int(ordered[offset]["idx"])
+                            for offset in range(
+                                earlier_core_start, earlier_core_start + 3
+                            )
+                        ],
+                        "required_earlier_fixed_zd_zg": [
+                            float(earlier_candidate["zd"]),
+                            float(earlier_candidate["zg"]),
+                        ],
+                        "required_earlier_member_relative_offsets": list(
+                            range(earlier_core_start, required_member_end + 1)
+                        ),
+                        "required_earlier_member_global_indices": [
+                            int(ordered[offset]["idx"])
+                            for offset in range(
+                                earlier_core_start, required_member_end + 1
+                            )
+                        ],
+                    }
+                )
+                previous_member_end = int(member_offsets[-1])
+            return witnesses
+
+        def interpretation_violations(
+            centers: Sequence[Mapping[str, Any]],
+        ) -> tuple[
+            list[str],
+            list[dict[str, Any]],
+            list[dict[str, Any]],
+            list[dict[str, Any]],
+        ]:
+            violations: list[str] = []
+            witnesses: list[dict[str, Any]] = []
+            connector_witnesses: list[dict[str, Any]] = []
+            terminal_witnesses: list[dict[str, Any]] = []
+            if non_extreme_front_member_witnesses(centers):
+                violations.append(NON_EXTREME_FRONT_MEMBERS_OMITTED)
+            if any(int(center["member_count"]) >= 9 for center in centers):
+                violations.append("center_segment_count_gte_9")
+            for left_position, left in enumerate(centers):
+                for right in centers[left_position + 1 :]:
+                    if _price_ranges_overlap(
+                        left_low=float(left["dd"]),
+                        left_high=float(left["gg"]),
+                        right_low=float(right["dd"]),
+                        right_high=float(right["gg"]),
+                    ):
+                        violations.append("center_dd_gg_overlap")
+                        break
+                if "center_dd_gg_overlap" in violations:
+                    break
+
+            spans: list[tuple[str, int, int]] = []
+            if centers:
+                first_start = int(centers[0]["core_relative_offsets"][0])
+                spans.append(("entry", 0, first_start - 1))
+                if entry_center_witness(first_start - 1) is not None:
+                    violations.append("entry_contains_complete_center")
+                for previous, current in zip(centers, centers[1:]):
+                    connector_start = (
+                        int(previous["member_relative_offsets"][-1]) + 1
+                    )
+                    connector_end = (
+                        int(current["core_relative_offsets"][0]) - 1
+                    )
+                    spans.append(
+                        (
+                            "inter_center_connector",
+                            connector_start,
+                            connector_end,
+                        )
+                    )
+                    connector_witness = connector_center_witness(
+                        connector_start,
+                        connector_end,
+                    )
+                    if connector_witness is not None:
+                        violations.append(
+                            "inter_center_connector_contains_complete_center"
+                        )
+                        connector_witnesses.append(connector_witness)
+                spans.append(
+                    (
+                        "terminal_leave",
+                        int(centers[-1]["member_relative_offsets"][-1]) + 1,
+                        count - 1,
+                    )
+                )
+                if protect_terminal_complete_center:
+                    terminal_witness = connector_center_witness(
+                        int(centers[-1]["member_relative_offsets"][-1]) + 1,
+                        count - 1,
+                    )
+                    if terminal_witness is not None:
+                        terminal_witness = dict(terminal_witness)
+                        terminal_witness["span_type"] = "terminal_leave"
+                        violations.append("terminal_leave_contains_complete_center")
+                        terminal_witnesses.append(terminal_witness)
+            else:
+                spans.append(("connector_only_walk", 0, count - 1))
+            for span_type, span_start, span_end in spans:
+                witness = contained_nine_member_witness(span_start, span_end)
+                if witness is None:
+                    continue
+                if "center_segment_count_gte_9" not in violations:
+                    violations.append("center_segment_count_gte_9")
+                witnesses.append(
+                    {
+                        "span_type": str(span_type),
+                        "span_relative_offsets": list(
+                            range(int(span_start), int(span_end) + 1)
+                        ),
+                        "member_relative_offsets": list(witness),
+                    }
+                )
+            if interpretation_validator is not None and not violations:
+                for violation in interpretation_validator(centers):
+                    if str(violation) not in violations:
+                        violations.append(str(violation))
+            # The first atom's origin must be a candidate directional extreme;
+            # full containment is NOT required. Apply within this chain, then
+            # keep searching alternative chains if the relationship fails.
+            if initial_extreme_segment_witnesses(ordered, centers):
+                violations.append(INITIAL_EXTREME_OVERLAP_FAILURE)
+            return (
+                list(dict.fromkeys(violations)),
+                witnesses,
+                connector_witnesses,
+                terminal_witnesses,
+            )
+
+        def earliest_chain(first_candidate: Mapping[str, Any]) -> list[dict[str, Any]]:
+            chain = [materialize_center(first_candidate)]
+            while True:
+                current = chain[-1]
+                options = next_role_options(
+                    int(current["member_relative_offsets"][-1]) + 1,
+                    (float(current["zd"]), float(current["zg"])),
+                )
+                if not options:
+                    return chain
+                chain.append(materialize_center(options[0]))
+
+        interpretation_attempt_count = 0
+        # A rejected chain is diagnostics only; it never vetoes a different
+        # clean interpretation. Prefer its exact new-rule evidence over a
+        # later fallback that fails for an unrelated entry/connector reason.
+        initial_extreme_rejected_chain: list[dict[str, Any]] | None = None
+        non_extreme_front_rejected = False
+        rejected_non_extreme_front_witnesses: list[dict[str, Any]] = []
+
+        def search_role_chain(
+            initial_chain: list[dict[str, Any]],
+            *,
+            selected_first_index: int,
+            require_non_center_failure: bool,
+        ) -> list[dict[str, Any]] | None:
+            """Find the earliest clean chain, or retain rejected-prefix evidence.
+
+            The same explicit depth-first stack selects a hard-clean role chain
+            in normal mode.  Evidence mode permits only a non-center nine or
+            an entry containing a complete center, without admitting that chain.
+            Reversed pushes preserve earliest-candidate traversal without a
+            Python recursion-depth limit on unbounded walks.
+            """
+            nonlocal interpretation_attempt_count
+            nonlocal initial_extreme_rejected_chain
+            nonlocal non_extreme_front_rejected
+            nonlocal rejected_non_extreme_front_witnesses
+            stack: list[list[dict[str, Any]]] = [initial_chain]
+            while stack:
+                chain = stack.pop()
+                current = chain[-1]
+                options = next_role_options(
+                    int(current["member_relative_offsets"][-1]) + 1,
+                    (float(current["zd"]), float(current["zg"])),
+                )
+                if not options:
+                    (
+                        role_violations,
+                        witnesses,
+                        connector_witnesses,
+                        terminal_witnesses,
+                    ) = interpretation_violations(chain)
+                    if require_non_center_failure:
+                        if (
+                            role_violations
+                            and set(role_violations) <= {
+                                "center_segment_count_gte_9",
+                                "entry_contains_complete_center",
+                                "inter_center_connector_contains_complete_center",
+                            }
+                            and (
+                                witnesses
+                                or connector_witnesses
+                                or terminal_witnesses
+                                or entry_center_witness(
+                                    int(chain[0]["core_relative_offsets"][0]) - 1
+                                )
+                            )
+                        ):
+                            return chain
+                    else:
+                        interpretation_attempt_count += 1
+                        if not role_violations:
+                            return chain
+                        if NON_EXTREME_FRONT_MEMBERS_OMITTED in role_violations:
+                            non_extreme_front_rejected = True
+                            for witness in non_extreme_front_member_witnesses(chain):
+                                identity = (
+                                    tuple(
+                                        witness.get(
+                                            "omitted_front_pair_global_indices"
+                                        )
+                                        or []
+                                    ),
+                                    tuple(
+                                        witness.get(
+                                            "selected_core_global_indices"
+                                        )
+                                        or []
+                                    ),
+                                )
+                                if not any(
+                                    (
+                                        tuple(
+                                            existing.get(
+                                                "omitted_front_pair_global_indices"
+                                            )
+                                            or []
+                                        ),
+                                        tuple(
+                                            existing.get(
+                                                "selected_core_global_indices"
+                                            )
+                                            or []
+                                        ),
+                                    )
+                                    == identity
+                                    for existing in rejected_non_extreme_front_witnesses
+                                ):
+                                    rejected_non_extreme_front_witnesses.append(
+                                        dict(witness)
+                                    )
+                        if (set(role_violations) == {INITIAL_EXTREME_OVERLAP_FAILURE}
+                                and initial_extreme_rejected_chain is None):
+                            initial_extreme_rejected_chain = chain
+                    continue
+
+                next_chains: list[list[dict[str, Any]]] = []
+                for option in options:
+                    center = materialize_center(option)
+                    connector_start = int(current["member_relative_offsets"][-1]) + 1
+                    connector_end = int(center["core_relative_offsets"][0]) - 1
+                    if (
+                        not require_non_center_failure
+                        and (
+                            contained_nine_member_witness(connector_start, connector_end) is not None
+                            or connector_center_witness(connector_start, connector_end) is not None
+                        )
+                    ):
+                        # Options are time-ordered. A longer connector cannot
+                        # cease to contain an already-complete structure.
+                        break
+                    if int(center["member_count"]) >= 9:
+                        continue
+                    if any(
+                        _price_ranges_overlap(
+                            left_low=float(existing["dd"]),
+                            left_high=float(existing["gg"]),
+                            right_low=float(center["dd"]),
+                            right_high=float(center["gg"]),
+                        )
+                        for existing in chain
+                    ):
+                        continue
+                    next_chains.append([*chain, center])
+                stack.extend(reversed(next_chains))
+            return None
+
+        # Search every first-core option, not just the earliest overlap
+        # cluster. A later first core still must pass entry_center_witness:
+        # e.g. three entry atoms are possible, a hidden complete center is not.
+        first_options = sorted(
+            candidates,
+            key=lambda candidate: int(candidate["relative_start"]),
+        )
+        selected_chain: list[dict[str, Any]] | None = None
+        selected_first_index: int | None = None
+        for first_option in first_options:
+            first_center = materialize_center(first_option)
+            first_index = int(first_center["candidate_index"])
+            if entry_center_witness(
+                int(first_center["core_relative_offsets"][0]) - 1,
+            ) is not None:
+                break
+            if int(first_center["member_count"]) >= 9:
+                continue
+            selected_chain = search_role_chain(
+                [first_center],
+                selected_first_index=first_index,
+                require_non_center_failure=False,
+            )
+            if selected_chain is not None:
+                selected_first_index = first_index
+                break
+
+        earliest_first = first_options[0]
+        baseline_chain = earliest_chain(earliest_first)
+        selected_is_hard_clean = selected_chain is not None
+        if selected_chain is None and non_extreme_front_rejected:
+            # Once a later core was rejected for dropping a required pair,
+            # diagnostics must retain the earliest front-preserving chain.
+            # Its DD/GG/nine-member failure is the real V33 reason; selecting
+            # an even later entry-hidden core would obscure that evidence.
+            selected_chain = baseline_chain
+            selected_first_index = int(selected_chain[0]["candidate_index"])
+        elif selected_chain is None and initial_extreme_rejected_chain is not None:
+            selected_chain = initial_extreme_rejected_chain
+            selected_first_index = int(selected_chain[0]["candidate_index"])
+        if selected_chain is None:
+            for first_option in first_options:
+                diagnostic_chain = earliest_chain(first_option)
+                if any(int(c["member_count"]) >= 9 for c in diagnostic_chain):
+                    continue
+                rejected, nine_evidence, connector_evidence, terminal_evidence = interpretation_violations(diagnostic_chain)
+                if rejected and set(rejected) <= {
+                    "center_segment_count_gte_9", "entry_contains_complete_center",
+                    "inter_center_connector_contains_complete_center",
+                } and (nine_evidence or connector_evidence or terminal_evidence
+                       or entry_center_witness(int(first_option["relative_start"]) - 1)):
+                    selected_chain = diagnostic_chain
+                    selected_first_index = int(diagnostic_chain[0]["candidate_index"])
+                    break
+        if selected_chain is None:
+            selected_chain = baseline_chain
+            selected_first_index = int(selected_chain[0]["candidate_index"])
+        assert selected_first_index is not None
+        for center_id, center in enumerate(selected_chain):
+            center["center_id"] = int(center_id)
+
+        (
+            selected_role_violations,
+            non_center_witnesses,
+            connector_center_witnesses,
+            terminal_center_witnesses,
+        ) = interpretation_violations(selected_chain)
+        # Cross-interpretation conflicts do not contribute hard failures.
+        # The selected chain above was checked jointly (including the supplied
+        # BSP validator); if none passed, retain the rejected fallback as such.
+        cross_ddgg_indices: list[int] = []
+        selected_max_member_count = max(
+            (int(center["member_count"]) for center in selected_chain),
+            default=0,
+        )
+        selected_first_candidate = candidates[selected_first_index]
+        selected_core_starts = [
+            int(center["core_relative_offsets"][0]) for center in selected_chain
+        ]
+        baseline_core_starts = [
+            int(center["core_relative_offsets"][0]) for center in baseline_chain
+        ]
+
+        result["candidate_selection"] = {
+            "strategy": "complete_legal_role_witness_v6_non_extreme_front_members",
+            "candidates": [
+                {
+                    "relative_start": int(candidate["relative_start"]),
+                    "relative_end": int(candidate["relative_end"]),
+                    "extension_end": int(candidate["extension_end"]),
+                    "extension_pair_count": int(candidate["extension_pair_count"]),
+                    "max_member_extension_count": int(
+                        (candidate.get("protection_facts") or {}).get(
+                            "max_member_extension_count", 0
+                        )
+                    ),
+                    "independent_center_count": int(
+                        (candidate.get("protection_facts") or {}).get(
+                            "independent_center_count", 0
+                        )
+                    ),
+                    "hard_structure_violations": [
+                        str(value)
+                        for value in (candidate.get("protection_facts") or {}).get(
+                            "hard_structure_violations", []
+                        )
+                    ],
+                    "role_order_score": int(candidate["role_order_score"]),
+                    "role_order_features": dict(
+                        candidate.get("role_order_features") or {}
+                    ),
+                }
+                for candidate in candidates
+            ],
+            "role_admission": "exists_one_complete_jointly_legal_interpretation",
+            "non_extreme_front_member_policy": (
+                NON_EXTREME_FRONT_MEMBERS_POLICY
+                if preserve_non_extreme_front_members
+                else "not_applied"
+            ),
+            "rejected_non_extreme_front_member_count": int(
+                len(rejected_non_extreme_front_witnesses)
+            ),
+            "first_core_search_scope": "all_entry_legal_candidates",
+            "successor_core_search_scope": "all_connector_legal_candidates",
+            "cross_interpretation_ddgg_is_veto": False,
+            "alternative_ddgg_candidate_indices": alternative_ddgg_indices,
+            "selected_relative_start": int(selected_first_candidate["relative_start"]),
+            "entry_relative_offsets": list(
+                range(int(selected_first_candidate["relative_start"]))
+            ),
+            "selected_core_relative_offsets": list(
+                range(
+                    int(selected_first_candidate["relative_start"]),
+                    int(selected_first_candidate["relative_end"]) + 1,
+                )
+            ),
+            "selected_core_fixed_bounds": {
+                "zd": float(selected_first_candidate["zd"]),
+                "zg": float(selected_first_candidate["zg"]),
+            },
+            "selected_role_chain_core_starts": selected_core_starts,
+            "earliest_role_chain_core_starts": baseline_core_starts,
+            "role_reallocation_applied": selected_core_starts != baseline_core_starts,
+            "selected_interpretation_hard_clean": bool(selected_is_hard_clean),
+            "complete_interpretations_examined": int(interpretation_attempt_count),
+            "selected_protection_facts": {
+                "max_member_extension_count": int(selected_max_member_count),
+                "independent_center_count": int(len(selected_chain)),
+                "hard_structure_violations": list(selected_role_violations),
+            },
+            "hard_protection": {
+                "protected_structure_violations": list(selected_role_violations),
+                "max_member_extension_count": int(selected_max_member_count),
+                "max_independent_center_count": int(len(selected_chain)),
+                "candidate_indices_with_hard_violation": sorted(
+                    {
+                        *cross_ddgg_indices,
+                        *(
+                            [int(selected_first_index)]
+                            if selected_role_violations
+                            else []
+                        ),
+                    }
+                ),
+                "retained_cross_interpretation_ddgg_candidate_indices": list(
+                    cross_ddgg_indices
+                ),
+                "selected_relative_start": int(
+                    selected_first_candidate["relative_start"]
+                ),
+            },
+        }
+        result["initial_extreme_overlap_witnesses"] = initial_extreme_segment_witnesses(
+            ordered, selected_chain,
+        )
+        result["non_extreme_front_member_witnesses"] = (
+            non_extreme_front_member_witnesses(selected_chain)
+        )
+        result["rejected_non_extreme_front_member_witnesses"] = [
+            dict(witness)
+            for witness in rejected_non_extreme_front_witnesses
+        ]
+        result["rules"]["initial_extreme_segment"] = INITIAL_EXTREME_OVERLAP_POLICY
+        result["protected_structure_violations"] = list(selected_role_violations)
+        result["protected_max_member_extension_count"] = int(
+            selected_max_member_count
+        )
+        result["protected_max_independent_center_count"] = int(len(selected_chain))
+        result["non_center_nine_member_witnesses"] = list(non_center_witnesses)
+        entry_witness = entry_center_witness(
+            int(selected_chain[0]["core_relative_offsets"][0]) - 1
+        )
+        result["entry_center_witnesses"] = [entry_witness] if entry_witness else []
+        result["connector_center_witnesses"] = list(connector_center_witnesses)
+        result["terminal_center_witnesses"] = list(terminal_center_witnesses)
+
+        role_rows = [
+            {"relative_offset": int(offset), "role": "leave", "center_id": None}
+            for offset in relative_offsets
+        ]
+        first_start = int(selected_chain[0]["core_relative_offsets"][0])
+        for offset in range(first_start):
+            role_rows[offset]["role"] = "connector"
+        for center in selected_chain:
+            center_id = int(center["center_id"])
+            for offset in center["core_relative_offsets"]:
+                role_rows[int(offset)].update(role="center_member", center_id=center_id)
+            for offset in center["extension_relative_offsets"]:
+                role_rows[int(offset)].update(role="center_extension", center_id=center_id)
+        for previous, current in zip(selected_chain, selected_chain[1:]):
+            previous_end = int(previous["member_relative_offsets"][-1])
+            current_start = int(current["core_relative_offsets"][0])
+            for offset in range(previous_end + 1, current_start):
+                role_rows[offset]["role"] = "connector"
+
+        connector_offsets = [
+            int(row["relative_offset"])
+            for row in role_rows
+            if row["role"] == "connector"
+        ]
+        leave_offsets = [
+            int(row["relative_offset"])
+            for row in role_rows
+            if row["role"] == "leave"
+        ]
+        terminal_leave_offsets = list(
+            range(int(selected_chain[-1]["member_relative_offsets"][-1]) + 1, count)
+        )
+        centers = []
+        for center in selected_chain:
+            public_center = dict(center)
+            public_center.pop("candidate_index", None)
+            centers.append(public_center)
+        result.update(
+            {
+                "valid": True,
+                "reason": None,
+                "segment_roles": role_rows,
+                "centers": centers,
+                "connector_relative_offsets": connector_offsets,
+                "leave_relative_offsets": leave_offsets,
+                "terminal_leave_relative_offsets": terminal_leave_offsets,
+            }
+        )
+        return result
+
+    result["candidate_selection"] = {
+        "strategy": (
+            "earliest_qualified_core_from_fixed_walk_start_v3"
+            if policy == V2_STRUCTURE_POLICY_VER9
+            else "complete_candidate_role_order_score_v2"
+        ),
+        "candidates": [
+            {
+                "relative_start": int(candidate["relative_start"]),
+                "relative_end": int(candidate["relative_end"]),
+                "extension_end": int(candidate["extension_end"]),
+                "extension_pair_count": int(candidate["extension_pair_count"]),
+                "max_member_extension_count": int(
+                    (candidate.get("protection_facts") or {}).get(
+                        "max_member_extension_count", 0
+                    )
+                ),
+                "independent_center_count": int(
+                    (candidate.get("protection_facts") or {}).get(
+                        "independent_center_count", 0
+                    )
+                ),
+                "hard_structure_violations": [
+                    str(item)
+                    for item in (candidate.get("protection_facts") or {}).get(
+                        "hard_structure_violations", []
+                    )
+                ],
+                "role_order_score": int(candidate["role_order_score"]),
+                "role_order_features": dict(candidate.get("role_order_features") or {}),
+            }
+            for candidate in candidates
+        ],
+        "selected_relative_start": None,
+        "hard_protection": {
+            "protected_structure_violations": list(protected_structure_violations),
+            "max_member_extension_count": int(
+                protected_max_member_extension_count
+            ),
+            "max_independent_center_count": int(
+                protected_max_independent_center_count
+            ),
+            "candidate_indices_with_hard_violation": list(
+                protected_candidate_indices
+            ),
+        },
+    }
+
+    selected_cluster: list[dict[str, Any]] | None = None
+    if policy == V2_STRUCTURE_POLICY_VER9 and candidates:
+        earliest_candidate = min(
+            candidates,
+            key=lambda candidate: int(candidate["relative_start"]),
+        )
+        selected_cluster = next(
+            (
+                cluster
+                for cluster in overlap_clusters
+                if any(member is earliest_candidate for member in cluster)
+            ),
+            None,
+        )
+    else:
+        for cluster in overlap_clusters:
+            if max(int(row.get("role_order_score") or 0) for row in cluster) > 0:
+                selected_cluster = cluster
+                break
+        if selected_cluster is None and overlap_clusters:
+            selected_cluster = overlap_clusters[0]
+    if not selected_cluster:
+        role_rows = [
+            {"relative_offset": int(offset), "role": "connector", "center_id": None}
+            for offset in relative_offsets
+        ]
+        result.update(
+            {
+                "valid": True,
+                "reason": "no_independent_three_segment_core",
+                "segment_roles": role_rows,
+                "connector_relative_offsets": list(relative_offsets),
+            }
+        )
+        return result
+
+    def _role_order_tie_key(candidate: Mapping[str, Any]) -> tuple[int, int, int]:
+        """Return the deterministic role-order part of candidate ranking."""
+        return (
+            int(candidate.get("role_order_score") or 0),
+            int(
+                (candidate.get("role_order_features") or {}).get(
+                    "prefix_connector_score", 0
+                )
+            ),
+            -int(candidate.get("relative_start") or 0),
+        )
+
+    role_candidate = (
+        min(
+            selected_cluster,
+            key=lambda candidate: int(candidate["relative_start"]),
+        )
+        if policy == V2_STRUCTURE_POLICY_VER9
+        else max(selected_cluster, key=_role_order_tie_key)
+    )
+    role_candidate_index = next(
+        index
+        for index, candidate in enumerate(candidates)
+        if candidate is role_candidate
+    )
+    selected_cluster_indices = [
+        index
+        for index, candidate in enumerate(candidates)
+        if any(candidate is member for member in selected_cluster)
+    ]
+    first_candidate = role_candidate
+
+    def _later_role_explanation_absorbs_conflict(
+        earlier_index: int,
+        later_index: int,
+    ) -> bool:
+        """Whether a later extended role chain subsumes the conflict tail.
+
+        A hard candidate can be an early sliding-window explanation of the
+        same center.  It is safe to discard only its post-boundary conflict
+        centers when the later explanation has an effective member set that
+        completely contains each such set *and* carries a real extension.
+        A bare three-segment core therefore cannot erase a true two-center
+        DD/GG conflict merely because it starts later.
+        """
+        later_start = int(candidates[later_index]["relative_start"])
+        earlier_centers = candidate_center_facts.get(earlier_index) or []
+        conflict_centers: list[dict[str, Any]] = []
+        conflict_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for left_pos, left in enumerate(earlier_centers):
+            for right in earlier_centers[left_pos + 1 :]:
+                if not _price_ranges_overlap(
+                    left_low=float(left["member_dd"]),
+                    left_high=float(left["member_gg"]),
+                    right_low=float(right["member_dd"]),
+                    right_high=float(right["member_gg"]),
+                ):
+                    continue
+                if policy == V2_STRUCTURE_POLICY_VER9:
+                    pair = (left, right)
+                    if pair not in conflict_pairs:
+                        conflict_pairs.append(pair)
+                    continue
+                for center in (left, right):
+                    if (
+                        int(center.get("relative_start", -1)) >= later_start
+                        and center not in conflict_centers
+                    ):
+                        conflict_centers.append(center)
+        if policy == V2_STRUCTURE_POLICY_VER9:
+            conflict_centers = [center for pair in conflict_pairs for center in pair]
+        if policy == V2_STRUCTURE_POLICY_VER9 and not conflict_pairs:
+            return False
+        if policy == V2_STRUCTURE_POLICY_LEGACY and not conflict_centers:
+            return False
+        later_centers = [
+            center
+            for center in (candidate_center_facts.get(later_index) or [])
+            if center.get("extension_relative_offsets")
+        ]
+        if not later_centers:
+            return False
+
+        if policy == V2_STRUCTURE_POLICY_VER9:
+            return _v2_later_chain_contains_ddgg_pairs(
+                conflict_pairs,
+                later_centers,
+            )
+
+        remaining = [
+            {
+                int(value)
+                for value in center.get("member_relative_offsets") or []
+            }
+            for center in conflict_centers
+        ]
+        available = [
+            {
+                int(value)
+                for value in center.get("member_relative_offsets") or []
+            }
+            for center in later_centers
+        ]
+        for conflict_members in remaining:
+            match = next(
+                (
+                    position
+                    for position, member_set in enumerate(available)
+                    if conflict_members
+                    and member_set.issuperset(conflict_members)
+                ),
+                None,
+            )
+            if match is None:
+                return False
+            available.pop(match)
+        return True
+
+    # Hard protection is evaluated across every candidate cluster.  A prior
+    # hard DD/GG explanation may be safely absorbed by the selected later
+    # chain only under the explicit containment test above; all other hard
+    # candidates remain visible to the audit/projector.
+    retained_hard_violations: dict[int, list[str]] = {}
+    for candidate_index, protection in candidate_protection_facts.items():
+        raw_violations = [
+            str(item) for item in protection.get("hard_structure_violations") or []
+        ]
+        if not raw_violations:
+            continue
+        retained = list(raw_violations)
+        if (
+            candidate_index != role_candidate_index
+            and "center_dd_gg_overlap" in retained
+            and "center_segment_count_gte_9" not in retained
+            and int(candidates[candidate_index]["relative_start"])
+            < int(role_candidate["relative_start"])
+            and _later_role_explanation_absorbs_conflict(
+                candidate_index,
+                role_candidate_index,
+            )
+        ):
+            retained.remove("center_dd_gg_overlap")
+        if retained:
+            retained_hard_violations[int(candidate_index)] = retained
+
+    protection_indices = list(retained_hard_violations)
+    if protection_indices and policy == V2_STRUCTURE_POLICY_LEGACY:
+        # A role score is allowed to resolve ordinary sliding-window
+        # ambiguity, but it cannot trade away a hard structural fact in the
+        # selected candidate cluster.  Pick the candidate interpretation that
+        # protects the largest available center member/extension envelope and
+        # independent-center count; stable role order is only a tie-breaker.
+        protected_candidates = [candidates[index] for index in protection_indices]
+        first_candidate = max(
+            protected_candidates,
+            key=lambda candidate: (
+                int(
+                    (candidate.get("protection_facts") or {}).get(
+                        "max_member_extension_count", 0
+                    )
+                ),
+                int(
+                    (candidate.get("protection_facts") or {}).get(
+                        "independent_center_count", 0
+                    )
+                ),
+                len(
+                    retained_hard_violations.get(
+                        next(
+                            index
+                            for index, row in enumerate(candidates)
+                            if row is candidate
+                        ),
+                        [],
+                    )
+                ),
+                *_role_order_tie_key(candidate),
+            ),
+        )
+
+    protected_structure_violations = []
+    for index in protection_indices:
+        for violation in retained_hard_violations.get(index, []):
+            if str(violation) not in protected_structure_violations:
+                protected_structure_violations.append(str(violation))
+    protected_max_member_extension_count = max(
+        (
+            int(candidate_protection_facts[index].get("max_member_extension_count") or 0)
+            for index in protection_indices
+        ),
+        default=0,
+    )
+    protected_max_independent_center_count = max(
+        (
+            int(candidate_protection_facts[index].get("independent_center_count") or 0)
+            for index in protection_indices
+        ),
+        default=0,
+    )
+    protected_candidate_indices = list(protection_indices)
+    result["protected_structure_violations"] = list(protected_structure_violations)
+    result["protected_max_member_extension_count"] = int(
+        protected_max_member_extension_count
+    )
+    result["protected_max_independent_center_count"] = int(
+        protected_max_independent_center_count
+    )
+    result["candidate_selection"]["hard_protection"] = {
+        "protected_structure_violations": list(protected_structure_violations),
+        "max_member_extension_count": int(protected_max_member_extension_count),
+        "max_independent_center_count": int(protected_max_independent_center_count),
+        "candidate_indices_with_hard_violation": list(protected_candidate_indices),
+    }
+    if protection_indices:
+        result["candidate_selection"]["hard_protection"][
+            "selected_relative_start"
+        ] = int(first_candidate["relative_start"])
+    result["candidate_selection"]["selected_relative_start"] = int(
+        first_candidate["relative_start"]
+    )
+    result["candidate_selection"]["entry_relative_offsets"] = list(
+        range(int(first_candidate["relative_start"]))
+    )
+    result["candidate_selection"]["selected_core_relative_offsets"] = list(
+        range(
+            int(first_candidate["relative_start"]),
+            int(first_candidate["relative_end"]) + 1,
+        )
+    )
+    result["candidate_selection"]["selected_core_fixed_bounds"] = {
+        "zd": float(first_candidate["zd"]),
+        "zg": float(first_candidate["zg"]),
+    }
+    result["candidate_selection"]["selected_protection_facts"] = dict(
+        first_candidate.get("protection_facts") or {}
+    )
+
+    centers: list[dict[str, Any]] = []
+    cursor = int(first_candidate["relative_start"])
+    previous_bounds: tuple[float, float] | None = None
+    while cursor <= count - 4:
+        candidate = next_candidate(cursor, previous_bounds)
+        if candidate is None:
+            break
+        extension_end = paired_extension_end(candidate)
+        core_start = int(candidate["relative_start"])
+        core_end = int(candidate["relative_end"])
+        extension_offsets = list(range(core_end + 1, extension_end + 1))
+        member_offsets = list(range(core_start, core_end + 1)) + extension_offsets
+        member_rows = [ordered[offset] for offset in member_offsets]
+        centers.append(
+            {
+                "center_id": int(len(centers)),
+                "core_relative_offsets": list(range(core_start, core_end + 1)),
+                "extension_relative_offsets": extension_offsets,
+                "member_relative_offsets": member_offsets,
+                "zd": float(candidate["zd"]),
+                "zg": float(candidate["zg"]),
+                "dd": float(min(_seg_low(row) for row in member_rows)),
+                "gg": float(max(_seg_high(row) for row in member_rows)),
+                "member_count": int(len(member_offsets)),
+                "fixed_zd_zg": [float(candidate["zd"]), float(candidate["zg"])],
+                "member_dd_gg": [
+                    float(min(_seg_low(row) for row in member_rows)),
+                    float(max(_seg_high(row) for row in member_rows)),
+                ],
+            }
+        )
+        previous_bounds = (float(candidate["zd"]), float(candidate["zg"]))
+        cursor = int(extension_end) + 1
+        if next_candidate(cursor, previous_bounds) is None:
+            break
+
+    if not centers:
+        role_rows = [
+            {"relative_offset": int(offset), "role": "connector", "center_id": None}
+            for offset in relative_offsets
+        ]
+        result.update(
+            {
+                "valid": True,
+                "reason": "no_independent_three_segment_core",
+                "segment_roles": role_rows,
+                "connector_relative_offsets": list(relative_offsets),
+            }
+        )
+        return result
+
+    role_rows = [
+        {"relative_offset": int(offset), "role": "leave", "center_id": None}
+        for offset in relative_offsets
+    ]
+    first_start = int(centers[0]["core_relative_offsets"][0])
+    for offset in range(first_start):
+        role_rows[offset]["role"] = "connector"
+    for center in centers:
+        center_id = int(center["center_id"])
+        for offset in center["core_relative_offsets"]:
+            role_rows[int(offset)].update(role="center_member", center_id=center_id)
+        for offset in center["extension_relative_offsets"]:
+            role_rows[int(offset)].update(role="center_extension", center_id=center_id)
+    for previous, current in zip(centers, centers[1:]):
+        previous_end = int(previous["member_relative_offsets"][-1])
+        current_start = int(current["core_relative_offsets"][0])
+        for offset in range(previous_end + 1, current_start):
+            role_rows[offset]["role"] = "connector"
+
+    connector_offsets = [
+        int(row["relative_offset"])
+        for row in role_rows
+        if row["role"] == "connector"
+    ]
+    leave_offsets = [
+        int(row["relative_offset"])
+        for row in role_rows
+        if row["role"] == "leave"
+    ]
+    terminal_leave_offsets = list(
+        range(int(centers[-1]["member_relative_offsets"][-1]) + 1, count)
+    )
+    result.update(
+        {
+            "valid": True,
+            "reason": None,
+            "segment_roles": role_rows,
+            "centers": centers,
+            "connector_relative_offsets": connector_offsets,
+            "leave_relative_offsets": leave_offsets,
+            "terminal_leave_relative_offsets": terminal_leave_offsets,
+        }
+    )
+    return result
+
+
+def _detect_fixed_overlap_centers_in_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    honor_connectors: bool | None = None,
+) -> list[dict[str, Any]]:
+    """Detect fixed three-segment centers without pricing bridge segments.
+
+    The generic audit path has no role labels.  A segment which only touches
+    the current ``[ZD, ZG]`` and then exits it is therefore a connector/leave,
+    not a center extension.  This keeps connector prices out of the center's
+    member envelope; explicit role facts take precedence in
+    ``_walk_structure_violations``.
+    """
+    ordered = _ordered_segments(rows)
+    use_connector_guard = True if honor_connectors is None else bool(honor_connectors)
+    centers: list[dict[str, Any]] = []
+    cursor = 0
+    while cursor <= len(ordered) - 3:
+        found: tuple[int, int, float, float] | None = None
+        for start in range(cursor, len(ordered) - 2):
+            bounds = _overlap_bounds(ordered[start : start + 3])
+            if bounds is None:
+                continue
+            zd, zg = bounds
+            end = start + 2
+            if use_connector_guard:
+                while end + 1 < len(ordered):
+                    candidate = ordered[end + 1]
+                    if not _segment_overlaps_interval(candidate, zd=zd, zg=zg):
+                        break
+                    terminal = float(candidate.get("p2", _seg_low(candidate)))
+                    if terminal < float(zd) or terminal > float(zg):
+                        break
+                    end += 1
+            else:
+                while end + 1 < len(ordered) and _segment_overlaps_interval(
+                    ordered[end + 1], zd=zd, zg=zg
+                ):
+                    end += 1
+            found = (start, end, float(zd), float(zg))
+            break
+        if found is None:
+            break
+        start, end, zd, zg = found
+        members = ordered[start : end + 1]
+        centers.append(
+            {
+                "center_id": int(len(centers)),
+                "start_pos": int(start),
+                "end_pos": int(end),
+                "start_seg_idx": int(members[0]["idx"]),
+                "end_seg_idx": int(members[-1]["idx"]),
+                "segment_indices": [int(row["idx"]) for row in members],
+                "segment_count": int(len(members)),
+                "zd": float(zd),
+                "zg": float(zg),
+                "dd": float(min(_seg_low(row) for row in members)),
+                "gg": float(max(_seg_high(row) for row in members)),
+            }
+        )
+        cursor = end + 1
+    return centers
+
+
+def _center_member_rows(
+    center: Mapping[str, Any],
+    segment_by_idx: Mapping[int, Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """Return only effective center members, excluding connector/leave rows."""
+    def values_from_fields(*fields: str) -> set[int]:
+        values: set[int] = set()
+        for field in fields:
+            raw = center.get(field)
+            if isinstance(raw, (list, tuple, set)):
+                values.update(int(value) for value in raw)
+            elif raw is not None:
+                values.add(int(raw))
+        return values
+
+    explicit_members = values_from_fields(
+        "member_global_indices", "extension_global_indices"
+    )
+    member_indices = (
+        explicit_members
+        if explicit_members
+        else values_from_fields("segment_indices")
+    )
+    excluded = values_from_fields(
+        "connector_segment_indices",
+        "connector_global_indices",
+        "leave_segment_indices",
+        "leave_global_indices",
+        "leave_seg_idx",
+    )
+    return [
+        segment_by_idx[idx]
+        for idx in member_indices
+        if idx in segment_by_idx and idx not in excluded
+    ]
+
+
+def _center_dd_gg(
+    center: Mapping[str, Any],
+    segment_by_idx: Mapping[int, Mapping[str, Any]],
+) -> tuple[float, float] | None:
+    """Compute the full member envelope, never using connector/leave prices."""
+    members = _center_member_rows(center, segment_by_idx)
+    if not members:
+        return None
+    return (
+        float(min(_seg_low(row) for row in members)),
+        float(max(_seg_high(row) for row in members)),
+    )
+
+
+def _walk_structure_violations(
+    segment_indices: Sequence[int],
+    segment_by_idx: Mapping[int, Mapping[str, Any]],
+    *,
+    source_centers: Sequence[Mapping[str, Any]] | None = None,
+) -> list[str]:
+    """Return hard L0 walk violations using explicit effective center facts."""
+    raw_indices = [int(idx) for idx in segment_indices]
+    domain_indices = [idx for idx in raw_indices if idx in segment_by_idx]
+    domain_set = set(domain_indices)
+    rows = [segment_by_idx[idx] for idx in domain_indices]
+    violations: list[str] = []
+    if any(right != left + 1 for left, right in zip(raw_indices, raw_indices[1:])):
+        violations.append("walk_segment_indices_not_contiguous")
+    if len(domain_indices) < 3:
+        violations.append("walk_segment_count_lt_3")
+    elif len(domain_indices) % 2 == 0:
+        violations.append("walk_segment_count_even")
+
+    if source_centers is None:
+        centers: list[Mapping[str, Any]] = _detect_fixed_overlap_centers_in_rows(
+            rows, honor_connectors=True
+        )
+    else:
+        # ``[]`` is an explicit zero-center fact; do not rescan the connector
+        # prices and rediscover a sliding-window center.
+        centers = []
+        for raw_center in source_centers:
+            members = [
+                int(row["idx"])
+                for row in _center_member_rows(raw_center, segment_by_idx)
+                if int(row["idx"]) in domain_set
+            ]
+            if not members:
+                continue
+            scoped = dict(raw_center)
+            scoped["segment_indices"] = members
+            scoped["member_global_indices"] = members
+            scoped["extension_global_indices"] = []
+            scoped["connector_global_indices"] = []
+            scoped["leave_global_indices"] = []
+            centers.append(scoped)
+
+    if any(len(_center_member_rows(center, segment_by_idx)) >= 9 for center in centers):
+        violations.append("center_segment_count_gte_9")
+    envelopes = [
+        envelope
+        for center in centers
+        if (envelope := _center_dd_gg(center, segment_by_idx)) is not None
+    ]
+    for left_pos, (left_low, left_high) in enumerate(envelopes):
+        for right_low, right_high in envelopes[left_pos + 1 :]:
+            if _price_ranges_overlap(
+                left_low=left_low,
+                left_high=left_high,
+                right_low=right_low,
+                right_high=right_high,
+            ):
+                violations.append("center_dd_gg_overlap")
+                return list(dict.fromkeys(violations))
+    return list(dict.fromkeys(violations))
+
+
+def _l0_v2_hard_structure_violations(
+    candidate: Mapping[str, Any],
+    *,
+    segment_by_idx: Mapping[int, Mapping[str, Any]],
+    policy: str = V2_STRUCTURE_POLICY_LEGACY,
+    role_payload: Mapping[str, Any] | None = None,
+) -> list[str] | None:
+    """Return hard structural failures for one complete L0 candidate.
+
+    This is intentionally owned by the L0 classifier so terminal candidate
+    generation can use the v2 role parser without importing final-audit or
+    final-repair modules.  ``None`` means the candidate cannot be judged and
+    must be rejected closed; an empty list is an explicitly hard-clean walk.
+    Center envelopes are built from v2 member/extension roles only, so
+    connector and leave prices cannot participate in DD/GG checks.
+    """
+    policy = _validate_v2_structure_policy(policy)
+    try:
+        indices = [int(value) for value in candidate.get("segment_indices") or []]
+    except (TypeError, ValueError):
+        return None
+    if len(indices) < 3 or len(indices) % 2 == 0:
+        return None
+    if len(set(indices)) != len(indices):
+        return None
+    if any(idx not in segment_by_idx for idx in indices):
+        return None
+    if indices != list(range(indices[0], indices[-1] + 1)):
+        return None
+
+    rows: list[dict[str, Any]] = []
+    for idx in indices:
+        row = dict(segment_by_idx[idx])
+        row.setdefault("idx", int(idx))
+        rows.append(row)
+    if role_payload is None:
+        try:
+            role_payload = _detect_complete_walk_internal_centers_v2(rows, policy=policy)
+        except (KeyError, TypeError, ValueError, IndexError):
+            return None
+    if not bool(role_payload.get("valid")):
+        return None
+
+    centers: list[dict[str, Any]] = []
+    for raw_center in role_payload.get("centers") or []:
+        if not isinstance(raw_center, Mapping):
+            return None
+        try:
+            member_offsets = [int(value) for value in raw_center.get("member_relative_offsets") or []]
+            core_offsets = [int(value) for value in raw_center.get("core_relative_offsets") or []]
+            extension_offsets = [int(value) for value in raw_center.get("extension_relative_offsets") or []]
+        except (TypeError, ValueError):
+            return None
+        all_offsets = [*member_offsets, *core_offsets, *extension_offsets]
+        if not member_offsets or any(offset < 0 or offset >= len(indices) for offset in all_offsets):
+            return None
+        if any(offset not in member_offsets for offset in [*core_offsets, *extension_offsets]):
+            return None
+        member_indices = [int(indices[offset]) for offset in member_offsets]
+        centers.append(
+            {
+                "center_id": int(raw_center.get("center_id", len(centers))),
+                "segment_indices": member_indices,
+                "member_global_indices": member_indices,
+                "extension_global_indices": [int(indices[offset]) for offset in extension_offsets],
+                "connector_global_indices": [
+                    int(indices[offset])
+                    for offset in role_payload.get("connector_relative_offsets") or []
+                    if 0 <= int(offset) < len(indices)
+                ],
+                "leave_global_indices": [
+                    int(indices[offset])
+                    for offset in [
+                        *(role_payload.get("leave_relative_offsets") or []),
+                        *(role_payload.get("terminal_leave_relative_offsets") or []),
+                    ]
+                    if 0 <= int(offset) < len(indices)
+                ],
+                "segment_count": int(len(member_indices)),
+            }
+        )
+
+    violations: list[str] = []
+    if policy == V2_STRUCTURE_POLICY_VER9:
+        try:
+            if initial_extreme_segment_witnesses(rows, list(role_payload.get("centers") or [])):
+                violations.append(INITIAL_EXTREME_OVERLAP_FAILURE)
+        except (KeyError, TypeError, ValueError, IndexError):
+            return None
+    for value in role_payload.get("protected_structure_violations") or []:
+        value = str(value)
+        if value in L0_V2_HARD_STRUCTURE_ISSUES and value not in violations:
+            violations.append(value)
+    try:
+        for value in _walk_structure_violations(
+            indices,
+            segment_by_idx,
+            source_centers=centers,
+        ):
+            value = str(value)
+            if value in L0_V2_HARD_STRUCTURE_ISSUES and value not in violations:
+                violations.append(value)
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+    return violations
+
+
+def _l0_v2_candidate_is_hard_clean(
+    candidate: Mapping[str, Any],
+    *,
+    segment_by_idx: Mapping[int, Mapping[str, Any]],
+) -> bool:
+    return _l0_v2_hard_structure_violations(
+        candidate,
+        segment_by_idx=segment_by_idx,
+    ) == []
+
 
 
 def classify_l0_center_midpoint_trends(
@@ -1893,6 +4724,7 @@ def rescan_l0_centers_within_preliminary_trends(
     preliminary_trends: Sequence[Mapping[str, Any]],
     *,
     core_segment_count: int = 3,
+    paired_extension_members: bool = False,
 ) -> dict[str, Any]:
     """Rescan centers inside each preliminary trend without crossing its boundary."""
     ordered = _ordered_segments(source_segments)
@@ -2014,12 +4846,32 @@ def rescan_l0_centers_within_preliminary_trends(
             end_local_pos = int(candidate["end_pos"])
             extension_indices: list[int] = []
             scan_pos = end_local_pos + 1
-            while scan_pos < len(local_segments):
-                segment = local_segments[scan_pos]
-                if not _segment_overlaps_interval(segment, zd=float(candidate["zd"]), zg=float(candidate["zg"])):
-                    break
-                extension_indices.append(int(segment["idx"]))
-                scan_pos += 1
+            if paired_extension_members:
+                # L1 extension membership is bilateral: neither half of a
+                # candidate pair is committed until both consecutive segs
+                # touch the fixed core interval.  A failed or incomplete pair
+                # leaves ``scan_pos`` on its first seg so it becomes the leave
+                # and the next-center search resumes from that same seg.
+                while scan_pos + 1 < len(local_segments):
+                    pair = local_segments[scan_pos : scan_pos + 2]
+                    if not all(
+                        _segment_overlaps_interval(
+                            segment,
+                            zd=float(candidate["zd"]),
+                            zg=float(candidate["zg"]),
+                        )
+                        for segment in pair
+                    ):
+                        break
+                    extension_indices.extend(int(segment["idx"]) for segment in pair)
+                    scan_pos += 2
+            else:
+                while scan_pos < len(local_segments):
+                    segment = local_segments[scan_pos]
+                    if not _segment_overlaps_interval(segment, zd=float(candidate["zd"]), zg=float(candidate["zg"])):
+                        break
+                    extension_indices.append(int(segment["idx"]))
+                    scan_pos += 1
 
             segment_indices = [*core_indices, *extension_indices]
             global_start_pos = parent_start_pos + start_local_pos
@@ -2054,7 +4906,12 @@ def rescan_l0_centers_within_preliminary_trends(
                     if scan_pos < len(local_segments)
                     else None
                 ),
-                "rule": f"first_{minimum_core_count}_segment_core_then_extend_while_each_next_segment_overlaps_fixed_center",
+                "rule": (
+                    f"first_{minimum_core_count}_segment_core_then_extend_by_complete_"
+                    "two_segment_pairs_touching_fixed_center"
+                    if paired_extension_members
+                    else f"first_{minimum_core_count}_segment_core_then_extend_while_each_next_segment_overlaps_fixed_center"
+                ),
             }
             centers.append(center)
             local_center_ids.append(center_id)
@@ -2103,8 +4960,21 @@ def rescan_l0_centers_within_preliminary_trends(
             "scan_start": "first_segment_of_each_preliminary_trend",
             "core": f"first_{minimum_core_count}_consecutive_segments_with_common_overlap",
             "core_first_segment_direction": "candidate_first_seg_must_be_opposite_to_actual_first_seg_of_parent_trend",
-            "oscillation": "extend_current_center_while_each_next_segment_overlaps_fixed_zd_zg",
-            "new_center": "only_after_first_non_overlapping_segment_then_rescan",
+            "oscillation": (
+                "append_only_complete_two_segment_pairs_when_both_touch_fixed_zd_zg"
+                if paired_extension_members
+                else "extend_current_center_while_each_next_segment_overlaps_fixed_zd_zg"
+            ),
+            "extension_membership": (
+                "complete_consecutive_two_segment_pair_both_touch_fixed_zd_zg"
+                if paired_extension_members
+                else "each_next_segment_individually_overlaps_fixed_zd_zg"
+            ),
+            "new_center": (
+                "failed_or_incomplete_pair_first_segment_is_leave_and_next_search_origin"
+                if paired_extension_members
+                else "only_after_first_non_overlapping_segment_then_rescan"
+            ),
             "cross_parent": "forbidden_parent_endpoint_intervals_own_mutually_exclusive_segments",
         },
         "segment_count": int(len(ordered)),
@@ -2765,6 +5635,202 @@ def build_l0_stage1_same_level_trends_after_upgrade_a(
                 return event
         return None
 
+    residual_upgrade_a_boundary_rebalance_events: list[dict[str, Any]] = []
+
+    def rebalance_parent_residual_before_upgrade_a(
+        rows: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Rephase one residual/Upgrade-A producer boundary by two segments.
+
+        Upgrade-A splitting freezes the complex-center children before the
+        adjacent parent residual is considered.  That can leave an otherwise
+        valid pair two segments out of phase.  Correct only that producer-local
+        dependency: the residual must be immediately followed by one of the
+        same parent's Upgrade-A children, and exactly one +/-2 alternative must
+        improve the pair's endpoint quality while preserving every hard walk
+        invariant.  There is deliberately no 3/5/7/9 length cap here; a clean
+        odd walk may be longer.
+        """
+
+        adjusted = [dict(row) for row in rows]
+
+        def candidate_for(indices: Sequence[int]) -> dict[str, Any] | None:
+            values = segment_indices_present(indices)
+            if len(values) < 3 or len(values) % 2 == 0:
+                return None
+            candidate = _legal_simple_walk_candidate(
+                {"center_id": -1, "parent_trend_id": -1},
+                values,
+                segment_by_idx,
+                start_offset=0,
+                segment_count=len(values),
+            )
+            if candidate is None:
+                return None
+            if _candidate_favorable_move(candidate, segment_by_idx) <= 1e-10:
+                return None
+            if not _l0_v2_candidate_is_hard_clean(
+                candidate,
+                segment_by_idx=segment_by_idx,
+            ):
+                return None
+            return candidate
+
+        def pair_quality(
+            left_candidate: Mapping[str, Any],
+            right_candidate: Mapping[str, Any],
+        ) -> tuple[int, int]:
+            return (
+                int(left_candidate.get("strict_endpoint_extreme_score") or 0)
+                + int(right_candidate.get("strict_endpoint_extreme_score") or 0),
+                int(left_candidate.get("endpoint_extreme_score") or 0)
+                + int(right_candidate.get("endpoint_extreme_score") or 0),
+            )
+
+        for position in range(len(adjusted) - 1):
+            left = adjusted[position]
+            right = adjusted[position + 1]
+            if str(left.get("source_type") or "") != "parent_residual":
+                continue
+            if str(right.get("source_type") or "") != "upgrade_a_split":
+                continue
+            if int(left.get("parent_trend_id", -1)) != int(
+                right.get("parent_trend_id", -2)
+            ):
+                continue
+
+            left_indices = segment_indices_present(left.get("segment_indices") or [])
+            right_indices = segment_indices_present(right.get("segment_indices") or [])
+            if (
+                not left_indices
+                or not right_indices
+                or left_indices[-1] + 1 != right_indices[0]
+            ):
+                continue
+            old_left = candidate_for(left_indices)
+            old_right = candidate_for(right_indices)
+            if old_left is None or old_right is None:
+                continue
+            if (
+                str(old_left.get("direction") or "")
+                != str(left.get("direction") or "")
+                or str(old_right.get("direction") or "")
+                != str(right.get("direction") or "")
+            ):
+                continue
+            old_quality = pair_quality(old_left, old_right)
+            combined = [*left_indices, *right_indices]
+            alternatives: list[
+                tuple[int, dict[str, Any], dict[str, Any], tuple[int, int]]
+            ] = []
+            for shift in (-2, 2):
+                new_left_count = len(left_indices) + int(shift)
+                new_right_count = len(combined) - new_left_count
+                if (
+                    new_left_count < 3
+                    or new_right_count < 3
+                    or new_left_count % 2 == 0
+                    or new_right_count % 2 == 0
+                ):
+                    continue
+                new_left = candidate_for(combined[:new_left_count])
+                new_right = candidate_for(combined[new_left_count:])
+                if new_left is None or new_right is None:
+                    continue
+                if (
+                    str(new_left.get("direction") or "")
+                    != str(left.get("direction") or "")
+                    or str(new_right.get("direction") or "")
+                    != str(right.get("direction") or "")
+                ):
+                    continue
+                new_quality = pair_quality(new_left, new_right)
+                if new_quality <= old_quality:
+                    continue
+                alternatives.append((int(shift), new_left, new_right, new_quality))
+
+            # Ambiguous alternatives are evidence that endpoint quality alone
+            # cannot identify the producer boundary.  Leave them unchanged.
+            if len(alternatives) != 1:
+                continue
+            shift, new_left, new_right, new_quality = alternatives[0]
+            old_ranges = [
+                [int(left_indices[0]), int(left_indices[-1])],
+                [int(right_indices[0]), int(right_indices[-1])],
+            ]
+            original_left_indices = list(left_indices)
+            original_right_indices = list(right_indices)
+            for row, candidate, role, original_indices in (
+                (
+                    left,
+                    new_left,
+                    "parent_residual_rephased_before_upgrade_a",
+                    original_left_indices,
+                ),
+                (
+                    right,
+                    new_right,
+                    "upgrade_a_rephased_after_parent_residual",
+                    original_right_indices,
+                ),
+            ):
+                indices = [int(value) for value in candidate["segment_indices"]]
+                start_price, end_price = endpoints(indices[0], indices[-1])
+                row.update(
+                    {
+                        "start_seg_idx": int(indices[0]),
+                        "end_seg_idx": int(indices[-1]),
+                        "segment_indices": indices,
+                        "segment_count": int(len(indices)),
+                        "start_point_pos": int(indices[0]) - 1,
+                        "end_point_pos": int(indices[-1]),
+                        "start_price": float(start_price),
+                        "end_price": float(end_price),
+                        "direction": str(candidate["direction"]),
+                        "strict_endpoint_extreme_score": int(
+                            candidate.get("strict_endpoint_extreme_score") or 0
+                        ),
+                        "strict_endpoint_extreme_level": str(
+                            candidate.get("strict_endpoint_extreme_level") or ""
+                        ),
+                        "endpoint_extreme_score": int(
+                            candidate.get("endpoint_extreme_score") or 0
+                        ),
+                        "residual_upgrade_a_rebalance_applied": True,
+                        "residual_upgrade_a_rebalance_role": str(role),
+                        "residual_upgrade_a_rebalance_original_segment_indices": original_indices,
+                    }
+                )
+
+            event_id = len(residual_upgrade_a_boundary_rebalance_events)
+            event = {
+                "event_type": "residual_upgrade_a_boundary_rebalance",
+                "event_id": int(event_id),
+                "parent_trend_id": int(left["parent_trend_id"]),
+                "source_stage1_trend_ids": [
+                    int(left["stage1_trend_id"]),
+                    int(right["stage1_trend_id"]),
+                ],
+                "source_ranges": old_ranges,
+                "replacement_ranges": [
+                    [int(new_left["start_seg_idx"]), int(new_left["end_seg_idx"])],
+                    [int(new_right["start_seg_idx"]), int(new_right["end_seg_idx"])],
+                ],
+                "boundary_shift": int(shift),
+                "old_endpoint_quality": list(old_quality),
+                "new_endpoint_quality": list(new_quality),
+                "outside_parent_boundary_unchanged": True,
+                "hard_structure_validator": "l0_complete_walk_internal_centers_v2",
+                "rule": "unique_plus_or_minus_two_parent_residual_to_upgrade_a_rephase_with_strictly_better_endpoint_quality",
+            }
+            residual_upgrade_a_boundary_rebalance_events.append(event)
+            left["residual_upgrade_a_rebalance_event_id"] = int(event_id)
+            right["residual_upgrade_a_rebalance_event_id"] = int(event_id)
+
+        return adjusted
+
+    stage1_trends = rebalance_parent_residual_before_upgrade_a(stage1_trends)
+
     third_bsp_refinement_events: list[dict[str, Any]] = []
 
     def refine_stage1_trends_by_third_bsp(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -2862,6 +5928,7 @@ def build_l0_stage1_same_level_trends_after_upgrade_a(
             "pending": "mark_stage1_residual_trends_that_still_contain_adjacent_existing_centers_with_gg_dd_overlap",
             "rebalance": "adjacent_completed_upgrade_a_blocks_may_shift_two_boundary_segments_when_both_blocks_remain_3_5_7_odd_legal_and_endpoint_extremes_improve",
             "third_bsp_refinement": "ordinary_parent_or_residual_trend_with_internal_contradictory_third_bsp_is_split_into_3_5_7_simple_walks_when_fully_coverable",
+            "residual_upgrade_a_boundary_rebalance": "same_parent_parent_residual_followed_by_upgrade_a_child_may_shift_one_boundary_by_exactly_two_segments_only_when_one_unique_hard_clean_direction_preserving_candidate_strictly_improves_endpoint_quality",
             "parent_boundary": "frozen_read_only",
             "no_rescan": "do_not_rescan_l0_segments_or_recreate_parent_trends",
         },
@@ -2877,7 +5944,11 @@ def build_l0_stage1_same_level_trends_after_upgrade_a(
         ),
         "pending_ggdd_overlap_group_count": int(len(pending_groups)),
         "rebalance_boundary_count": int(rebalance_boundary_count),
+        "residual_upgrade_a_boundary_rebalance_count": int(
+            len(residual_upgrade_a_boundary_rebalance_events)
+        ),
         "stage1_trends": stage1_trends,
+        "residual_upgrade_a_boundary_rebalance_events": residual_upgrade_a_boundary_rebalance_events,
         "third_bsp_refinement_events": third_bsp_refinement_events,
         "pending_ggdd_overlap_groups": pending_groups,
         "parent_trend_centers": parent_rows,
@@ -2913,7 +5984,681 @@ def split_l0_stage1_pending_ggdd_parent_trends(
     red_parent_splits: list[dict[str, Any]] = []
     unresolved: list[dict[str, Any]] = []
 
-    for trend in stage1_payload.get("stage1_trends") or []:
+    stage1_rows = [dict(value) for value in stage1_payload.get("stage1_trends") or []]
+
+    def retract_false_role_conflict_cuts(
+        *,
+        source_row: Mapping[str, Any],
+        source_blocks: Sequence[Mapping[str, Any]],
+        trend_position: int,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """Undo only a producer-local GG/DD split disproved by v2 roles.
+
+        This is deliberately a Stage3 producer correction, not a scan of
+        arbitrary final walks.  The first three children must belong to the
+        same pending-GGDD parent and both removed cuts must lie inside one
+        complete v2 connector/center/leave role span.
+        """
+        blocks = [dict(value) for value in source_blocks]
+        if str(source_row.get("source_type") or "") != "parent_residual":
+            return blocks, None
+        if len(blocks) < 3 or int(trend_position) <= 0:
+            return blocks, None
+        protected_fields = (
+            "pending",
+            "blocked",
+            "projection_blocked",
+            "is_pending",
+            "is_blocked",
+            "created_by_repair_event_id",
+        )
+        if any(source_row.get(field) not in (None, False, "", [], (), {}) for field in protected_fields):
+            return blocks, None
+        first_three = blocks[:3]
+        if any(
+            value.get(field) not in (None, False, "", [], (), {})
+            for value in first_three
+            for field in protected_fields
+        ):
+            return blocks, None
+        source_start = int(source_row.get("start_seg_idx", -1))
+        if int(first_three[0].get("start_seg_idx", -2)) != source_start:
+            return blocks, None
+        counts = [int(value.get("segment_count") or 0) for value in first_three]
+        if any(count < 3 or count % 2 == 0 for count in counts):
+            return blocks, None
+        child_directions = [str(value.get("direction") or "") for value in first_three]
+        if child_directions[0] != child_directions[2] or child_directions[0] == child_directions[1]:
+            return blocks, None
+        combined_indices = [
+            int(index)
+            for value in first_three
+            for index in value.get("segment_indices") or []
+        ]
+        if not combined_indices or combined_indices != list(
+            range(combined_indices[0], combined_indices[-1] + 1)
+        ):
+            return blocks, None
+        candidate = _legal_simple_walk_candidate(
+            {"center_id": -1, "parent_trend_id": int(source_row.get("parent_trend_id", -1))},
+            combined_indices,
+            segment_by_idx,
+            0,
+            len(combined_indices),
+        )
+        if candidate is None:
+            return blocks, None
+        source_direction = str(source_row.get("direction") or "")
+        if str(candidate.get("direction") or "") != source_direction:
+            return blocks, None
+        if _candidate_favorable_move(candidate, segment_by_idx) <= 1e-10:
+            return blocks, None
+        if not _l0_v2_candidate_is_hard_clean(candidate, segment_by_idx=segment_by_idx):
+            return blocks, None
+        legacy_violations = _walk_structure_violations(
+            combined_indices,
+            segment_by_idx,
+            source_centers=None,
+        )
+        if set(str(value) for value in legacy_violations) != {"center_dd_gg_overlap"}:
+            return blocks, None
+        role_payload = _detect_complete_walk_internal_centers_v2(
+            [segment_by_idx[index] for index in combined_indices]
+        )
+        if not bool(role_payload.get("valid")) or len(role_payload.get("centers") or []) != 1:
+            return blocks, None
+        connector_offsets = [
+            int(value) for value in role_payload.get("connector_relative_offsets") or []
+        ]
+        if connector_offsets != [0, 1, 2]:
+            return blocks, None
+        roles = {
+            int(value["relative_offset"]): str(value.get("role") or "")
+            for value in role_payload.get("segment_roles") or []
+            if isinstance(value, Mapping) and value.get("relative_offset") is not None
+        }
+        if set(roles) != set(range(len(combined_indices))):
+            return blocks, None
+        cut_offsets = [counts[0] - 1, counts[0] + counts[1] - 1]
+        if any(
+            roles.get(offset) == "leave" and roles.get(offset + 1) == "connector"
+            for offset in cut_offsets
+        ):
+            return blocks, None
+
+        left_direction = str(stage1_rows[int(trend_position) - 1].get("direction") or "")
+        if len(blocks) > 3:
+            right_direction = str(blocks[3].get("direction") or "")
+        elif int(trend_position) + 1 < len(stage1_rows):
+            right_direction = str(stage1_rows[int(trend_position) + 1].get("direction") or "")
+        else:
+            return blocks, None
+        if left_direction == source_direction or right_direction == source_direction:
+            return blocks, None
+
+        merged = {
+            "block_id": 0,
+            "label": f"{source_row['label']}.G0",
+            "start_seg_idx": int(candidate["start_seg_idx"]),
+            "end_seg_idx": int(candidate["end_seg_idx"]),
+            "segment_indices": list(combined_indices),
+            "segment_count": int(len(combined_indices)),
+            "direction": source_direction,
+            "start_price": float(
+                segment_by_idx[combined_indices[0]].get(
+                    "p1", _seg_low(segment_by_idx[combined_indices[0]])
+                )
+            ),
+            "end_price": float(
+                segment_by_idx[combined_indices[-1]].get(
+                    "p2", _seg_high(segment_by_idx[combined_indices[-1]])
+                )
+            ),
+            "start_is_expected_extreme": bool(candidate.get("start_is_expected_extreme")),
+            "end_is_expected_extreme": bool(candidate.get("end_is_expected_extreme")),
+            "strict_endpoint_extreme_score": int(candidate.get("strict_endpoint_extreme_score") or 0),
+            "strict_endpoint_extreme_level": str(candidate.get("strict_endpoint_extreme_level") or ""),
+            "pivot_window_count": int(candidate.get("pivot_window_count") or 0),
+        }
+        replacement = [merged, *[dict(value) for value in blocks[3:]]]
+        for block_id, value in enumerate(replacement):
+            value["block_id"] = int(block_id)
+            value["label"] = f"{source_row['label']}.G{block_id}"
+        original_ranges = [
+            [int(value["start_seg_idx"]), int(value["end_seg_idx"])]
+            for value in blocks
+        ]
+        replacement_ranges = [
+            [int(value["start_seg_idx"]), int(value["end_seg_idx"])]
+            for value in replacement
+        ]
+        proof = {
+            "repair_event_id": (
+                f"red-parent-role-cut-retract-"
+                f"{int(combined_indices[0])}-{int(combined_indices[-1])}"
+            ),
+            "repair_type": "red_parent_role_cut_retract",
+            "event_source_type": "red_parent_role_cut_retract",
+            "producer_event_type": "pending_ggdd_red_parent_split",
+            "producer_event_id": (
+                f"red-parent-{int(source_row.get('stage1_trend_id', -1))}-"
+                f"{source_start}-{int(source_row.get('end_seg_idx', -1))}"
+            ),
+            "event_range": [int(combined_indices[0]), int(combined_indices[-1])],
+            "source_range": [int(combined_indices[0]), int(combined_indices[-1])],
+            "source_ranges": original_ranges[:3],
+            "replacement_ranges": replacement_ranges[:1],
+            "deleted_cut_indices": [
+                int(first_three[0]["end_seg_idx"]),
+                int(first_three[1]["end_seg_idx"]),
+            ],
+            "preserved_producer_ranges": replacement_ranges[1:],
+            "legacy_violations": ["center_dd_gg_overlap"],
+            "v2_center_count": 1,
+            "v2_connector_relative_offsets": connector_offsets,
+            "v2_segment_roles": [dict(value) for value in role_payload.get("segment_roles") or []],
+            "external_directions": [left_direction, right_direction],
+            "source_units_snapshot": [dict(value) for value in first_three],
+            "selected_blocks_pre_freeze": [dict(merged)],
+            "frozen_created_here": True,
+        }
+        return replacement, proof
+
+    def retract_unchanged_parent_minimal_five_child_prefix_cuts(
+        *,
+        source_row: Mapping[str, Any],
+        source_blocks: Sequence[Mapping[str, Any]],
+        trend_position: int,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """Undo the two false prefix cuts of one minimal five-child producer.
+
+        The producer identity is structural: an unchanged pending-GGDD parent
+        must have been covered by exactly five three-segment A-B-A-B-A walks.
+        Only the first A-B-A prefix is reclaimed, and only after the complete
+        producer proves that prefix is one hard-clean, single-center walk.
+        """
+        blocks = [dict(value) for value in source_blocks]
+        if str(source_row.get("source_type") or "") != "unchanged_parent":
+            return blocks, None
+        if len(blocks) != 5 or int(trend_position) <= 0:
+            return blocks, None
+
+        protected_fields = (
+            "pending",
+            "blocked",
+            "projection_blocked",
+            "is_pending",
+            "is_blocked",
+            "created_by_repair_event_id",
+        )
+        if any(
+            source_row.get(field) not in (None, False, "", [], (), {})
+            for field in protected_fields
+        ):
+            return blocks, None
+        if any(
+            value.get(field) not in (None, False, "", [], (), {})
+            for value in blocks
+            for field in protected_fields
+        ):
+            return blocks, None
+        if [int(value.get("segment_count") or 0) for value in blocks] != [3] * 5:
+            return blocks, None
+
+        source_start = int(source_row.get("start_seg_idx", -1))
+        source_end = int(source_row.get("end_seg_idx", -1))
+        if (
+            int(blocks[0].get("start_seg_idx", -2)) != source_start
+            or int(blocks[-1].get("end_seg_idx", -2)) != source_end
+        ):
+            return blocks, None
+        child_indices = [
+            [int(index) for index in value.get("segment_indices") or []]
+            for value in blocks
+        ]
+        if any(len(indices) != 3 for indices in child_indices):
+            return blocks, None
+        all_indices = [index for indices in child_indices for index in indices]
+        if not all_indices or all_indices != list(range(source_start, source_end + 1)):
+            return blocks, None
+
+        source_direction = str(source_row.get("direction") or "")
+        opposite_direction = "down" if source_direction == "up" else "up" if source_direction == "down" else ""
+        child_directions = [str(value.get("direction") or "") for value in blocks]
+        if not opposite_direction or child_directions != [
+            source_direction,
+            opposite_direction,
+            source_direction,
+            opposite_direction,
+            source_direction,
+        ]:
+            return blocks, None
+        left_direction = str(stage1_rows[int(trend_position) - 1].get("direction") or "")
+        if left_direction != opposite_direction:
+            return blocks, None
+
+        prefix = blocks[:3]
+        prefix_indices = [index for indices in child_indices[:3] for index in indices]
+        candidate = _legal_simple_walk_candidate(
+            {
+                "center_id": -1,
+                "parent_trend_id": int(source_row.get("parent_trend_id", -1)),
+            },
+            prefix_indices,
+            segment_by_idx,
+            0,
+            len(prefix_indices),
+        )
+        if candidate is None:
+            return blocks, None
+        if str(candidate.get("direction") or "") != source_direction:
+            return blocks, None
+        if _candidate_favorable_move(candidate, segment_by_idx) <= 1e-10:
+            return blocks, None
+        if int(candidate.get("strict_endpoint_extreme_score") or 0) != 2:
+            return blocks, None
+        if not _l0_v2_candidate_is_hard_clean(candidate, segment_by_idx=segment_by_idx):
+            return blocks, None
+
+        role_payload = _detect_complete_walk_internal_centers_v2(
+            [segment_by_idx[index] for index in prefix_indices]
+        )
+        centers_v2 = [
+            dict(value)
+            for value in role_payload.get("centers") or []
+            if isinstance(value, Mapping)
+        ]
+        if not bool(role_payload.get("valid")) or len(centers_v2) != 1:
+            return blocks, None
+        member_count = int(centers_v2[0].get("member_count") or 0)
+        if member_count <= 0 or member_count >= 9:
+            return blocks, None
+
+        repair_event_id = (
+            f"unchanged-parent-five-child-prefix-retract-"
+            f"{prefix_indices[0]}-{prefix_indices[-1]}"
+        )
+        merged = {
+            "block_id": 0,
+            "label": f"{source_row['label']}.G0",
+            "start_seg_idx": int(candidate["start_seg_idx"]),
+            "end_seg_idx": int(candidate["end_seg_idx"]),
+            "segment_indices": list(prefix_indices),
+            "segment_count": int(len(prefix_indices)),
+            "direction": source_direction,
+            "start_price": float(
+                segment_by_idx[prefix_indices[0]].get(
+                    "p1", _seg_low(segment_by_idx[prefix_indices[0]])
+                )
+            ),
+            "end_price": float(
+                segment_by_idx[prefix_indices[-1]].get(
+                    "p2", _seg_high(segment_by_idx[prefix_indices[-1]])
+                )
+            ),
+            "start_is_expected_extreme": bool(candidate.get("start_is_expected_extreme")),
+            "end_is_expected_extreme": bool(candidate.get("end_is_expected_extreme")),
+            "strict_endpoint_extreme_score": int(candidate.get("strict_endpoint_extreme_score") or 0),
+            "strict_endpoint_extreme_level": str(candidate.get("strict_endpoint_extreme_level") or ""),
+            "pivot_window_count": int(candidate.get("pivot_window_count") or 0),
+            "decision_asof_seg_idx": int(source_end),
+            "confirmation_l0_seg_idx": int(source_end),
+            "created_by_repair_event_id": repair_event_id,
+            "created_by_repair_type": "unchanged_parent_minimal_five_child_prefix_retract",
+        }
+        replacement = [merged, *[dict(value) for value in blocks[3:]]]
+        for block_id, value in enumerate(replacement):
+            value["block_id"] = int(block_id)
+            value["label"] = f"{source_row['label']}.G{block_id}"
+
+        original_ranges = [
+            [int(value["start_seg_idx"]), int(value["end_seg_idx"])]
+            for value in blocks
+        ]
+        replacement_ranges = [
+            [int(value["start_seg_idx"]), int(value["end_seg_idx"])]
+            for value in replacement
+        ]
+        proof = {
+            "repair_event_id": repair_event_id,
+            "repair_type": "unchanged_parent_minimal_five_child_prefix_retract",
+            "event_source_type": "unchanged_parent_minimal_five_child_prefix_retract",
+            "producer_event_type": "pending_ggdd_red_parent_split",
+            "producer_event_id": (
+                f"red-parent-{int(source_row.get('stage1_trend_id', -1))}-"
+                f"{source_start}-{source_end}"
+            ),
+            "producer_range": [int(source_start), int(source_end)],
+            "event_range": [int(prefix_indices[0]), int(prefix_indices[-1])],
+            "source_range": [int(prefix_indices[0]), int(prefix_indices[-1])],
+            "source_ranges": original_ranges[:3],
+            "replacement_ranges": replacement_ranges[:1],
+            "deleted_cut_indices": [
+                int(prefix[0]["end_seg_idx"]),
+                int(prefix[1]["end_seg_idx"]),
+            ],
+            "preserved_producer_ranges": replacement_ranges[1:],
+            "outside_producer_cuts_unchanged": True,
+            "source_child_segment_counts": [3, 3, 3, 3, 3],
+            "source_child_directions": child_directions,
+            "source_units_snapshot": [dict(value) for value in blocks],
+            "selected_blocks_pre_freeze": [dict(merged)],
+            "decision_asof": int(source_end),
+            "decision_asof_seg_idx": int(source_end),
+            "confirmation_l0_seg_idx": int(source_end),
+            "v2_facts": {
+                "valid": True,
+                "center_count": 1,
+                "effective_member_count": int(member_count),
+                "connector_relative_offsets": [
+                    int(value) for value in role_payload.get("connector_relative_offsets") or []
+                ],
+                "terminal_leave_relative_offsets": [
+                    int(value) for value in role_payload.get("terminal_leave_relative_offsets") or []
+                ],
+                "centers": centers_v2,
+                "segment_roles": [
+                    dict(value) for value in role_payload.get("segment_roles") or []
+                ],
+            },
+            "frozen_created_here": True,
+        }
+        return replacement, proof
+
+    def retract_false_role_conflict_suffix_cuts(
+        *,
+        source_row: Mapping[str, Any],
+        source_blocks: Sequence[Mapping[str, Any]],
+        trend_position: int,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """Reclaim only a qualifying producer's proper three-child suffix.
+
+        The existing first-three-child correction above has priority and is
+        intentionally left unchanged.  This companion rule is narrower in a
+        different direction: the producer must have children before the
+        suffix, and only its final three continuous odd children may be
+        merged.  A complete v2 role parse then decides whether the last
+        center has actually produced a terminal BSP.  Connector and leave
+        prices are never used as center DD/GG facts.
+        """
+        blocks = [dict(value) for value in source_blocks]
+        source_type = str(source_row.get("source_type") or "")
+        if source_type not in red_source_types:
+            return blocks, None
+        if len(blocks) <= 3:
+            return blocks, None
+        protected_fields = (
+            "pending",
+            "blocked",
+            "projection_blocked",
+            "is_pending",
+            "is_blocked",
+            "created_by_repair_event_id",
+        )
+        if any(
+            source_row.get(field) not in (None, False, "", [], (), {})
+            for field in protected_fields
+        ):
+            return blocks, None
+
+        suffix = blocks[-3:]
+        if any(
+            value.get(field) not in (None, False, "", [], (), {})
+            for value in suffix
+            for field in protected_fields
+        ):
+            return blocks, None
+        suffix_counts = [int(value.get("segment_count") or 0) for value in suffix]
+        if any(count < 3 or count % 2 == 0 for count in suffix_counts):
+            return blocks, None
+        suffix_directions = [str(value.get("direction") or "") for value in suffix]
+        if not (
+            suffix_directions[0] == suffix_directions[2]
+            and suffix_directions[0] != suffix_directions[1]
+        ):
+            return blocks, None
+
+        suffix_indices = [
+            int(index)
+            for value in suffix
+            for index in value.get("segment_indices") or []
+        ]
+        if not suffix_indices or suffix_indices != list(
+            range(suffix_indices[0], suffix_indices[-1] + 1)
+        ):
+            return blocks, None
+        if suffix_indices[-1] != int(source_row.get("end_seg_idx", -1)):
+            return blocks, None
+
+        candidate = _legal_simple_walk_candidate(
+            {
+                "center_id": -1,
+                "parent_trend_id": int(source_row.get("parent_trend_id", -1)),
+            },
+            suffix_indices,
+            segment_by_idx,
+            0,
+            len(suffix_indices),
+        )
+        if candidate is None:
+            return blocks, None
+        source_direction = str(source_row.get("direction") or "")
+        if str(candidate.get("direction") or "") != source_direction:
+            return blocks, None
+        if _candidate_favorable_move(candidate, segment_by_idx) <= 1e-10:
+            return blocks, None
+        if not _l0_v2_candidate_is_hard_clean(
+            candidate,
+            segment_by_idx=segment_by_idx,
+        ):
+            return blocks, None
+
+        role_payload = _detect_complete_walk_internal_centers_v2(
+            [segment_by_idx[index] for index in suffix_indices]
+        )
+        if not bool(role_payload.get("valid")):
+            return blocks, None
+        centers_v2 = [
+            dict(value)
+            for value in role_payload.get("centers") or []
+            if isinstance(value, Mapping)
+        ]
+        if not centers_v2:
+            return blocks, None
+
+        last_center = centers_v2[-1]
+        member_dd_gg = last_center.get("member_dd_gg")
+        if not isinstance(member_dd_gg, (list, tuple)) or len(member_dd_gg) != 2:
+            return blocks, None
+        try:
+            member_dd = float(member_dd_gg[0])
+            member_gg = float(member_dd_gg[1])
+        except (TypeError, ValueError):
+            return blocks, None
+        if member_dd > member_gg:
+            return blocks, None
+
+        terminal_offsets = [
+            int(offset)
+            for offset in role_payload.get("terminal_leave_relative_offsets") or []
+            if 0 <= int(offset) < len(suffix_indices)
+        ]
+        walk_direction = str(role_payload.get("walk_direction") or "")
+        if walk_direction not in {"up", "down"}:
+            return blocks, None
+
+        def terminal_bsp_facts() -> dict[str, Any]:
+            """Find the first leave exit and first reverse confirmation.
+
+            The DD/GG threshold is the last v2 center's effective member
+            envelope.  Once a same-direction leave exits that envelope, the
+            first reverse-direction segment is the only confirmation checked:
+            touching or returning to the envelope means no terminal BSP.
+            """
+            opposite = "down" if walk_direction == "up" else "up"
+            leave_offset: int | None = None
+            leave_row: Mapping[str, Any] | None = None
+            for offset in terminal_offsets:
+                row = segment_by_idx[suffix_indices[offset]]
+                if _segment_direction_label(row) != walk_direction:
+                    continue
+                endpoint = float(row.get("p2", 0.0))
+                exits = endpoint > member_gg if walk_direction == "up" else endpoint < member_dd
+                if exits:
+                    leave_offset = int(offset)
+                    leave_row = row
+                    break
+
+            facts: dict[str, Any] = {
+                "has_terminal_bsp": False,
+                "threshold_member_dd_gg": [float(member_dd), float(member_gg)],
+                "walk_direction": walk_direction,
+                "terminal_leave_relative_offsets": list(terminal_offsets),
+                "terminal_leave_count": int(len(terminal_offsets)),
+                "first_exit_relative_offset": leave_offset,
+                "first_exit_seg_idx": (
+                    int(suffix_indices[leave_offset]) if leave_offset is not None else None
+                ),
+                "first_exit_direction": walk_direction if leave_row is not None else None,
+                "first_reverse_relative_offset": None,
+                "first_reverse_seg_idx": None,
+                "reverse_touches_or_returns_to_member_dd_gg": None,
+                "reason": "no_first_leave_exit",
+            }
+            if leave_offset is None:
+                return facts
+
+            for offset in terminal_offsets:
+                if int(offset) <= int(leave_offset):
+                    continue
+                row = segment_by_idx[suffix_indices[offset]]
+                if _segment_direction_label(row) != opposite:
+                    continue
+                low, high = _seg_low(row), _seg_high(row)
+                touches = bool(low <= member_gg and high >= member_dd)
+                facts.update(
+                    {
+                        "first_reverse_relative_offset": int(offset),
+                        "first_reverse_seg_idx": int(suffix_indices[offset]),
+                        "reverse_touches_or_returns_to_member_dd_gg": touches,
+                        "has_terminal_bsp": bool(not touches),
+                        "reason": (
+                            "first_reverse_touches_or_returns_to_member_dd_gg"
+                            if touches
+                            else "first_reverse_stays_outside_member_dd_gg"
+                        ),
+                    }
+                )
+                return facts
+            facts["reason"] = "no_first_reverse_confirmation"
+            return facts
+
+        bsp_facts = terminal_bsp_facts()
+        center_count = int(len(centers_v2))
+        connector_count = int(len(role_payload.get("connector_relative_offsets") or []))
+        terminal_leave_count = int(len(terminal_offsets))
+        if bool(bsp_facts.get("has_terminal_bsp")):
+            return blocks, None
+
+        if center_count >= 2:
+            branch = "multiple_independent_centers_without_terminal_bsp"
+        elif (
+            center_count == 1
+            and connector_count >= 3
+            and terminal_leave_count >= 3
+        ):
+            branch = "single_center_connector_and_terminal_leave_without_bsp"
+        else:
+            return blocks, None
+
+        merged = {
+            "block_id": 0,
+            "label": f"{source_row['label']}.G0",
+            "start_seg_idx": int(candidate["start_seg_idx"]),
+            "end_seg_idx": int(candidate["end_seg_idx"]),
+            "segment_indices": list(suffix_indices),
+            "segment_count": int(len(suffix_indices)),
+            "direction": source_direction,
+            "start_price": float(
+                segment_by_idx[suffix_indices[0]].get(
+                    "p1", _seg_low(segment_by_idx[suffix_indices[0]])
+                )
+            ),
+            "end_price": float(
+                segment_by_idx[suffix_indices[-1]].get(
+                    "p2", _seg_high(segment_by_idx[suffix_indices[-1]])
+                )
+            ),
+            "start_is_expected_extreme": bool(candidate.get("start_is_expected_extreme")),
+            "end_is_expected_extreme": bool(candidate.get("end_is_expected_extreme")),
+            "strict_endpoint_extreme_score": int(candidate.get("strict_endpoint_extreme_score") or 0),
+            "strict_endpoint_extreme_level": str(candidate.get("strict_endpoint_extreme_level") or ""),
+            "pivot_window_count": int(candidate.get("pivot_window_count") or 0),
+        }
+        replacement = [*[dict(value) for value in blocks[:-3]], merged]
+        for block_id, value in enumerate(replacement):
+            value["block_id"] = int(block_id)
+            value["label"] = f"{source_row['label']}.G{block_id}"
+        original_ranges = [
+            [int(value["start_seg_idx"]), int(value["end_seg_idx"])]
+            for value in suffix
+        ]
+        replacement_ranges = [
+            [int(value["start_seg_idx"]), int(value["end_seg_idx"])]
+            for value in replacement
+        ]
+        producer_range = [
+            int(source_row.get("start_seg_idx", suffix_indices[0])),
+            int(source_row.get("end_seg_idx", suffix_indices[-1])),
+        ]
+        proof = {
+            "repair_event_id": (
+                f"red-parent-suffix-role-cut-retract-"
+                f"{int(suffix_indices[0])}-{int(suffix_indices[-1])}"
+            ),
+            "repair_type": "red_parent_suffix_role_cut_retract",
+            "event_source_type": "red_parent_suffix_role_cut_retract",
+            "producer_event_type": "pending_ggdd_red_parent_split",
+            "producer_event_id": (
+                f"red-parent-{int(source_row.get('stage1_trend_id', -1))}-"
+                f"{producer_range[0]}-{producer_range[1]}"
+            ),
+            "producer_range": producer_range,
+            "source_range": [int(suffix_indices[0]), int(suffix_indices[-1])],
+            "event_range": [int(suffix_indices[0]), int(suffix_indices[-1])],
+            "source_ranges": original_ranges,
+            "replacement_ranges": [
+                [int(suffix_indices[0]), int(suffix_indices[-1])]
+            ],
+            "deleted_cut_indices": [
+                int(suffix[0]["end_seg_idx"]),
+                int(suffix[1]["end_seg_idx"]),
+            ],
+            "preserved_producer_ranges": replacement_ranges[:-1],
+            "source_unit_count": int(len(blocks)),
+            "suffix_child_count": 3,
+            "branch": branch,
+            "decision_asof": int(producer_range[1]),
+            "source_units_snapshot": [dict(value) for value in suffix],
+            "selected_blocks_pre_freeze": [dict(merged)],
+            "v2_facts": {
+                "valid": bool(role_payload.get("valid")),
+                "center_count": center_count,
+                "connector_relative_offsets": [
+                    int(value) for value in role_payload.get("connector_relative_offsets") or []
+                ],
+                "terminal_leave_relative_offsets": list(terminal_offsets),
+                "centers": [dict(value) for value in centers_v2],
+                "segment_roles": [
+                    dict(value) for value in role_payload.get("segment_roles") or []
+                ],
+            },
+            "terminal_bsp": bsp_facts,
+            "frozen_created_here": True,
+        }
+        return replacement, proof
+
+    for trend_position, trend in enumerate(stage1_rows):
         row = dict(trend)
         pending_group_ids = [int(value) for value in row.get("pending_ggdd_overlap_group_ids") or []]
         if not pending_group_ids or str(row.get("source_type")) not in red_source_types:
@@ -3132,6 +6877,29 @@ def split_l0_stage1_pending_ggdd_parent_trends(
                     "pivot_window_count": int(block.get("pivot_window_count") or 0),
                 }
             )
+        original_split_block_ranges = [
+            [int(block["start_seg_idx"]), int(block["end_seg_idx"])]
+            for block in split_blocks
+        ]
+        split_blocks, role_cut_retract = retract_false_role_conflict_cuts(
+            source_row=row,
+            source_blocks=split_blocks,
+            trend_position=trend_position,
+        )
+        if role_cut_retract is None:
+            split_blocks, role_cut_retract = (
+                retract_unchanged_parent_minimal_five_child_prefix_cuts(
+                    source_row=row,
+                    source_blocks=split_blocks,
+                    trend_position=trend_position,
+                )
+            )
+        if role_cut_retract is None:
+            split_blocks, role_cut_retract = retract_false_role_conflict_suffix_cuts(
+                source_row=row,
+                source_blocks=split_blocks,
+                trend_position=trend_position,
+            )
         red_parent_splits.append(
             {
                 **base,
@@ -3150,7 +6918,13 @@ def split_l0_stage1_pending_ggdd_parent_trends(
                 "weak_endpoint_block_count": int(best_solution.get("weak_endpoint_block_count") or 0),
                 "bounded_ggdd_rank": [int(value) for value in best_solution.get("bounded_ggdd_rank") or []],
                 "split_blocks": split_blocks,
-                "rule": "audit_only_split_red_pending_parent_trend_by_bounded_ggdd_simple_walks",
+                "pre_role_cut_retract_split_block_ranges": original_split_block_ranges,
+                "role_cut_retract_event": role_cut_retract,
+                "rule": (
+                    "bounded_ggdd_simple_walks_with_producer_local_v2_role_cut_retract"
+                    if role_cut_retract is not None
+                    else "audit_only_split_red_pending_parent_trend_by_bounded_ggdd_simple_walks"
+                ),
             }
         )
 
@@ -3166,6 +6940,8 @@ def split_l0_stage1_pending_ggdd_parent_trends(
             },
             "endpoint_rule": "strict_endpoint_extremes_preferred_short_residual_allowed",
             "candidate_reject": "block_must_not_cover_multiple_centers_from_same_pending_ggdd_group_and_child_walk_favorable_move_must_be_positive",
+            "role_cut_retract": "first_three_child_parent_residual_role_retract_has_priority;proper_suffix_three_child_role_retract_is_allowed_only_for_a_red_producer_with_more_than_three_children_and_no_terminal_bsp",
+            "role_suffix_cut_retract": "proper_suffix_only_last_three_continuous_odd_A_B_A_children;merged_suffix_must_be_legal_positive_source_direction_v2_hard_clean;accept_multi_center_without_terminal_bsp_or_single_center_with_at_least_three_connectors_and_three_terminal_leaves_without_terminal_bsp;member_DD_GG_only",
             "local_overlap_escape": "single_ggdd_overlap_chain_followed_by_later_same_direction_escape_center_is_audit_only_not_a_split_bypass",
             "original_stage1": "not_mutated",
             "exclude": "third_bsp_refined_and_upgrade_a_split_rows_are_not_red_parent_trends",
@@ -3509,6 +7285,78 @@ def classify_l0_same_level_walks(
     base_level: str = "L0",
     center_core_segment_count: int = 4,
     internal_center_core_segment_count: int = 3,
+    ruleset: str | None = None,
+    fixed_classification_head: bool = False,
+) -> dict[str, Any]:
+    """Production entry: V18 whole-priority at every level; explicit V8 retained.
+
+    Set CHAN_L0_RULESET=ver8 (or pass ruleset="ver8" here) for an unchanged
+    staged-classifier baseline. V9 never consumes manual labels or old cuts.
+    """
+    from .l0_whole_priority import classify_l0_whole_priority, selected_l0_ruleset
+
+    selected = selected_l0_ruleset() if ruleset is None else str(ruleset).lower()
+    if selected not in {"ver8", "ver9"}:
+        raise ValueError("ruleset must be ver8 or ver9")
+    token = str(base_level).upper()
+    higher_level = token.startswith("L") and token[1:].isdigit() and int(token[1:]) > 0
+    if selected == "ver9":
+        if int(internal_center_core_segment_count) != 3:
+            raise ValueError("V9 requires the agreed three-segment internal center core")
+        return classify_l0_whole_priority(
+            l0_segments,
+            symbol=symbol,
+            base_level=base_level,
+            fixed_classification_head=fixed_classification_head,
+        )
+    result = classify_l0_same_level_walks_v8(
+        l0_segments, symbol=symbol, base_level=base_level,
+        center_core_segment_count=center_core_segment_count,
+        internal_center_core_segment_count=internal_center_core_segment_count,
+        paired_extension_members=bool(selected == "ver9" and token == "L1"),
+    )
+    if selected == "ver9" and token == "L1":
+        # Center annotation rebuilds price fields.  Restore the input lifecycle
+        # facts needed by the V16 L1 third-class point confirmation gate.
+        source_by_idx = {
+            int(row["idx"]): row
+            for row in l0_segments
+            if row.get("idx") is not None
+        }
+        lifecycle_fields = {
+            "is_sure",
+            "confirmation_status",
+            "confirmation_reason",
+            "confirmation_state",
+            "confirmation_metadata",
+            "source_all_atoms_sure",
+            "source_followed_by_boundary_pending",
+            "source_atoms_all_confirmed",
+            "source_atom_unconfirmed_indices",
+            "source_walk_right_boundary_pending",
+            "source_walk_right_boundary_pending_range",
+        }
+        for annotated in result.get("segments") or []:
+            source = source_by_idx.get(int(annotated["idx"]))
+            if source is None:
+                continue
+            for field in lifecycle_fields:
+                if field in source:
+                    annotated[field] = source[field]
+        result.setdefault("rules", {})[
+            "l1_confirmation_fields"
+        ] = "preserved_by_idx_for_v16_third_bsp"
+    return result
+
+
+def classify_l0_same_level_walks_v8(
+    l0_segments: Sequence[Mapping[str, Any]],
+    *,
+    symbol: str = "",
+    base_level: str = "L0",
+    center_core_segment_count: int = 4,
+    internal_center_core_segment_count: int = 3,
+    paired_extension_members: bool = False,
 ) -> dict[str, Any]:
     """Run the stabilized L0 same-level decomposition rule chain.
 
@@ -3543,6 +7391,7 @@ def classify_l0_same_level_walks(
         center_payload["segments"],
         preliminary_trends,
         core_segment_count=internal_center_core_segment_count,
+        paired_extension_members=bool(paired_extension_members),
     )
     parent_internal["preliminary_trends"] = preliminary_trends
     parent_internal.setdefault("rules", {})["parent_boundary"] = "frozen_read_only"
@@ -3550,6 +7399,10 @@ def classify_l0_same_level_walks(
     upgrade_a_split = audit_l0_complex_center_simple_walk_splits(parent_internal)
     stage1 = build_l0_stage1_same_level_trends_after_upgrade_a(parent_internal, upgrade_a_split)
     stage3 = split_l0_stage1_pending_ggdd_parent_trends(parent_internal, stage1)
+    # Keep the immutable Upgrade-A audit available to the final producer so a
+    # narrowly proven tail-role rephase can be tied to its real lineage rather
+    # than rediscovered by scanning arbitrary final walks.
+    stage3["upgrade_a_split_payload"] = upgrade_a_split
     stage3["preliminary_trends"] = preliminary_trends
     stage3["view"] = "same_level_stage3_ggdd_frozen"
 
@@ -3589,6 +7442,7 @@ def classify_l0_same_level_walks(
         "rules": {
             "center_core_segment_count": int(center_core_segment_count),
             "internal_center_core_segment_count": int(internal_center_core_segment_count),
+            "paired_extension_members": bool(paired_extension_members),
             "frozen_boundary": "stage3_ggdd_red_parent_splits_are_immutable_for_later_recomposition",
             "final_assembly": "stage1_rows_replaced_by_ggdd_splits_then_stage4_mixed_then_stage5_third_bsp_recomposition_then_physical_boundary_residual_isolation_then_short_uncovered_gap_absorption_then_one_seg_residual_neighbor_rebalance_then_terminal_real_extreme_rebalance_then_forward_endpoint_exception_recomposition",
             "ggdd_child_walk": "labeled_direction_must_have_positive_start_to_end_favorable_move",
@@ -3648,7 +7502,7 @@ def _block_to_final_unit(
     end_segment = segment_by_idx[end_idx]
     direction = str(block.get("direction") or ("up" if float(end_segment["p2"]) >= float(start_segment["p1"]) else "down"))
     segment_count = int(len(segment_indices))
-    return {
+    unit = {
         "final_unit_id": int(unit_id),
         "label": str(label),
         "source_layer": str(source_layer),
@@ -3664,12 +7518,28 @@ def _block_to_final_unit(
         "end_price": float(end_segment.get("p2", _seg_high(end_segment))),
         "strict_endpoint_extreme_score": int(block.get("strict_endpoint_extreme_score") or 0),
         "strict_endpoint_extreme_level": str(block.get("strict_endpoint_extreme_level") or ""),
+        "strict_start_endpoint_is_extreme": bool(block.get("strict_start_endpoint_is_extreme")),
+        "strict_end_endpoint_is_extreme": bool(block.get("strict_end_endpoint_is_extreme")),
+        "start_is_expected_strict_extreme": bool(block.get("start_is_expected_strict_extreme")),
+        "end_is_expected_strict_extreme": bool(block.get("end_is_expected_strict_extreme")),
+        "first_segment_spans_full_range": bool(block.get("first_segment_spans_full_range")),
+        "last_segment_spans_full_range": bool(block.get("last_segment_spans_full_range")),
         "pivot_window_count": int(block.get("pivot_window_count") or 0),
         # The final unit is the user-facing trace point for a solver decision.
         # Preserve these fields when a shared partition profile rebuilt it.
         "partition_profile": str(block.get("partition_profile") or ""),
         "partition_endpoint_status": str(block.get("partition_endpoint_status") or ""),
     }
+    for field in (
+        "decision_asof_seg_idx",
+        "confirmation_l0_seg_idx",
+        "created_by_repair_event_id",
+        "created_by_repair_type",
+    ):
+        value = block.get(field)
+        if value is not None:
+            unit[field] = int(value) if field.endswith("_seg_idx") else str(value)
+    return unit
 
 
 def _refresh_final_unit_from_candidate(
@@ -3702,6 +7572,12 @@ def _refresh_final_unit_from_candidate(
             "end_price": float(end_segment.get("p2", _seg_high(end_segment))),
             "strict_endpoint_extreme_score": int(candidate.get("strict_endpoint_extreme_score") or 0),
             "strict_endpoint_extreme_level": str(candidate.get("strict_endpoint_extreme_level") or ""),
+            "strict_start_endpoint_is_extreme": bool(candidate.get("strict_start_endpoint_is_extreme")),
+            "strict_end_endpoint_is_extreme": bool(candidate.get("strict_end_endpoint_is_extreme")),
+            "start_is_expected_strict_extreme": bool(candidate.get("start_is_expected_strict_extreme")),
+            "end_is_expected_strict_extreme": bool(candidate.get("end_is_expected_strict_extreme")),
+            "first_segment_spans_full_range": bool(candidate.get("first_segment_spans_full_range")),
+            "last_segment_spans_full_range": bool(candidate.get("last_segment_spans_full_range")),
             "pivot_window_count": int(candidate.get("pivot_window_count") or 0),
         }
     )
@@ -3983,6 +7859,12 @@ def _solve_one_segment_residual_repartition_domain(
         if candidate is None:
             return None
         row = dict(candidate)
+        if not _l0_v2_candidate_is_hard_clean(
+            row,
+            segment_by_idx=segment_by_idx,
+        ):
+            return None
+        row["l0_v2_hard_structure_violations"] = []
         row["favorable_move"] = float(_candidate_favorable_move(row, segment_by_idx))
         return row
 
@@ -4746,6 +8628,84 @@ def _terminal_extreme_solution_legacy_for_domain(
     return solution
 
 
+def _apply_visual_endpoint_fields(
+    candidate: dict[str, Any],
+    segment_by_idx: Mapping[int, Mapping[str, Any]],
+) -> None:
+    """Recompute endpoint fields from each segment's visible p1/p2 range."""
+    rows = [
+        segment_by_idx[int(value)]
+        for value in candidate.get("segment_indices") or []
+        if int(value) in segment_by_idx
+    ]
+    if not rows:
+        return
+    lows = [min(float(row.get("p1", 0.0)), float(row.get("p2", 0.0))) for row in rows]
+    highs = [max(float(row.get("p1", 0.0)), float(row.get("p2", 0.0))) for row in rows]
+    block_low, block_high = min(lows), max(highs)
+    direction = str(candidate.get("direction") or "")
+    start_price, end_price = float(rows[0].get("p1", 0.0)), float(rows[-1].get("p2", 0.0))
+    if direction == "up":
+        start_expected = abs(lows[0] - block_low) <= 1e-10
+        end_expected = abs(highs[-1] - block_high) <= 1e-10
+        start_strict = abs(start_price - block_low) <= 1e-10
+        end_strict = abs(end_price - block_high) <= 1e-10
+    else:
+        start_expected = abs(highs[0] - block_high) <= 1e-10
+        end_expected = abs(lows[-1] - block_low) <= 1e-10
+        start_strict = abs(start_price - block_high) <= 1e-10
+        end_strict = abs(end_price - block_low) <= 1e-10
+    strict_score = int(start_strict) + int(end_strict)
+    candidate.update(
+        {
+            "start_is_expected_extreme": bool(start_expected),
+            "end_is_expected_extreme": bool(end_expected),
+            "endpoint_extreme_score": int(start_expected) + int(end_expected),
+            "strict_start_endpoint_is_extreme": bool(start_strict),
+            "strict_end_endpoint_is_extreme": bool(end_strict),
+            "start_is_expected_strict_extreme": bool(start_strict),
+            "end_is_expected_strict_extreme": bool(end_strict),
+            "strict_endpoint_extreme_score": int(strict_score),
+            "strict_endpoint_extreme_level": (
+                "both_strict" if strict_score == 2 else "one_strict" if strict_score == 1 else "none_strict"
+            ),
+            "first_segment_spans_full_range": bool(
+                abs(lows[0] - block_low) <= 1e-10
+                and abs(highs[0] - block_high) <= 1e-10
+            ),
+            "last_segment_spans_full_range": bool(
+                abs(lows[-1] - block_low) <= 1e-10
+                and abs(highs[-1] - block_high) <= 1e-10
+            ),
+            "endpoint_extreme_basis": "visual_p1_p2_endpoints",
+        }
+    )
+
+
+def _long_walk_endpoint_is_qualified(
+    candidate: Mapping[str, Any],
+    *,
+    allow_first_segment_exception: bool = False,
+    allow_last_segment_exception: bool = False,
+) -> bool:
+    """Return whether a simple walk satisfies its long-walk endpoint rule."""
+    if int(candidate.get("segment_count") or 0) < 5:
+        return True
+    if int(candidate.get("strict_endpoint_extreme_score") or 0) >= 2:
+        return True
+    if (
+        allow_first_segment_exception
+        and bool(candidate.get("first_segment_spans_full_range"))
+        and bool(candidate.get("start_is_expected_strict_extreme"))
+    ):
+        return True
+    return bool(
+        allow_last_segment_exception
+        and bool(candidate.get("last_segment_spans_full_range"))
+        and bool(candidate.get("end_is_expected_strict_extreme"))
+    )
+
+
 def _terminal_extreme_solution_for_domain(
     *,
     domain_segment_indices: Sequence[int],
@@ -4758,6 +8718,7 @@ def _terminal_extreme_solution_for_domain(
     allowed_right_pending_lengths: Sequence[int] = (),
     pre_pending_min_endpoint_extreme_score: int = 0,
     pre_pending_min_strict_endpoint_score: int = 0,
+    allow_l1_endpoint_exceptions: bool = False,
 ) -> dict[str, Any] | None:
     """Solve a terminal endpoint window through the shared partition engine.
 
@@ -4780,7 +8741,8 @@ def _terminal_extreme_solution_for_domain(
         # 与旧 terminal DP 一样：长端点是否必须严格，由调用方在
         # solution 生成后针对真正的 weak-long window 再作硬判断。
         require_strict_long_endpoints=False,
-        allow_first_segment_full_range_terminal_exception=False,
+        allow_first_segment_full_range_terminal_exception=bool(allow_l1_endpoint_exceptions),
+        allow_last_segment_full_range_initial_exception=bool(allow_l1_endpoint_exceptions),
         scoring_mode="terminal_legacy",
         allow_right_boundary_pending=bool(allow_right_boundary_pending),
         allowed_right_pending_lengths=tuple(int(value) for value in allowed_right_pending_lengths),
@@ -4798,7 +8760,15 @@ def _terminal_extreme_solution_for_domain(
         )
         if candidate is None:
             return None
+        if not _l0_v2_candidate_is_hard_clean(
+            candidate,
+            segment_by_idx=segment_by_idx,
+        ):
+            return None
         row = dict(candidate)
+        if allow_l1_endpoint_exceptions:
+            _apply_visual_endpoint_fields(row, segment_by_idx)
+        row["l0_v2_hard_structure_violations"] = []
         row["favorable_move"] = float(_candidate_favorable_move(row, segment_by_idx))
         return row
 
@@ -4843,6 +8813,7 @@ def _cached_terminal_extreme_solution(
     allowed_right_pending_lengths: Sequence[int] = (),
     pre_pending_min_endpoint_extreme_score: int = 0,
     pre_pending_min_strict_endpoint_score: int = 0,
+    allow_l1_endpoint_exceptions: bool = False,
 ) -> dict[str, Any] | None:
     """Memoize immutable domain solves within one terminal-rebalance pass."""
     def clone(value: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -4875,6 +8846,7 @@ def _cached_terminal_extreme_solution(
         tuple(int(value) for value in allowed_right_pending_lengths),
         int(pre_pending_min_endpoint_extreme_score),
         int(pre_pending_min_strict_endpoint_score),
+        bool(allow_l1_endpoint_exceptions),
     )
     if key not in cache:
         cache[key] = clone(_terminal_extreme_solution_for_domain(
@@ -4888,6 +8860,7 @@ def _cached_terminal_extreme_solution(
             allowed_right_pending_lengths=allowed_right_pending_lengths,
             pre_pending_min_endpoint_extreme_score=pre_pending_min_endpoint_extreme_score,
             pre_pending_min_strict_endpoint_score=pre_pending_min_strict_endpoint_score,
+            allow_l1_endpoint_exceptions=allow_l1_endpoint_exceptions,
         ))
     return clone(cache[key])
 
@@ -4900,6 +8873,7 @@ def _terminal_extreme_rebalance_final_units(
     max_window_units: int = 5,
     max_window_segment_count: int = 41,
     max_iterations: int = 20,
+    allow_l1_endpoint_exceptions: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Final-layer long-walk extreme adjustment and adjacent endpoint regrouping.
 
@@ -4919,6 +8893,10 @@ def _terminal_extreme_rebalance_final_units(
     """
     units = [dict(unit) for unit in final_units]
     units.sort(key=lambda row: (int(row["start_seg_idx"]), int(row["end_seg_idx"]), int(row.get("final_unit_id", 0))))
+    if allow_l1_endpoint_exceptions:
+        for unit in units:
+            if str(unit.get("unit_type") or "") == "walk":
+                _apply_visual_endpoint_fields(unit, segment_by_idx)
     repairs: list[dict[str, Any]] = []
     solution_cache: dict[tuple[Any, ...], dict[str, Any] | None] = {}
 
@@ -4945,7 +8923,11 @@ def _terminal_extreme_rebalance_final_units(
             if str(unit.get("unit_type") or "") != "walk":
                 return True
             segment_count = int(unit.get("segment_count") or 0)
-            if segment_count >= 5 and int(unit.get("strict_endpoint_extreme_score") or 0) < 2:
+            if segment_count >= 5 and not _long_walk_endpoint_is_qualified(
+                unit,
+                allow_first_segment_exception=allow_l1_endpoint_exceptions,
+                allow_last_segment_exception=allow_l1_endpoint_exceptions,
+            ):
                 return True
         return False
 
@@ -4953,7 +8935,11 @@ def _terminal_extreme_rebalance_final_units(
         return any(
             str(unit.get("unit_type") or "") == "walk"
             and int(unit.get("segment_count") or 0) >= 5
-            and int(unit.get("strict_endpoint_extreme_score") or 0) < 2
+            and not _long_walk_endpoint_is_qualified(
+                unit,
+                allow_first_segment_exception=allow_l1_endpoint_exceptions,
+                allow_last_segment_exception=allow_l1_endpoint_exceptions,
+            )
             for unit in window_units
         )
 
@@ -4974,9 +8960,10 @@ def _terminal_extreme_rebalance_final_units(
             # The stated endpoint requirement starts at 5 segments.  A 3-seg
             # simple pivot block is allowed to remain as-is; forcing its ends
             # to extremes would over-split a legal basic consolidation.
-            and (
-                int(block.get("segment_count") or 0) < 5
-                or int(block.get("strict_endpoint_extreme_score") or 0) == 2
+            and _long_walk_endpoint_is_qualified(
+                block,
+                allow_first_segment_exception=allow_l1_endpoint_exceptions,
+                allow_last_segment_exception=allow_l1_endpoint_exceptions,
             )
             for block in blocks
         )
@@ -5005,7 +8992,11 @@ def _terminal_extreme_rebalance_final_units(
             strict_score += strict
             if str(row.get("strict_endpoint_extreme_level") or "") == "both_strict":
                 strict_both += 1
-            if segment_count >= 5 and strict < 2:
+            if segment_count >= 5 and not _long_walk_endpoint_is_qualified(
+                row,
+                allow_first_segment_exception=allow_l1_endpoint_exceptions,
+                allow_last_segment_exception=allow_l1_endpoint_exceptions,
+            ):
                 weak_long += 1
             if strict < 2:
                 weak_any += 1
@@ -5038,6 +9029,16 @@ def _terminal_extreme_rebalance_final_units(
             if str(units[end_pos + 1].get("direction") or "") == str(blocks[-1].get("direction") or ""):
                 penalty += 1
         return penalty
+
+    def partition_cut_indices(rows: Sequence[Mapping[str, Any]]) -> set[int]:
+        cuts: set[int] = set()
+        ordered = list(rows)
+        for left, right in zip(ordered, ordered[1:]):
+            left_end = int(left.get("end_seg_idx", -1))
+            right_start = int(right.get("start_seg_idx", -1))
+            if left_end >= 0 and right_start == left_end + 1:
+                cuts.add(left_end)
+        return cuts
 
     def source_stage1_ids(rows: Sequence[Mapping[str, Any]]) -> list[int]:
         ids: list[int] = []
@@ -5103,6 +9104,10 @@ def _terminal_extreme_rebalance_final_units(
                 if not has_trigger(window_units):
                     continue
 
+                window_has_non_walk = any(
+                    str(unit.get("unit_type") or "") != "walk"
+                    for unit in window_units
+                )
                 solution = _cached_terminal_extreme_solution(
                     solution_cache,
                     domain_segment_indices=domain_indices,
@@ -5110,12 +9115,25 @@ def _terminal_extreme_rebalance_final_units(
                     allowed_block_lengths=allowed_block_lengths,
                     preferred_first_direction=str(window_units[0].get("direction") or ""),
                     require_strict_long_endpoints=has_long_weak_walk(window_units),
-                    max_output_blocks=len(window_units) + 2,
+                    max_output_blocks=(
+                        len(window_units)
+                        if not window_has_non_walk
+                        else len(window_units) + 2
+                    ),
+                    allow_l1_endpoint_exceptions=allow_l1_endpoint_exceptions,
                 )
                 if solution is None:
                     continue
                 blocks = [dict(block) for block in solution.get("blocks") or []]
                 if not blocks:
+                    continue
+                if any(
+                    not _l0_v2_candidate_is_hard_clean(
+                        block,
+                        segment_by_idx=segment_by_idx,
+                    )
+                    for block in blocks
+                ):
                     continue
                 # This is the user's hard rule, not a scoring preference:
                 # a weak >=5-seg walk may be changed only when the real
@@ -5128,13 +9146,16 @@ def _terminal_extreme_rebalance_final_units(
                 # pretend that a weak long walk was successfully adjusted.
                 if has_long_weak_walk(window_units) and not satisfies_real_extreme_adjustment(blocks):
                     continue
-                # Keep the terminal pass from exploding a coarse structure into
-                # many tiny fragments.  It may add at most one block while
-                # removing residuals/weak endpoints.  For a single long weak
-                # walk, allow a 3-block repartition because this is exactly the
-                # requested "inside-walk extreme adjustment" case.
-                allowed_extra_blocks = 2
-                if len(blocks) > len(window_units) + allowed_extra_blocks:
+                # A window composed entirely of confirmed walks cannot gain
+                # output cardinality in this terminal pass.  Residual or
+                # explicit boundary-pending windows retain the existing small
+                # allowance for two additional blocks.
+                max_allowed_blocks = (
+                    len(window_units)
+                    if not window_has_non_walk
+                    else len(window_units) + 2
+                )
+                if len(blocks) > max_allowed_blocks:
                     continue
                 current_metrics = metrics(window_units)
                 candidate_metrics = metrics(blocks, candidate=True)
@@ -5161,12 +9182,34 @@ def _terminal_extreme_rebalance_final_units(
         rebuilt = build_replacement_units(window_units=window_units, solution=solution)
         if not rebuilt:
             break
+        source_range = [
+            int(window_units[0]["start_seg_idx"]),
+            int(window_units[-1]["end_seg_idx"]),
+        ]
+        before_cuts = partition_cut_indices(units)
+        trial_units = [*units[:start_pos], *rebuilt, *units[end_pos + 1 :]]
+        after_cuts = partition_cut_indices(trial_units)
+        outside_before = sorted(
+            cut
+            for cut in before_cuts
+            if cut < source_range[0] or cut >= source_range[1]
+        )
+        outside_after = sorted(
+            cut
+            for cut in after_cuts
+            if cut < source_range[0] or cut >= source_range[1]
+        )
+        if outside_before != outside_after:
+            break
         repairs.append(
             {
                 "repair_type": "terminal_extreme_rebalance",
                 "source_final_unit_ids": [int(row.get("final_unit_id", -1)) for row in window_units],
                 "source_labels": [str(row.get("label") or "") for row in window_units],
-                "source_range": [int(window_units[0]["start_seg_idx"]), int(window_units[-1]["end_seg_idx"])],
+                "source_range": source_range,
+                "outside_partition_cuts_before": outside_before,
+                "outside_partition_cuts_after": outside_after,
+                "outside_partition_cuts_unchanged": True,
                 "replacement_ranges": [[int(row["start_seg_idx"]), int(row["end_seg_idx"])] for row in rebuilt],
                 "replacement_directions": [str(row.get("direction") or "") for row in rebuilt],
                 "replacement_segment_counts": [int(row.get("segment_count") or 0) for row in rebuilt],
@@ -5186,7 +9229,7 @@ def _terminal_extreme_rebalance_final_units(
                 ),
             }
         )
-        units[start_pos : end_pos + 1] = rebuilt
+        units = trial_units
         units.sort(key=lambda row: (int(row["start_seg_idx"]), int(row["end_seg_idx"]), int(row.get("final_unit_id", 0))))
 
     # A finite input tail is allowed to remain pending.  Full-cover partitioning
@@ -5197,10 +9240,15 @@ def _terminal_extreme_rebalance_final_units(
         suffix = units[-1]
         suffix_indices = unit_indices(suffix)
         suffix_is_weak_long_walk = (
-            not is_protected(suffix)
+            not allow_l1_endpoint_exceptions
+            and not is_protected(suffix)
             and str(suffix.get("unit_type") or "") == "walk"
             and len(suffix_indices) >= 7
-            and int(suffix.get("strict_endpoint_extreme_score") or 0) < 2
+            and not _long_walk_endpoint_is_qualified(
+                suffix,
+                allow_first_segment_exception=allow_l1_endpoint_exceptions,
+                allow_last_segment_exception=allow_l1_endpoint_exceptions,
+            )
             and suffix_indices[-1] == max(int(idx) for idx in segment_by_idx)
         )
         if suffix_is_weak_long_walk:
@@ -5211,14 +9259,23 @@ def _terminal_extreme_rebalance_final_units(
                 allowed_block_lengths=allowed_block_lengths,
                 preferred_first_direction=str(suffix.get("direction") or ""),
                 require_strict_long_endpoints=True,
-                max_output_blocks=4,
+                max_output_blocks=1 + 2,
                 allow_right_boundary_pending=True,
                 allowed_right_pending_lengths=(1, 2),
                 pre_pending_min_endpoint_extreme_score=2,
                 pre_pending_min_strict_endpoint_score=1,
+                allow_l1_endpoint_exceptions=allow_l1_endpoint_exceptions,
             )
             pending_count = int((solution or {}).get("right_boundary_pending_count") or 0)
             blocks = [dict(block) for block in (solution or {}).get("blocks") or []]
+            if any(
+                not _l0_v2_candidate_is_hard_clean(
+                    block,
+                    segment_by_idx=segment_by_idx,
+                )
+                for block in blocks
+            ):
+                blocks = []
             solver_split_is_usable = (
                 pending_count in {1, 2}
                 and len(blocks) >= 2
@@ -5285,6 +9342,7 @@ def _forward_recompose_endpoint_exception_units(
     *,
     segment_by_idx: Mapping[int, Mapping[str, Any]],
     allowed_block_lengths: Sequence[int] = (3, 5, 7, 9, 11, 13),
+    allow_l1_endpoint_exceptions: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Repair a weak long final unit only with its following final unit.
 
@@ -5302,6 +9360,10 @@ def _forward_recompose_endpoint_exception_units(
     """
     units = [dict(unit) for unit in final_units]
     units.sort(key=lambda row: (int(row["start_seg_idx"]), int(row["end_seg_idx"]), int(row.get("final_unit_id", 0))))
+    if allow_l1_endpoint_exceptions:
+        for unit in units:
+            if str(unit.get("unit_type") or "") == "walk":
+                _apply_visual_endpoint_fields(unit, segment_by_idx)
     lengths = tuple(sorted({int(value) for value in allowed_block_lengths if int(value) >= 3 and int(value) % 2 == 1}))
     repairs: list[dict[str, Any]] = []
     tolerance = 1e-10
@@ -5316,6 +9378,14 @@ def _forward_recompose_endpoint_exception_units(
         return (
             str(row.get("unit_type") or "") == "walk"
             and int(row.get("segment_count") or 0) >= 5
+            and (
+                not allow_l1_endpoint_exceptions
+                or not _long_walk_endpoint_is_qualified(
+                    row,
+                    allow_first_segment_exception=True,
+                    allow_last_segment_exception=True,
+                )
+            )
             and int(row.get("strict_endpoint_extreme_score") or 0) < 2
             and not bool(row.get("forward_endpoint_exception_accepted"))
         )
@@ -5327,6 +9397,18 @@ def _forward_recompose_endpoint_exception_units(
             return True, "short_block"
         if int(block.get("strict_endpoint_extreme_score") or 0) == 2:
             return True, "strict_both_endpoints"
+        if allow_l1_endpoint_exceptions:
+            if (
+                bool(block.get("first_segment_spans_full_range"))
+                and bool(block.get("start_is_expected_strict_extreme"))
+            ):
+                return True, "first_segment_spans_full_range_terminal_exception"
+            if (
+                bool(block.get("last_segment_spans_full_range"))
+                and bool(block.get("end_is_expected_strict_extreme"))
+            ):
+                return True, "last_segment_spans_full_range_initial_exception"
+            return False, "long_block_non_extreme"
 
         block_indices = [int(idx) for idx in block.get("segment_indices") or [] if int(idx) in segment_by_idx]
         if not block_indices:
@@ -5365,7 +9447,10 @@ def _forward_recompose_endpoint_exception_units(
             if count >= 5:
                 if status == "strict_both_endpoints":
                     strict_long += 1
-                elif status == "first_segment_spans_full_range_terminal_exception":
+                elif status in {
+                    "first_segment_spans_full_range_terminal_exception",
+                    "last_segment_spans_full_range_initial_exception",
+                }:
                     span_exception_long += 1
             strict_all += int(block.get("strict_endpoint_extreme_score") or 0)
             favorable += int(round(_candidate_favorable_move(block, segment_by_idx) * 1_000_000_000))
@@ -5402,6 +9487,9 @@ def _forward_recompose_endpoint_exception_units(
                 )
                 if block is None:
                     continue
+                if allow_l1_endpoint_exceptions:
+                    block = dict(block)
+                    _apply_visual_endpoint_fields(block, segment_by_idx)
                 direction = str(block.get("direction") or "")
                 if prior_direction and direction == prior_direction:
                     continue
@@ -5443,6 +9531,7 @@ def _forward_recompose_endpoint_exception_units(
             max_output_blocks=None,
             require_strict_long_endpoints=True,
             allow_first_segment_full_range_terminal_exception=True,
+            allow_last_segment_full_range_initial_exception=bool(allow_l1_endpoint_exceptions),
         )
 
         def candidate_factory(start_offset: int, segment_count: int) -> Mapping[str, Any] | None:
@@ -5455,7 +9544,15 @@ def _forward_recompose_endpoint_exception_units(
             )
             if candidate is None:
                 return None
+            if not _l0_v2_candidate_is_hard_clean(
+                candidate,
+                segment_by_idx=segment_by_idx,
+            ):
+                return None
             row = dict(candidate)
+            if allow_l1_endpoint_exceptions:
+                _apply_visual_endpoint_fields(row, segment_by_idx)
+            row["l0_v2_hard_structure_violations"] = []
             row["favorable_move"] = float(_candidate_favorable_move(row, segment_by_idx))
             return row
 
@@ -6245,7 +10342,7 @@ def _build_accepted_l1_range_from_final_unit(
     strict_status = "strict_confirmed" if not strict_audit_reasons else "strict_pending"
     raw_p1 = float(start_segment.get("p1", _seg_low(start_segment)))
     raw_p2 = float(end_segment.get("p2", _seg_high(end_segment)))
-    return {
+    payload = {
         "idx": int(l1_id),
         "name": f"L1.{int(l1_id)}",
         "source": "l0_same_level_accepted_split_range",
@@ -6293,6 +10390,16 @@ def _build_accepted_l1_range_from_final_unit(
         "favorable_move": float(_candidate_favorable_move(strict_candidate, segment_by_idx)) if strict_candidate else 0.0,
         "rule": "accepted_l1_range_directly_maps_one_l0_same_level_final_unit_without_boundary_mutation",
     }
+    for field in (
+        "decision_asof_seg_idx",
+        "confirmation_l0_seg_idx",
+        "created_by_repair_event_id",
+        "created_by_repair_type",
+    ):
+        value = unit.get(field)
+        if value is not None:
+            payload[field] = int(value) if field.endswith("_seg_idx") else str(value)
+    return payload
 
 def _apply_l1_shared_turn_anchor_alignment(
     confirmed_l1_segments: Sequence[Mapping[str, Any]],
@@ -6671,6 +10778,7 @@ def _run_l0_same_level_final_assembly(
     initial_units: Sequence[Mapping[str, Any]],
     *,
     segment_by_idx: Mapping[int, Mapping[str, Any]],
+    allow_l1_endpoint_exceptions: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """最终装配的唯一编排入口。
 
@@ -6695,9 +10803,17 @@ def _run_l0_same_level_final_assembly(
     repairs.extend(same_direction_repairs)
     units, one_segment_repairs = _rebalance_one_segment_residual_units_with_neighbors(units, segment_by_idx=segment_by_idx)
     repairs.extend(one_segment_repairs)
-    units, terminal_repairs = _terminal_extreme_rebalance_final_units(units, segment_by_idx=segment_by_idx)
+    units, terminal_repairs = _terminal_extreme_rebalance_final_units(
+        units,
+        segment_by_idx=segment_by_idx,
+        allow_l1_endpoint_exceptions=allow_l1_endpoint_exceptions,
+    )
     repairs.extend(terminal_repairs)
-    units, forward_repairs = _forward_recompose_endpoint_exception_units(units, segment_by_idx=segment_by_idx)
+    units, forward_repairs = _forward_recompose_endpoint_exception_units(
+        units,
+        segment_by_idx=segment_by_idx,
+        allow_l1_endpoint_exceptions=allow_l1_endpoint_exceptions,
+    )
     repairs.extend(forward_repairs)
     # Only now handle a short gap pinned by a frozen child.  Earlier phases
     # own their accepted P21/GAP-style recuts; this final fallback must never
@@ -6742,12 +10858,37 @@ def _build_l0_same_level_final_units(stage5_payload: Mapping[str, Any]) -> dict[
         if row.get("stage1_trend_id") is not None
     ]
     stage1_trends.sort(key=lambda row: int(row.get("start_seg_idx", 0)))
+    stage1_by_id = {
+        int(row["stage1_trend_id"]): row
+        for row in stage1_trends
+        if row.get("stage1_trend_id") is not None
+    }
+    preliminary_by_id = {
+        int(row["trend_id"]): dict(row)
+        for row in stage5_payload.get("preliminary_trends") or []
+        if row.get("trend_id") is not None
+    }
+    upgrade_a_audit_by_center_id = {
+        int(row["center_id"]): dict(row)
+        for row in (
+            (stage5_payload.get("upgrade_a_split_payload") or {}).get(
+                "complex_center_audits"
+            )
+            or []
+        )
+        if row.get("center_id") is not None
+    }
 
     red_by_stage1_id = {
         int(row["source_stage1_trend_id"]): dict(row)
         for row in stage5_payload.get("red_parent_splits") or []
         if row.get("source_stage1_trend_id") is not None
     }
+    red_role_cut_retract_events = [
+        dict(row["role_cut_retract_event"])
+        for row in stage5_payload.get("red_parent_splits") or []
+        if isinstance(row.get("role_cut_retract_event"), Mapping)
+    ]
     mixed_rows = [dict(row) for row in (stage5_payload.get("mixed_recomposition") or {}).get("mixed_recompositions") or []]
     third_rows = [dict(row) for row in (stage5_payload.get("third_bsp_recomposition") or {}).get("third_bsp_recompositions") or []]
 
@@ -6818,6 +10959,961 @@ def _build_l0_same_level_final_units(stage5_payload: Mapping[str, Any]) -> dict[
             )
         )
 
+    def apply_upgrade_a_tail_role_rephase(
+        source_units: Sequence[Mapping[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Shift one audit-owned Upgrade-A tail across its direct dependency.
+
+        The trigger is lineage-first: an Upgrade-A audit tail, its same-parent
+        residual, and one already-materialized right guard.  Only the fixed
+        +2/+2 phase shift is considered, and it must append exactly two leave
+        roles to the first walk while improving total favorable movement.
+        """
+        units = [dict(value) for value in source_units]
+        events: list[dict[str, Any]] = []
+        position = 0
+        while position + 2 < len(units):
+            triplet = units[position : position + 3]
+            if any(str(value.get("unit_type") or "") != "walk" for value in triplet):
+                position += 1
+                continue
+            if any(
+                int(left.get("end_seg_idx", -1)) + 1
+                != int(right.get("start_seg_idx", -2))
+                for left, right in zip(triplet, triplet[1:])
+            ):
+                position += 1
+                continue
+            first_ids = [int(value) for value in triplet[0].get("source_stage1_trend_ids") or []]
+            second_ids = [int(value) for value in triplet[1].get("source_stage1_trend_ids") or []]
+            if len(first_ids) != 1 or len(second_ids) != 1:
+                position += 1
+                continue
+            first_stage1 = stage1_by_id.get(first_ids[0], {})
+            second_stage1 = stage1_by_id.get(second_ids[0], {})
+            if str(first_stage1.get("source_type") or "") != "upgrade_a_split":
+                position += 1
+                continue
+            if str(second_stage1.get("source_type") or "") != "parent_residual":
+                position += 1
+                continue
+            if int(first_stage1.get("parent_trend_id", -1)) != int(
+                second_stage1.get("parent_trend_id", -2)
+            ):
+                position += 1
+                continue
+            center_id = first_stage1.get("source_center_id")
+            audit = upgrade_a_audit_by_center_id.get(int(center_id)) if center_id is not None else None
+            if not audit or not bool(audit.get("can_fully_split")):
+                position += 1
+                continue
+            if int(audit.get("split_domain_end_seg_idx", -1)) != int(
+                triplet[0].get("end_seg_idx", -2)
+            ):
+                position += 1
+                continue
+            protected_fields = (
+                "pending",
+                "blocked",
+                "projection_blocked",
+                "is_pending",
+                "is_blocked",
+                "created_by_repair_event_id",
+            )
+            if any(
+                value.get(field) not in (None, False, "", [], (), {})
+                for value in triplet
+                for field in protected_fields
+            ):
+                position += 1
+                continue
+            source_indices = [
+                [int(index) for index in value.get("segment_indices") or []]
+                for value in triplet
+            ]
+            if (
+                any(len(indices) < 3 or len(indices) % 2 == 0 for indices in source_indices)
+                or len(source_indices[1]) != 3
+                or len(source_indices[2]) < 5
+            ):
+                position += 1
+                continue
+            domain = [index for indices in source_indices for index in indices]
+            if domain != list(range(domain[0], domain[-1] + 1)):
+                position += 1
+                continue
+            replacement_indices = [
+                [*source_indices[0], *source_indices[1][:2]],
+                [source_indices[1][-1], *source_indices[2][:2]],
+                source_indices[2][2:],
+            ]
+            candidates: list[dict[str, Any]] = []
+            for indices in replacement_indices:
+                candidate = _legal_simple_walk_candidate(
+                    {"center_id": -1, "parent_trend_id": -1},
+                    indices,
+                    segment_by_idx,
+                    0,
+                    len(indices),
+                )
+                if candidate is None or not _l0_v2_candidate_is_hard_clean(
+                    candidate,
+                    segment_by_idx=segment_by_idx,
+                ):
+                    candidates = []
+                    break
+                if _candidate_favorable_move(candidate, segment_by_idx) <= 1e-10:
+                    candidates = []
+                    break
+                candidates.append(dict(candidate))
+            if len(candidates) != 3:
+                position += 1
+                continue
+            old_directions = [str(value.get("direction") or "") for value in triplet]
+            new_directions = [str(value.get("direction") or "") for value in candidates]
+            if new_directions != old_directions or any(
+                left == right for left, right in zip(new_directions, new_directions[1:])
+            ):
+                position += 1
+                continue
+            if position <= 0 or position + 3 >= len(units):
+                position += 1
+                continue
+            if (
+                str(units[position - 1].get("direction") or "") == new_directions[0]
+                or str(units[position + 3].get("direction") or "") == new_directions[-1]
+            ):
+                position += 1
+                continue
+            old_first_roles = _detect_complete_walk_internal_centers_v2(
+                [segment_by_idx[index] for index in source_indices[0]]
+            )
+            new_first_roles = _detect_complete_walk_internal_centers_v2(
+                [segment_by_idx[index] for index in replacement_indices[0]]
+            )
+            if not bool(old_first_roles.get("valid")) or not bool(new_first_roles.get("valid")):
+                position += 1
+                continue
+            if set(
+                _walk_structure_violations(
+                    source_indices[0],
+                    segment_by_idx,
+                    source_centers=None,
+                )
+            ) != {"center_dd_gg_overlap"}:
+                position += 1
+                continue
+            old_role_names = [
+                str(value.get("role") or "")
+                for value in old_first_roles.get("segment_roles") or []
+            ]
+            new_role_names = [
+                str(value.get("role") or "")
+                for value in new_first_roles.get("segment_roles") or []
+            ]
+            if new_role_names != [*old_role_names, "leave", "leave"]:
+                position += 1
+                continue
+            old_move = sum(
+                _candidate_favorable_move(value, segment_by_idx) for value in triplet
+            )
+            new_move = sum(
+                _candidate_favorable_move(value, segment_by_idx) for value in candidates
+            )
+            if new_move <= old_move + 1e-10:
+                position += 1
+                continue
+
+            event_id = (
+                f"upgrade-a-tail-role-rephase-{int(triplet[0]['start_seg_idx'])}-"
+                f"{int(triplet[2]['end_seg_idx'])}"
+            )
+            replacement_units: list[dict[str, Any]] = []
+            for block_position, (candidate, indices) in enumerate(
+                zip(candidates, replacement_indices)
+            ):
+                owner_ids: list[int] = []
+                for source_unit, source_part in zip(triplet, source_indices):
+                    if not set(indices).intersection(source_part):
+                        continue
+                    for owner_id in source_unit.get("source_stage1_trend_ids") or []:
+                        owner_id = int(owner_id)
+                        if owner_id not in owner_ids:
+                            owner_ids.append(owner_id)
+                row = _block_to_final_unit(
+                    unit_id=0,
+                    label=f"UA{indices[0]}-{indices[-1]}",
+                    source_layer="upgrade_a_tail_role_rephase",
+                    source_stage1_trend_ids=owner_ids,
+                    block=candidate,
+                    segment_by_idx=segment_by_idx,
+                    frozen=True,
+                )
+                row.update(
+                    {
+                        "created_by_repair_event_id": event_id,
+                        "upgrade_a_tail_role_rephase_block_position": int(block_position),
+                        "frozen_created_here": True,
+                    }
+                )
+                replacement_units.append(row)
+            source_ranges = [
+                [int(value["start_seg_idx"]), int(value["end_seg_idx"])]
+                for value in triplet
+            ]
+            replacement_ranges = [
+                [int(value["start_seg_idx"]), int(value["end_seg_idx"])]
+                for value in replacement_units
+            ]
+            event = {
+                "repair_event_id": event_id,
+                "repair_type": "upgrade_a_tail_role_rephase",
+                "event_source_type": "upgrade_a_tail_role_rephase",
+                "producer_event_type": "upgrade_a_split_complex_center_audit",
+                "producer_event_id": f"upgrade-a-center-{int(center_id)}",
+                "event_range": [source_ranges[0][0], source_ranges[-1][1]],
+                "source_range": [source_ranges[0][0], source_ranges[-1][1]],
+                "source_ranges": source_ranges,
+                "replacement_ranges": replacement_ranges,
+                "source_units_snapshot": [dict(value) for value in triplet],
+                "selected_blocks_pre_freeze": [dict(value) for value in replacement_units],
+                "frozen_created_here": True,
+                "role_conflict_proof": {
+                    "audit_can_fully_split": True,
+                    "audit_split_domain_end_seg_idx": int(
+                        audit["split_domain_end_seg_idx"]
+                    ),
+                    "legacy_violations": ["center_dd_gg_overlap"],
+                    "old_first_roles": old_role_names,
+                    "new_first_roles": new_role_names,
+                    "boundary_shift": [2, 2],
+                    "favorable_move_delta": float(new_move - old_move),
+                },
+            }
+            units[position : position + 3] = replacement_units
+            events.append(event)
+            position += 3
+        for unit_id, value in enumerate(units):
+            value["final_unit_id"] = int(unit_id)
+        return units, events
+
+    def apply_upgrade_a_terminal_parent_suffix_retract(
+        source_units: Sequence[Mapping[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Retract a red terminal split proved to remain one parent walk.
+
+        The gate is lineage-first and suffix-only.  It never scans an
+        arbitrary A-B-A window: the red pair must be the final Stage1 child of
+        one four-child Upgrade-A parent, and the only additional input is its
+        already-materialized direct left walk.  Center envelopes come from the
+        v2 member/extension roles, excluding connector and leave prices.
+        """
+        units = [dict(value) for value in source_units]
+        events: list[dict[str, Any]] = []
+        stage1_by_parent: dict[int, list[dict[str, Any]]] = {}
+        for row in stage1_trends:
+            parent_id = row.get("parent_trend_id")
+            if parent_id is None:
+                continue
+            stage1_by_parent.setdefault(int(parent_id), []).append(dict(row))
+        for children in stage1_by_parent.values():
+            children.sort(
+                key=lambda row: (
+                    int(row.get("start_seg_idx", 0)),
+                    int(row.get("stage1_trend_id", 0)),
+                )
+            )
+
+        for parent_id, children in sorted(stage1_by_parent.items()):
+            if len(children) != 4:
+                continue
+            if [str(row.get("source_type") or "") for row in children] != [
+                "parent_residual",
+                "upgrade_a_split",
+                "upgrade_a_split",
+                "parent_residual",
+            ]:
+                continue
+            if int(children[0].get("segment_count") or 0) != 1:
+                continue
+            parent = preliminary_by_id.get(int(parent_id))
+            parent_direction = str((parent or {}).get("direction") or "")
+            if parent_direction not in {"up", "down"}:
+                continue
+
+            terminal_child = children[-1]
+            terminal_stage1_id = int(terminal_child["stage1_trend_id"])
+            red = red_by_stage1_id.get(terminal_stage1_id)
+            if not red:
+                continue
+            split_blocks = [
+                dict(row)
+                for row in red.get("split_blocks") or []
+                if isinstance(row, Mapping)
+            ]
+            if len(split_blocks) != 2:
+                continue
+            red_ranges = [
+                [int(row["start_seg_idx"]), int(row["end_seg_idx"])]
+                for row in split_blocks
+            ]
+            if (
+                red_ranges[0][1] + 1 != red_ranges[1][0]
+                or red_ranges[0][0] != int(terminal_child["start_seg_idx"])
+                or red_ranges[1][1] != int(terminal_child["end_seg_idx"])
+            ):
+                continue
+
+            ordered = sorted(
+                units,
+                key=lambda row: (
+                    int(row.get("start_seg_idx", 0)),
+                    int(row.get("end_seg_idx", 0)),
+                    int(row.get("final_unit_id", 0)),
+                ),
+            )
+            red_positions = [
+                position
+                for position, row in enumerate(ordered)
+                if [
+                    int(row.get("start_seg_idx", -1)),
+                    int(row.get("end_seg_idx", -1)),
+                ]
+                in red_ranges
+            ]
+            if len(red_positions) != 2 or red_positions[1] != red_positions[0] + 1:
+                continue
+            if red_positions[0] <= 0:
+                continue
+            position = red_positions[0] - 1
+            triplet = ordered[position : position + 3]
+            if len(triplet) != 3 or any(
+                str(row.get("unit_type") or "") != "walk" for row in triplet
+            ):
+                continue
+            if [
+                [int(row["start_seg_idx"]), int(row["end_seg_idx"])]
+                for row in triplet[1:]
+            ] != red_ranges:
+                continue
+            if any(
+                int(left["end_seg_idx"]) + 1 != int(right["start_seg_idx"])
+                for left, right in zip(triplet, triplet[1:])
+            ):
+                continue
+            if int(triplet[-1]["end_seg_idx"]) != int(terminal_child["end_seg_idx"]):
+                continue
+            if int(triplet[0]["start_seg_idx"]) < int(children[0]["start_seg_idx"]):
+                continue
+
+            directions = [str(row.get("direction") or "") for row in triplet]
+            if (
+                directions[0] != directions[2]
+                or directions[0] == directions[1]
+                or directions[0] != parent_direction
+            ):
+                continue
+            source_indices = [
+                [int(value) for value in row.get("segment_indices") or []]
+                for row in triplet
+            ]
+            merged_indices = [value for part in source_indices for value in part]
+            if not merged_indices or merged_indices != list(
+                range(merged_indices[0], merged_indices[-1] + 1)
+            ):
+                continue
+            candidate = _legal_simple_walk_candidate(
+                {"center_id": -1, "parent_trend_id": int(parent_id)},
+                merged_indices,
+                segment_by_idx,
+                0,
+                len(merged_indices),
+            )
+            if candidate is None:
+                continue
+            if str(candidate.get("direction") or "") != parent_direction:
+                continue
+            if int(candidate.get("strict_endpoint_extreme_score") or 0) < 2:
+                continue
+            if _candidate_favorable_move(candidate, segment_by_idx) <= 1e-10:
+                continue
+            hard_violations = _l0_v2_hard_structure_violations(
+                candidate,
+                segment_by_idx=segment_by_idx,
+            )
+            if hard_violations != []:
+                continue
+            role_payload = _detect_complete_walk_internal_centers_v2(
+                [segment_by_idx[index] for index in merged_indices]
+            )
+            centers = [
+                dict(row)
+                for row in role_payload.get("centers") or []
+                if isinstance(row, Mapping)
+            ]
+            if not bool(role_payload.get("valid")) or len(centers) < 2:
+                continue
+            if any(int(row.get("member_count") or 0) >= 9 for row in centers):
+                continue
+            terminal_offsets = [
+                int(value)
+                for value in role_payload.get("terminal_leave_relative_offsets") or []
+            ]
+            if terminal_offsets != [len(merged_indices) - 1]:
+                continue
+
+            event_id = (
+                f"upgrade-a-terminal-parent-suffix-retract-{merged_indices[0]}-"
+                f"{merged_indices[-1]}"
+            )
+            owner_ids: list[int] = []
+            for row in triplet:
+                for raw_owner in row.get("source_stage1_trend_ids") or []:
+                    owner = int(raw_owner)
+                    if owner not in owner_ids:
+                        owner_ids.append(owner)
+            merged_unit = _block_to_final_unit(
+                unit_id=0,
+                label=f"UATS{merged_indices[0]}-{merged_indices[-1]}",
+                source_layer="upgrade_a_terminal_parent_suffix_retract",
+                source_stage1_trend_ids=owner_ids,
+                block=candidate,
+                segment_by_idx=segment_by_idx,
+                frozen=True,
+            )
+            merged_unit.update(
+                {
+                    "created_by_repair_event_id": event_id,
+                    "frozen_created_here": True,
+                    "parent_trend_id": int(parent_id),
+                }
+            )
+            source_ranges = [
+                [int(row["start_seg_idx"]), int(row["end_seg_idx"])]
+                for row in triplet
+            ]
+            event_range = [int(merged_indices[0]), int(merged_indices[-1])]
+            child_facts = [
+                {
+                    "stage1_trend_id": int(row["stage1_trend_id"]),
+                    "source_type": str(row.get("source_type") or ""),
+                    "range": [
+                        int(row["start_seg_idx"]),
+                        int(row["end_seg_idx"]),
+                    ],
+                    "segment_count": int(row.get("segment_count") or 0),
+                }
+                for row in children
+            ]
+            event = {
+                "repair_event_id": event_id,
+                "repair_type": "upgrade_a_terminal_parent_suffix_retract",
+                "event_source_type": "upgrade_a_terminal_parent_suffix_retract",
+                "event_range": event_range,
+                "source_range": list(event_range),
+                "source_ranges": source_ranges,
+                "replacement_ranges": [list(event_range)],
+                "deleted_cut_indices": [source_ranges[0][1], source_ranges[1][1]],
+                "parent_trend_id": int(parent_id),
+                "parent_direction": parent_direction,
+                "red_producer_stage1_trend_id": int(terminal_stage1_id),
+                "decision_asof": int(terminal_child["end_seg_idx"]),
+                "decision_asof_seg_idx": int(terminal_child["end_seg_idx"]),
+                "stage1_child_facts": child_facts,
+                "source_units_snapshot": [dict(row) for row in triplet],
+                "selected_blocks_pre_freeze": [dict(merged_unit)],
+                "frozen_created_here": True,
+                "v2_structure_facts": {
+                    "valid": True,
+                    "hard_structure_violations": [],
+                    "center_count": int(len(centers)),
+                    "centers": centers,
+                    "connector_relative_offsets": [
+                        int(value)
+                        for value in role_payload.get("connector_relative_offsets") or []
+                    ],
+                    "leave_relative_offsets": [
+                        int(value)
+                        for value in role_payload.get("leave_relative_offsets") or []
+                    ],
+                    "terminal_leave_relative_offsets": terminal_offsets,
+                    "terminal_bsp": False,
+                },
+            }
+            ordered[position : position + 3] = [merged_unit]
+            units = ordered
+            events.append(event)
+
+        units.sort(
+            key=lambda row: (
+                int(row.get("start_seg_idx", 0)),
+                int(row.get("end_seg_idx", 0)),
+                int(row.get("final_unit_id", 0)),
+            )
+        )
+        for unit_id, row in enumerate(units):
+            row["final_unit_id"] = int(unit_id)
+        return units, events
+
+    def apply_completed_center_tail_pair_boundary_rephase(
+        source_units: Sequence[Mapping[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Move one mature donor prefix to a completed center tail.
+
+        This is a geometry/role rule, not a lineage label rule.  The direct
+        same-direction guard plus a following unit prove that the donor is no
+        longer the live boundary.  Only the unique +2 phase which preserves
+        both legal walks and improves strict endpoints may be published.
+        """
+
+        def candidate_for(
+            indices: Sequence[int],
+            *,
+            expected_direction: str,
+        ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+            candidate = _legal_simple_walk_candidate(
+                {"center_id": -1, "parent_trend_id": -1},
+                [int(value) for value in indices],
+                segment_by_idx,
+                0,
+                len(indices),
+            )
+            if candidate is None:
+                return None
+            if str(candidate.get("direction") or "") != str(expected_direction):
+                return None
+            favorable = _candidate_favorable_move(candidate, segment_by_idx)
+            if favorable <= 1e-10:
+                return None
+            hard_violations = _l0_v2_hard_structure_violations(
+                candidate,
+                segment_by_idx=segment_by_idx,
+            )
+            if hard_violations != []:
+                return None
+            roles = _detect_complete_walk_internal_centers_v2(
+                [segment_by_idx[int(index)] for index in indices]
+            )
+            if not bool(roles.get("valid")):
+                return None
+            return dict(candidate), dict(roles)
+
+        def role_names(payload: Mapping[str, Any]) -> list[str]:
+            return [
+                str(row.get("role") or "")
+                for row in payload.get("segment_roles") or []
+                if isinstance(row, Mapping)
+            ]
+
+        def center_member_dd_gg(center: Mapping[str, Any]) -> list[float] | None:
+            raw = center.get("member_dd_gg")
+            if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+                return None
+            try:
+                return [float(raw[0]), float(raw[1])]
+            except (TypeError, ValueError):
+                return None
+
+        def compact_role_facts(
+            payload: Mapping[str, Any],
+            *,
+            segment_count: int,
+            hard_violations: Sequence[str] | None = None,
+            donated_remainder_count: int | None = None,
+        ) -> dict[str, Any]:
+            centers = [
+                dict(row)
+                for row in payload.get("centers") or []
+                if isinstance(row, Mapping)
+            ]
+            first = centers[0] if centers else {}
+            result = {
+                "valid": bool(payload.get("valid")),
+                "segment_count": int(segment_count),
+                "center_count": int(len(centers)),
+                "core_length": int(len(first.get("core_relative_offsets") or [])),
+                "extension_length": int(
+                    len(first.get("extension_relative_offsets") or [])
+                ),
+                "member_count": int(first.get("member_count") or 0),
+                "member_relative_offsets": [
+                    int(value) for value in first.get("member_relative_offsets") or []
+                ],
+                "member_only_dd_gg": center_member_dd_gg(first),
+                "connector_relative_offsets": [
+                    int(value)
+                    for value in payload.get("connector_relative_offsets") or []
+                ],
+                "terminal_leave_relative_offsets": [
+                    int(value)
+                    for value in payload.get("terminal_leave_relative_offsets") or []
+                ],
+                "protected_structure_violations": [
+                    str(value)
+                    for value in payload.get("protected_structure_violations") or []
+                ],
+                "hard_structure_violations": [
+                    str(value) for value in hard_violations or []
+                ],
+                "role_names": role_names(payload),
+            }
+            if donated_remainder_count is not None:
+                result["donated_remainder_count"] = int(donated_remainder_count)
+            return result
+
+        units = [dict(value) for value in source_units]
+        units.sort(
+            key=lambda row: (
+                int(row.get("start_seg_idx", 0)),
+                int(row.get("end_seg_idx", 0)),
+                int(row.get("final_unit_id", 0)),
+            )
+        )
+        events: list[dict[str, Any]] = []
+        protected_fields = (
+            "pending",
+            "blocked",
+            "projection_blocked",
+            "is_pending",
+            "is_blocked",
+            "created_by_repair_event_id",
+        )
+        position = 0
+        while position + 3 < len(units):
+            left, donor, guard, post_guard = units[position : position + 4]
+            if any(
+                str(row.get("unit_type") or "") != "walk"
+                for row in (left, donor, guard)
+            ):
+                position += 1
+                continue
+            if str(post_guard.get("unit_type") or "") != "walk":
+                position += 1
+                continue
+            if any(
+                int(first.get("end_seg_idx", -1)) + 1
+                != int(second.get("start_seg_idx", -2))
+                for first, second in ((left, donor), (donor, guard))
+            ):
+                position += 1
+                continue
+            if int(guard.get("end_seg_idx", -1)) + 1 != int(
+                post_guard.get("start_seg_idx", -2)
+            ):
+                position += 1
+                continue
+            directions = [
+                str(row.get("direction") or "") for row in (left, donor, guard)
+            ]
+            if directions[0] != directions[2] or directions[0] == directions[1]:
+                position += 1
+                continue
+            if str(post_guard.get("direction") or "") == directions[2]:
+                position += 1
+                continue
+            if any(
+                row.get(field) not in (None, False, "", [], (), {})
+                for row in (left, donor, guard)
+                for field in protected_fields
+            ):
+                position += 1
+                continue
+
+            left_indices = [int(value) for value in left.get("segment_indices") or []]
+            donor_indices = [int(value) for value in donor.get("segment_indices") or []]
+            if len(left_indices) < 5 or len(donor_indices) < 5:
+                position += 1
+                continue
+            if donor_indices[2:] == [] or len(donor_indices[2:]) < 3:
+                position += 1
+                continue
+
+            old_left_result = candidate_for(
+                left_indices,
+                expected_direction=directions[0],
+            )
+            old_donor_result = candidate_for(
+                donor_indices,
+                expected_direction=directions[1],
+            )
+            if old_left_result is None or old_donor_result is None:
+                position += 1
+                continue
+            old_left_candidate, old_left_roles = old_left_result
+            old_donor_candidate, old_donor_roles = old_donor_result
+            old_left_centers = [
+                dict(row)
+                for row in old_left_roles.get("centers") or []
+                if isinstance(row, Mapping)
+            ]
+            old_donor_centers = [
+                dict(row)
+                for row in old_donor_roles.get("centers") or []
+                if isinstance(row, Mapping)
+            ]
+            if len(old_left_centers) != 1 or len(old_donor_centers) != 1:
+                position += 1
+                continue
+            old_left_center = old_left_centers[0]
+            old_donor_center = old_donor_centers[0]
+            if (
+                len(old_left_center.get("core_relative_offsets") or []) != 3
+                or len(old_left_center.get("extension_relative_offsets") or []) != 2
+                or int(old_left_center.get("member_count") or 0) != 5
+                or [
+                    int(value)
+                    for value in old_left_roles.get("connector_relative_offsets") or []
+                ]
+                != [0]
+                or [
+                    int(value)
+                    for value in old_left_roles.get("terminal_leave_relative_offsets") or []
+                ]
+                != [len(left_indices) - 1]
+                or list(old_left_roles.get("protected_structure_violations") or [])
+            ):
+                position += 1
+                continue
+            if (
+                int(old_donor_center.get("member_count") or 0) != 3
+                or old_donor_center.get("extension_relative_offsets")
+                or len(old_donor_roles.get("terminal_leave_relative_offsets") or []) != 1
+            ):
+                position += 1
+                continue
+
+            plus_left_indices = [*left_indices, *donor_indices[:2]]
+            plus_donor_indices = donor_indices[2:]
+            plus_left_result = candidate_for(
+                plus_left_indices,
+                expected_direction=directions[0],
+            )
+            plus_donor_result = candidate_for(
+                plus_donor_indices,
+                expected_direction=directions[1],
+            )
+            if plus_left_result is None or plus_donor_result is None:
+                position += 1
+                continue
+            plus_left_candidate, plus_left_roles = plus_left_result
+            plus_donor_candidate, plus_donor_roles = plus_donor_result
+            plus_left_centers = [
+                dict(row)
+                for row in plus_left_roles.get("centers") or []
+                if isinstance(row, Mapping)
+            ]
+            if len(plus_left_centers) != 1:
+                position += 1
+                continue
+            if role_names(plus_left_roles) != [
+                *role_names(old_left_roles),
+                "leave",
+                "leave",
+            ]:
+                position += 1
+                continue
+            if (
+                plus_left_centers[0].get("member_relative_offsets")
+                != old_left_center.get("member_relative_offsets")
+                or center_member_dd_gg(plus_left_centers[0])
+                != center_member_dd_gg(old_left_center)
+            ):
+                position += 1
+                continue
+
+            old_scores = [
+                int(old_left_candidate.get("strict_endpoint_extreme_score") or 0),
+                int(old_donor_candidate.get("strict_endpoint_extreme_score") or 0),
+            ]
+            plus_scores = [
+                int(plus_left_candidate.get("strict_endpoint_extreme_score") or 0),
+                int(plus_donor_candidate.get("strict_endpoint_extreme_score") or 0),
+            ]
+            if old_scores != [2, 1] or plus_scores != [2, 2]:
+                position += 1
+                continue
+            old_favorable = sum(
+                _candidate_favorable_move(value, segment_by_idx)
+                for value in (old_left_candidate, old_donor_candidate)
+            )
+            plus_favorable = sum(
+                _candidate_favorable_move(value, segment_by_idx)
+                for value in (plus_left_candidate, plus_donor_candidate)
+            )
+            if plus_favorable <= old_favorable + 1e-10:
+                position += 1
+                continue
+
+            minus_is_competing = False
+            if len(left_indices) >= 5:
+                minus_left_indices = left_indices[:-2]
+                minus_donor_indices = [*left_indices[-2:], *donor_indices]
+                minus_left_result = candidate_for(
+                    minus_left_indices,
+                    expected_direction=directions[0],
+                )
+                minus_donor_result = candidate_for(
+                    minus_donor_indices,
+                    expected_direction=directions[1],
+                )
+                if minus_left_result is not None and minus_donor_result is not None:
+                    minus_scores = [
+                        int(
+                            minus_left_result[0].get(
+                                "strict_endpoint_extreme_score"
+                            )
+                            or 0
+                        ),
+                        int(
+                            minus_donor_result[0].get(
+                                "strict_endpoint_extreme_score"
+                            )
+                            or 0
+                        ),
+                    ]
+                    minus_favorable = sum(
+                        _candidate_favorable_move(result[0], segment_by_idx)
+                        for result in (minus_left_result, minus_donor_result)
+                    )
+                    minus_is_competing = bool(
+                        sum(minus_scores) > sum(old_scores)
+                        and minus_favorable > old_favorable + 1e-10
+                    )
+            if minus_is_competing:
+                position += 1
+                continue
+
+            event_range = [left_indices[0], donor_indices[-1]]
+            source_ranges = [
+                [left_indices[0], left_indices[-1]],
+                [donor_indices[0], donor_indices[-1]],
+            ]
+            replacement_ranges = [
+                [plus_left_indices[0], plus_left_indices[-1]],
+                [plus_donor_indices[0], plus_donor_indices[-1]],
+            ]
+            event_id = (
+                f"completed-center-tail-pair-boundary-rephase-"
+                f"{event_range[0]}-{event_range[1]}"
+            )
+
+            def rebuilt_unit(
+                candidate: Mapping[str, Any],
+                indices: Sequence[int],
+                *,
+                block_position: int,
+            ) -> dict[str, Any]:
+                owner_ids: list[int] = []
+                for source_row in (left, donor):
+                    source_set = {
+                        int(value) for value in source_row.get("segment_indices") or []
+                    }
+                    if not source_set.intersection(indices):
+                        continue
+                    for raw_owner in source_row.get("source_stage1_trend_ids") or []:
+                        owner = int(raw_owner)
+                        if owner not in owner_ids:
+                            owner_ids.append(owner)
+                row = _block_to_final_unit(
+                    unit_id=0,
+                    label=f"CCTR{indices[0]}-{indices[-1]}",
+                    source_layer="completed_center_tail_pair_boundary_rephase",
+                    source_stage1_trend_ids=owner_ids,
+                    block=candidate,
+                    segment_by_idx=segment_by_idx,
+                    frozen=True,
+                )
+                row.update(
+                    {
+                        "created_by_repair_event_id": event_id,
+                        "completed_center_tail_pair_block_position": int(
+                            block_position
+                        ),
+                        "frozen_created_here": True,
+                    }
+                )
+                return row
+
+            replacements = [
+                rebuilt_unit(
+                    plus_left_candidate,
+                    plus_left_indices,
+                    block_position=0,
+                ),
+                rebuilt_unit(
+                    plus_donor_candidate,
+                    plus_donor_indices,
+                    block_position=1,
+                ),
+            ]
+            old_left_facts = compact_role_facts(
+                old_left_roles,
+                segment_count=len(left_indices),
+                hard_violations=[],
+            )
+            old_donor_facts = compact_role_facts(
+                old_donor_roles,
+                segment_count=len(donor_indices),
+                hard_violations=[],
+                donated_remainder_count=len(plus_donor_indices),
+            )
+            new_left_facts = compact_role_facts(
+                plus_left_roles,
+                segment_count=len(plus_left_indices),
+                hard_violations=[],
+            )
+            new_donor_facts = compact_role_facts(
+                plus_donor_roles,
+                segment_count=len(plus_donor_indices),
+                hard_violations=[],
+            )
+            event = {
+                "repair_event_id": event_id,
+                "repair_type": "completed_center_tail_pair_boundary_rephase",
+                "event_source_type": "completed_center_tail_pair_boundary_rephase",
+                "event_range": list(event_range),
+                "source_range": list(event_range),
+                "source_ranges": source_ranges,
+                "replacement_ranges": replacement_ranges,
+                "deleted_cut_indices": [source_ranges[0][1]],
+                "added_cut_indices": [replacement_ranges[0][1]],
+                "boundary_shift": 2,
+                "guard_start_seg_idx": int(guard["start_seg_idx"]),
+                "guard_direction": directions[2],
+                "observation_horizon": int(max(segment_by_idx)),
+                "observation_horizon_seg_idx": int(max(segment_by_idx)),
+                "outside_event_cuts_unchanged": True,
+                "source_units_snapshot": [dict(left), dict(donor)],
+                "selected_blocks_pre_freeze": [dict(row) for row in replacements],
+                "frozen_created_here": True,
+                "quality_facts": {
+                    "old_strict_endpoint_extreme_scores": old_scores,
+                    "new_strict_endpoint_extreme_scores": plus_scores,
+                    "old_favorable_move_total": float(old_favorable),
+                    "new_favorable_move_total": float(plus_favorable),
+                    "old_walk_count": 2,
+                    "new_walk_count": 2,
+                    "minus_two_competing_strict_improvement": False,
+                },
+                "v2_structure_facts": {
+                    "old_left": old_left_facts,
+                    "old_donor": old_donor_facts,
+                    "new_left": new_left_facts,
+                    "new_donor": new_donor_facts,
+                },
+                "terminal_bsp": {
+                    "diagnostic_only": True,
+                    "meaning": "third_bsp_ends_center_not_movement",
+                },
+            }
+            units[position : position + 2] = replacements
+            events.append(event)
+            position += 2
+
+        for unit_id, row in enumerate(units):
+            row["final_unit_id"] = int(unit_id)
+        return units, events
+
     covered_indices = {
         int(idx)
         for unit in final_units
@@ -6872,10 +11968,29 @@ def _build_l0_same_level_final_units(stage5_payload: Mapping[str, Any]) -> dict[
     if gap_start is not None and previous_idx is not None:
         flush_gap(previous_idx)
 
+    final_units, upgrade_a_tail_events = apply_upgrade_a_tail_role_rephase(final_units)
     final_units, final_assembly_repairs = _run_l0_same_level_final_assembly(
         final_units,
         segment_by_idx=segment_by_idx,
+        allow_l1_endpoint_exceptions=(
+            str(stage5_payload.get("base_level") or "L0").upper() == "L1"
+        ),
     )
+    (
+        final_units,
+        upgrade_a_terminal_parent_suffix_events,
+    ) = apply_upgrade_a_terminal_parent_suffix_retract(final_units)
+    (
+        final_units,
+        completed_center_tail_pair_events,
+    ) = apply_completed_center_tail_pair_boundary_rephase(final_units)
+    final_assembly_repairs = [
+        *red_role_cut_retract_events,
+        *upgrade_a_tail_events,
+        *final_assembly_repairs,
+        *upgrade_a_terminal_parent_suffix_events,
+        *completed_center_tail_pair_events,
+    ]
     final_units.sort(key=lambda row: (int(row["start_seg_idx"]), int(row["end_seg_idx"]), int(row["final_unit_id"])))
     for unit_id, unit in enumerate(final_units):
         unit["final_unit_id"] = int(unit_id)
@@ -6896,15 +12011,18 @@ def _build_l0_same_level_final_units(stage5_payload: Mapping[str, Any]) -> dict[
             "parent_boundaries": "hard_frozen",
             "source_child_boundaries": "traceable_recomposable_within_parent",
             "ordered_rules": [
+                "upgrade_a_audit_tail_plus_same_parent_residual_plus_confirmed_right_guard_role_rephase",
                 "isolate_physical_prefix_suffix_nonwalk_residual_before_generic_repair_and_reattach_by_provenance",
                 "absorb_short_uncovered_gap_if_result_is_legal_simple_walk",
                 "merge_adjacent_same_direction_residual_if_result_is_legal_simple_walk",
                 "one_segment_residual_repartition_via_shared_solver",
-                "terminal_long_walk_extreme_repartition_via_shared_solver",
+                "terminal_long_walk_extreme_repartition_via_shared_solver_v2_hard_clean_with_all_walk_cardinality_bound",
                 "forward_one_group_terminal_exception_via_shared_solver",
                 "short_gap_repartition_within_one_adjacent_frozen_stage1_parent_via_shared_solver",
                 "internal_nonwalk_unit_self_repartition_via_shared_solver",
                 "mark_unresolved_input_prefix_suffix_boundary_pending_without_l1",
+                "upgrade_a_same_parent_terminal_red_suffix_retract_after_final_assembly",
+                "completed_center_tail_pair_boundary_rephase_after_terminal_suffix_retract",
             ],
             "shared_solver_profiles": [
                 "one_segment_residual_repartition",
@@ -7860,6 +12978,10 @@ def _legal_simple_walk_candidate(
         abs(_seg_low(block_segments[0]) - block_low) <= 1e-10
         and abs(_seg_high(block_segments[0]) - block_high) <= 1e-10
     )
+    last_segment_spans_full_range = bool(
+        abs(_seg_low(block_segments[-1]) - block_low) <= 1e-10
+        and abs(_seg_high(block_segments[-1]) - block_high) <= 1e-10
+    )
     return {
         "candidate_id": -1,
         "center_id": int(center["center_id"]),
@@ -7882,9 +13004,11 @@ def _legal_simple_walk_candidate(
         "strict_start_endpoint_is_extreme": bool(strict_start_extreme),
         "strict_end_endpoint_is_extreme": bool(strict_end_extreme),
         "start_is_expected_strict_extreme": bool(strict_start_extreme),
+        "end_is_expected_strict_extreme": bool(strict_end_extreme),
         "strict_endpoint_extreme_score": int(strict_endpoint_extreme_score),
         "strict_endpoint_extreme_level": str(strict_endpoint_extreme_level),
         "first_segment_spans_full_range": bool(first_segment_spans_full_range),
+        "last_segment_spans_full_range": bool(last_segment_spans_full_range),
         "rule": "odd_length_first_last_same_direction_and_contains_at_least_one_three_segment_overlap_pivot",
     }
 

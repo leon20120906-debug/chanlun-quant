@@ -118,7 +118,8 @@ string BuildRenderStateFingerprint(
       + IntegerToString(lineWidth) + "|"
       + IntegerToString((int)lineStyle) + "|"
       + IntegerToString((int)IncompleteLineStyle) + "|"
-      + IntegerToString(IncompleteLineWidth);
+      + IntegerToString(IncompleteLineWidth) + "|"
+      + "pending_preview_v1";
 }
 
 bool TryReadSlotMeta(string metaName, string &fingerprint, string &revision, int &objectCount)
@@ -722,6 +723,9 @@ bool DrawSegmentsFromJsonSlot(
    string cachedRevision = "";
    int cachedObjectCount = 0;
    bool hasMeta = TryReadSlotMeta(metaName, cachedFingerprint, cachedRevision, cachedObjectCount);
+   datetime now = TimeLocal();
+   bool reconcileDue = FullReconcileSeconds > 0 &&
+      (lastFullReconcile == 0 || now - lastFullReconcile >= FullReconcileSeconds);
    string probeRevision = "";
    int probeExpectedCount = 0;
    string revisionProbe = "";
@@ -732,7 +736,8 @@ bool DrawSegmentsFromJsonSlot(
       string knownRevision = lastRevision;
       if(knownRevision == "" && hasMeta && cachedFingerprint == renderFingerprint)
          knownRevision = cachedRevision;
-      if(probeRevision != "" && probeRevision == knownRevision)
+      if(!reconcileDue && hasMeta && cachedFingerprint == renderFingerprint &&
+         probeRevision != "" && probeRevision == knownRevision)
       {
          if(TrustCachedObjectsOnSwitch || SlotObjectsExist(actualPrefix, cachedObjectCount))
          {
@@ -743,24 +748,9 @@ bool DrawSegmentsFromJsonSlot(
    }
 
    string json = "";
-   bool slotHasObjects = (ObjectFind(0, actualPrefix + "0") >= 0);
-   // MT5 can delete indicator-owned meta labels during a timeframe switch
-   // while preserving the trend-line objects. Existing lines are sufficient
-   // to use the tail path; requiring meta/lastRevision caused a full JSON scan
-   // and multi-second chart freeze on every period change.
-   bool useTailRead = slotHasObjects && probeRevision != "" && probeExpectedCount > 0;
-   if(useTailRead)
-   {
-      // FileSeek + FileReadString is unreliable for UTF-8 JSON on some MT5
-      // builds. Read once, then parse only the small suffix; this still avoids
-      // the expensive full segment-array scan and thousands of object checks.
-      if(!ReadJsonFileText(fileName, json))
-         return false;
-      int tailChars = MathMin(16384, MathMax(4096, QuickTailReadBytes));
-      if(StringLen(json) > tailChars)
-         json = StringSubstr(json, StringLen(json) - tailChars);
-   }
-   else if(!ReadJsonFileText(fileName, json))
+   // Changed or unverified revisions must reconcile the complete array:
+   // V30 source closure can revise historical rows far outside a fixed tail.
+   if(!ReadJsonFileText(fileName, json))
    {
       PrintFormat("[%s] 无法打开 JSON 文件: %s (请放在 MQL5/Files/)", slotName, fileName);
       return false;
@@ -773,10 +763,10 @@ bool DrawSegmentsFromJsonSlot(
       return false;
    }
 
-   string revision = useTailRead ? probeRevision : GetJsonValue(json, "revision");
+   string revision = GetJsonValue(json, "revision");
    if(revision != "")
    {
-      if(hasMeta && cachedFingerprint == renderFingerprint && cachedRevision == revision)
+      if(!reconcileDue && hasMeta && cachedFingerprint == renderFingerprint && cachedRevision == revision)
       {
          if(TrustCachedObjectsOnSwitch || SlotObjectsExist(actualPrefix, cachedObjectCount))
          {
@@ -787,7 +777,6 @@ bool DrawSegmentsFromJsonSlot(
    }
 
    string inner = json;
-   if(!useTailRead)
    {
       int segPos = FindSegmentArrayPosition(json);
       if(segPos < 0)
@@ -805,23 +794,20 @@ bool DrawSegmentsFromJsonSlot(
       inner = StringSubstr(json, bpos + 1, epos - bpos - 1);
    }
 
-   datetime now = TimeLocal();
-   bool fullReconcile = !slotHasObjects;
-   if(lastFullReconcile == 0)
-      lastFullReconcile = now;
-   if(!fullReconcile && FullReconcileSeconds > 0 && now - lastFullReconcile >= FullReconcileSeconds)
-      fullReconcile = true;
+   string previewInner = ExtractJsonArrayByKey(json, "preview_segments");
+   if(StringLen(Trim(previewInner)) > 0)
+   {
+      if(StringLen(Trim(inner)) > 0)
+         inner += ",";
+      inner += previewInner;
+   }
 
-   int expectedCount = useTailRead ? probeExpectedCount : (int)StringToInteger(GetJsonValue(json, "segment_count"));
-   int quickStartIndex = 0;
-   if(useTailRead)
-      quickStartIndex = MathMax(0, expectedCount - CountCompleteJsonObjects(inner));
-   else if(!fullReconcile && expectedCount > 0)
-      quickStartIndex = MathMax(0, expectedCount - MathMax(1, QuickTailSegmentCount));
+   int expectedCount = (int)StringToInteger(GetJsonValue(json, "segment_count"))
+      + (int)StringToInteger(GetJsonValue(json, "preview_segment_count"));
 
    // ---- 增量更新：按索引对比，只改变化的部分 ----
    int p = 0;
-   int created = useTailRead ? quickStartIndex : 0;
+   int created = 0;
    int newObjects = 0;
    int updated = 0;
    int skipped = 0;
@@ -837,12 +823,6 @@ bool DrawSegmentsFromJsonSlot(
       string obj = StringSubstr(inner, ostart + 1, oend - ostart - 1);
       p = oend + 1;
 
-      if(created < quickStartIndex)
-      {
-         created++;
-         continue;
-      }
-
       string t1s = GetJsonValue(obj, "t1");
       string p1s = GetJsonValue(obj, "p1");
       string t2s = GetJsonValue(obj, "t2");
@@ -853,14 +833,15 @@ bool DrawSegmentsFromJsonSlot(
       if(dt1 == 0 || dt2 == 0)
       {
          PrintFormat("[%s] 跳过：时间解析失败 t1='%s' t2='%s' (文件=%s)", slotName, t1s, t2s, fileName);
-         continue;
+         return false;
       }
 
       double p1 = (p1s == "" ? 0.0 : StringToDouble(p1s));
       double p2 = (p2s == "" ? 0.0 : StringToDouble(p2s));
       bool isSure = JsonBoolValue(obj, "is_sure", true);
-      ENUM_LINE_STYLE resolvedLineStyle = isSure ? lineStyle : IncompleteLineStyle;
-      int resolvedLineWidth = isSure ? lineWidth : MathMax(1, IncompleteLineWidth);
+      bool displayOnly = JsonBoolValue(obj, "display_only", false);
+      ENUM_LINE_STYLE resolvedLineStyle = displayOnly ? STYLE_DASH : (isSure ? lineStyle : IncompleteLineStyle);
+      int resolvedLineWidth = displayOnly ? 1 : (isSure ? lineWidth : MathMax(1, IncompleteLineWidth));
 
       string objName = actualPrefix + IntegerToString(created);
       int exists = ObjectFind(0, objName);
@@ -921,6 +902,12 @@ bool DrawSegmentsFromJsonSlot(
       created++;
    }
 
+   if(created != expectedCount)
+   {
+      PrintFormat("[%s] segment_count mismatch: expected=%d parsed=%d", slotName, expectedCount, created);
+      return false;
+   }
+
    // 删除多余对象（JSON中已不存在的段）
    int deleted = 0;
    for(int i = created; ; i++)
@@ -934,15 +921,12 @@ bool DrawSegmentsFromJsonSlot(
 
    if(revision != "")
       lastRevision = revision;
-   if(fullReconcile)
-      lastFullReconcile = now;
+   lastFullReconcile = now;
 
    WriteSlotMeta(metaName, renderFingerprint, revision, created);
 
    PrintFormat("[%s] 绘制完成（总数=%d 新建=%d 更新=%d 跳过=%d 删除=%d 文件=%s）",
                slotName, created, newObjects, updated, skipped, deleted, fileName);
-   if(useTailRead)
-      PrintFormat("[%s] tail fast path bytes=%d objects=%d", slotName, StringLen(inner), CountCompleteJsonObjects(inner));
    return newObjects > 0 || updated > 0 || deleted > 0;
 }
 

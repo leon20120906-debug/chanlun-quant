@@ -54,6 +54,15 @@ from a_share_scanner.production_runtime import (  # noqa: E402
     validate_artifacts,
 )
 from a_share_scanner.report import REPORT_FIELDS, _flat_candidate  # noqa: E402
+from a_share_scanner.run_revision import (  # noqa: E402
+    EXPECTED_ENDPOINT_POLICY,
+    EXPECTED_INCREMENTAL_SCOPE,
+    EXPECTED_RULESET,
+    RunRevisionMismatch,
+    capture_run_revision,
+    load_run_revision_evidence,
+    validate_current_run_revision,
+)
 from a_share_scanner.telegram_delivery import (  # noqa: E402
     DeliveryState,
     DeliveryUncertain,
@@ -111,6 +120,115 @@ _DEFAULT_DISABLED_CAUSAL_COVERAGE = {
     "current_second_class_publishable": False,
     "causal_online_outbox_count": 0,
 }
+
+
+def _lock_v43_environment() -> None:
+    """Pin every supervised stock run to the formal V43 execution profile."""
+    os.environ["CHAN_L0_RULESET"] = EXPECTED_RULESET
+    os.environ["CHAN_L0_ENDPOINT_POLICY"] = EXPECTED_ENDPOINT_POLICY
+    os.environ["CHAN_INCREMENTAL_SCOPE"] = EXPECTED_INCREMENTAL_SCOPE
+
+
+def _capture_supervisor_run_revision(
+    *,
+    config_path: str | Path,
+    run_dir: Path,
+    preflight: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Persist the revision that the child and parent must both prove."""
+    _lock_v43_environment()
+    evidence = capture_run_revision(config_path=config_path)
+    evidence_path = (run_dir / "run_revision.json").resolve()
+    _atomic_json(evidence_path, evidence)
+    record = {
+        "path": str(evidence_path),
+        "sha256": sha256_file(evidence_path),
+        "run_revision_id": str(evidence.get("run_revision_id") or ""),
+        "rule_version": str(evidence.get("rule_version") or ""),
+        "ruleset": str(evidence.get("ruleset") or ""),
+        "endpoint_policy": str(evidence.get("endpoint_policy") or ""),
+        "incremental_scope": str(evidence.get("incremental_scope") or ""),
+    }
+    preflight["run_revision"] = dict(record)
+    return evidence, record
+
+
+def _validate_child_run_revision(
+    child: Mapping[str, Any], expected: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Require the child manifest to return the full captured revision proof."""
+    actual = child.get("run_revision")
+    if not isinstance(actual, Mapping):
+        raise RunRevisionMismatch("child run revision evidence is missing")
+    identity_fields = (
+        "schema_version",
+        "expected_rule_version",
+        "rule_version",
+        "ruleset",
+        "endpoint_policy",
+        "incremental_scope",
+        "rule_source_revision",
+        "algorithm_revision",
+        "l0_signal_revision",
+        "bsp_rules_revision",
+        "config",
+        "source_files",
+        "run_revision_id",
+    )
+    changed = [field for field in identity_fields if actual.get(field) != expected.get(field)]
+    if changed:
+        raise RunRevisionMismatch(
+            "child run revision evidence mismatch: " + ",".join(changed)
+        )
+    validation = actual.get("worker_validation")
+    if not isinstance(validation, Mapping):
+        raise RunRevisionMismatch("child worker revision validation is missing")
+    try:
+        checked = int(validation.get("checked_successful_workers") or 0)
+        mismatch_count = int(validation.get("mismatch_count") or 0)
+    except (TypeError, ValueError) as exc:
+        raise RunRevisionMismatch("child worker revision validation is invalid") from exc
+    expected_worker = {
+        "rule_version": str(expected.get("rule_version") or ""),
+        "algorithm_revision": str(expected.get("algorithm_revision") or ""),
+        "l0_signal_revision": str(expected.get("l0_signal_revision") or ""),
+        "run_revision_id": str(expected.get("run_revision_id") or ""),
+    }
+    worker_matches = all(
+        str(validation.get(key) or "") == value
+        for key, value in expected_worker.items()
+    )
+    if (
+        validation.get("passed") is not True
+        or checked <= 0
+        or mismatch_count != 0
+        or not worker_matches
+    ):
+        raise RunRevisionMismatch("child worker revision validation did not pass")
+    return dict(validation)
+
+
+def _validate_parent_run_revision(
+    record: Mapping[str, Any],
+    expected: Mapping[str, Any],
+    *,
+    config_path: str | Path,
+) -> dict[str, Any]:
+    """Re-read the bound sidecar and reject evidence or live-source drift."""
+    evidence_path = Path(str(record.get("path") or "")).resolve()
+    if not evidence_path.is_file():
+        raise RunRevisionMismatch("parent run revision evidence is missing")
+    if str(record.get("sha256") or "") != sha256_file(evidence_path):
+        raise RunRevisionMismatch("parent run revision evidence SHA mismatch")
+    loaded = load_run_revision_evidence(evidence_path)
+    if loaded != dict(expected):
+        raise RunRevisionMismatch("parent run revision evidence body mismatch")
+    if str(record.get("run_revision_id") or "") != str(
+        expected.get("run_revision_id") or ""
+    ):
+        raise RunRevisionMismatch("parent run revision record identity mismatch")
+    validate_current_run_revision(loaded, config_path=config_path)
+    return loaded
 
 
 def _nonempty_ledger_fields(value: Any, path_text: str = "") -> list[str]:
@@ -1786,10 +1904,6 @@ def _apply_local_overlay(args: argparse.Namespace) -> None:
             raise RuntimeError(
                 "scoped_delivery_validation disallows test or bootstrap mode"
             )
-        if args.no_send:
-            raise RuntimeError(
-                "scoped_delivery_validation requires supervisor Telegram delivery"
-            )
         if not args.telegram_enabled:
             raise RuntimeError(
                 "scoped_delivery_validation requires telegram.enabled=true"
@@ -1941,12 +2055,9 @@ def _validate_reports(child: Mapping[str, Any], *, run_dir: Path, trade_date: st
         raise ArtifactValidationError("candidate report schema mismatch")
     if str(candidates.get("trade_date") or "") != str(trade_date):
         raise ArtifactValidationError("candidate report trade_date mismatch")
-    canonical_candidates = candidates.get("candidates")
-    if not isinstance(canonical_candidates, list):
-        raise ArtifactValidationError("candidate report candidates must be a list")
-    if any(not isinstance(item, Mapping) for item in canonical_candidates):
-        raise ArtifactValidationError("candidate report candidates must contain objects")
-    _validate_publish_candidate_lanes(canonical_candidates)
+    canonical_candidates, canonical_sell_signals = _validated_report_candidate_lanes(
+        candidates
+    )
     # ``daily_candidates.json`` is the sole candidate authority.  The CSV and
     # HTML files are accepted only when their complete fixed projections match
     # this list, including row count and order.
@@ -1956,7 +2067,11 @@ def _validate_reports(child: Mapping[str, Any], *, run_dir: Path, trade_date: st
         html_text = resolved["html"].read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         raise ArtifactValidationError("canonical HTML candidate report cannot be read") from exc
-    if not _html_matches_canonical_candidates(html_text, canonical_candidates):
+    if not _html_matches_canonical_candidates(
+        html_text,
+        canonical_candidates,
+        sell_signals=canonical_sell_signals,
+    ):
         raise ArtifactValidationError("canonical HTML candidate projection mismatch")
     summary_meta = summary.get("meta") if isinstance(summary, Mapping) else None
     if isinstance(summary_meta, Mapping) and str(summary_meta.get("trade_date") or trade_date) != str(trade_date):
@@ -2106,7 +2221,29 @@ def _html_candidate_projection(candidate: Mapping[str, Any]) -> list[str]:
     ]
 
 
-def _html_matches_canonical_candidates(html_text: str, candidates: Any) -> bool:
+def _html_sell_projection(signal: Mapping[str, Any]) -> list[str]:
+    """Return the exact sell-summary row emitted by ``report.py``."""
+    row = _flat_candidate(signal)
+    return [
+        str(row.get("symbol", "")),
+        str(row.get("name", "")),
+        str(row.get("bsp_code", "")),
+        str(row.get("signal_time") or row.get("confirmation_time")),
+        str(row.get("signal_price", "")),
+        str(row.get("fractal_confirmation_time", "")),
+        str(row.get("event_time", "")),
+        str(row.get("event_price", "")),
+        str(row.get("current_price", "")),
+        str(row.get("invalidation_price", "")),
+    ]
+
+
+def _html_matches_canonical_candidates(
+    html_text: str,
+    candidates: Any,
+    *,
+    sell_signals: Any = None,
+) -> bool:
     """Compare rendered candidate rows to canonical JSON rows.
 
     Empty/malformed presentation markup is tolerated only when the canonical
@@ -2116,7 +2253,16 @@ def _html_matches_canonical_candidates(html_text: str, candidates: Any) -> bool:
     """
     if not isinstance(candidates, list) or any(not isinstance(item, Mapping) for item in candidates):
         return False
+    if sell_signals is None:
+        sell_signals = []
+    if not isinstance(sell_signals, list) or any(
+        not isinstance(item, Mapping) for item in sell_signals
+    ):
+        return False
     expected = [_html_candidate_projection(dict(item)) for item in candidates]
+    expected_sell_rows = [
+        _html_sell_projection(dict(item)) for item in sell_signals
+    ]
     parser = _CandidateTableParser()
     try:
         parser.feed(str(html_text))
@@ -2124,9 +2270,59 @@ def _html_matches_canonical_candidates(html_text: str, candidates: Any) -> bool:
         parser.finish()
     except Exception:
         return False
-    if parser.invalid or len(parser.tables) != 1:
+    if parser.invalid or len(parser.tables) not in {1, 2}:
         return False
-    table = parser.tables[0]
+    if expected_sell_rows and len(parser.tables) != 2:
+        return False
+    if len(parser.tables) == 2:
+        sell_table, table = parser.tables
+        sell_headers = [
+            "代码", "名称", "卖点", "首次发出", "信号价",
+            "顶分型确认", "极值时间", "极值价格", "现价", "失效价",
+        ]
+        sell_header_rows = sell_table.get("header_rows") or []
+        sell_data_rows = sell_table.get("data_rows") or []
+        if len(sell_header_rows) != 1:
+            return False
+        sell_header_cells = sell_header_rows[0].get("cells") or []
+        if (
+            len(sell_header_cells) != 10
+            or [parser._text(cell) for cell in sell_header_cells] != sell_headers
+            or any(cell.get("tag") != "th" or cell.get("attrs") for cell in sell_header_cells)
+        ):
+            return False
+        if expected_sell_rows:
+            if len(sell_data_rows) != len(expected_sell_rows):
+                return False
+            actual_sell_rows: list[list[str]] = []
+            for sell_row in sell_data_rows:
+                sell_cells = sell_row.get("cells") or []
+                if (
+                    len(sell_cells) != 10
+                    or any(
+                        cell.get("tag") != "td" or cell.get("attrs")
+                        for cell in sell_cells
+                    )
+                ):
+                    return False
+                actual_sell_rows.append(
+                    [parser._text(cell) for cell in sell_cells]
+                )
+            if actual_sell_rows != expected_sell_rows:
+                return False
+        else:
+            if len(sell_data_rows) != 1:
+                return False
+            sell_cells = sell_data_rows[0].get("cells") or []
+            if (
+                len(sell_cells) != 1
+                or sell_cells[0].get("tag") != "td"
+                or dict(sell_cells[0].get("attrs") or {}) != {"colspan": "10"}
+                or parser._text(sell_cells[0]) != "本次没有符合条件的卖点。"
+            ):
+                return False
+    else:
+        table = parser.tables[0]
     expected_headers = [
         "排名", "代码", "名称", "方向", "买卖点", "候选状态",
         "分析通道", "分析状态", "就绪状态", "首次观察交易日", "事件时间", "事件价", "失效价",
@@ -2235,6 +2431,25 @@ def _validate_publish_candidate_lanes(candidates: Any) -> None:
             raise ArtifactValidationError(
                 f"candidate row {index} {code} lacks explicit approved historical_morphology lane (2B/2S contract)"
             )
+
+
+def _validated_report_candidate_lanes(
+    report: Mapping[str, Any],
+) -> tuple[list[Any], list[Any]]:
+    """Validate the two canonical candidate lanes stored in the report JSON."""
+    candidates = report.get("candidates")
+    if not isinstance(candidates, list):
+        raise ArtifactValidationError("candidate report candidates must be a list")
+    if any(not isinstance(item, Mapping) for item in candidates):
+        raise ArtifactValidationError("candidate report candidates must contain objects")
+    sell_signals = report["sell_signals"] if "sell_signals" in report else []
+    if not isinstance(sell_signals, list):
+        raise ArtifactValidationError("candidate report sell_signals must be a list")
+    if any(not isinstance(item, Mapping) for item in sell_signals):
+        raise ArtifactValidationError("candidate report sell_signals must contain objects")
+    _validate_publish_candidate_lanes(candidates)
+    _validate_publish_candidate_lanes(sell_signals)
+    return candidates, sell_signals
 
 
 def _lane_is_current(value: Any) -> bool:
@@ -2362,8 +2577,17 @@ def _validate_disabled_causal_reports(
         html_text = html_path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         raise ArtifactValidationError("html report cannot be read") from exc
-    canonical_candidates = parsed["json"].get("candidates") if isinstance(parsed["json"], Mapping) else []
-    if not _html_matches_canonical_candidates(html_text, canonical_candidates):
+    canonical_report = parsed["json"]
+    if not isinstance(canonical_report, Mapping):
+        raise ArtifactValidationError("candidate report JSON root must be an object")
+    canonical_candidates, canonical_sell_signals = _validated_report_candidate_lanes(
+        canonical_report
+    )
+    if not _html_matches_canonical_candidates(
+        html_text,
+        canonical_candidates,
+        sell_signals=canonical_sell_signals,
+    ):
         findings.append("html")
     # A result can expose current events while candidate selection is empty;
     # that is still a causal claim and must fail closed.
@@ -3379,6 +3603,7 @@ def _terminal_manifest(
 
 
 def run_supervised(args: argparse.Namespace) -> int:
+    _lock_v43_environment()
     try:
         _apply_local_overlay(args)
     except ProcessTerminationUnconfirmed as exc:
@@ -3596,6 +3821,7 @@ def run_supervised(args: argparse.Namespace) -> int:
 
 
 def _run_open_day(args: argparse.Namespace, *, trade_date: str, date_root: Path) -> int:
+    _lock_v43_environment()
     run_id = _run_id(trade_date)
     run_dir = date_root / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -3613,6 +3839,11 @@ def _run_open_day(args: argparse.Namespace, *, trade_date: str, date_root: Path)
                 "sha256": sha256_file(cache_preflight_path),
             }
             preflight["cache_preflight"] = dict(cache_preflight_record)
+            run_revision, run_revision_record = _capture_supervisor_run_revision(
+                config_path=args.config,
+                run_dir=run_dir,
+                preflight=preflight,
+            )
         except Exception as exc:
             # The cache-only preflight may fail before its normal success
             # writer (for example while opening the universe CSV).  Persist a
@@ -3660,6 +3891,7 @@ def _run_open_day(args: argparse.Namespace, *, trade_date: str, date_root: Path)
             calendar_status="OPEN",
             preflight=preflight,
             cache_preflight=dict(preflight.get("cache_preflight") or {}),
+            run_revision=dict(run_revision_record),
             runtime_dir=str(run_dir),
             started_at=iso_now(),
             **(
@@ -3689,6 +3921,7 @@ def _run_open_day(args: argparse.Namespace, *, trade_date: str, date_root: Path)
             "--expected-stock-count", str(int(scan_expected_stock_count or 0)),
             "--strict-production-gate",
             "--output-dir", str((args.output_root / trade_date / run_id).resolve()),
+            "--run-revision-evidence", str(run_revision_record["path"]),
             "--no-send",
         ]
         if getattr(args, "scoped_delivery_validation", False):
@@ -3719,6 +3952,21 @@ def _run_open_day(args: argparse.Namespace, *, trade_date: str, date_root: Path)
             child_argv += ["--offset", str(int(args.offset))]
         if args.no_refresh:
             child_argv += ["--no-refresh"]
+        try:
+            _validate_parent_run_revision(
+                run_revision_record,
+                run_revision,
+                config_path=args.config,
+            )
+        except RunRevisionMismatch as exc:
+            manifest.finalize(
+                ok=False,
+                status="FAILED",
+                reason="run_revision_gate_failed",
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            return 2
         try:
             with stdout_path.open("w", encoding="utf-8") as stdout, stderr_path.open("w", encoding="utf-8") as stderr:
                 last_heartbeat = [0.0]
@@ -3822,6 +4070,29 @@ def _run_open_day(args: argparse.Namespace, *, trade_date: str, date_root: Path)
         if child_schema not in {"a_share_production_run_manifest_v3", "a_share_daily_run_manifest_v2"}:
             manifest.finalize(ok=False, status="FAILED", reason="child_manifest_schema_unsupported", child_exit_code=code)
             return 1
+        try:
+            _validate_parent_run_revision(
+                run_revision_record,
+                run_revision,
+                config_path=args.config,
+            )
+            worker_revision_validation = _validate_child_run_revision(child, run_revision)
+        except RunRevisionMismatch as exc:
+            manifest.finalize(
+                ok=False,
+                status="FAILED",
+                reason="run_revision_gate_failed",
+                error_type=type(exc).__name__,
+                error=str(exc),
+                child_exit_code=code,
+            )
+            return 2
+        manifest_state = manifest.read() or {}
+        manifest.transition(
+            str(manifest_state.get("status") or "STARTED"),
+            run_revision=dict(run_revision_record),
+            worker_revision_validation=worker_revision_validation,
+        )
         if getattr(args, "scoped_delivery_validation", False):
             try:
                 _validate_scoped_child_validation_scope(child, args)
@@ -3976,6 +4247,23 @@ def _run_open_day(args: argparse.Namespace, *, trade_date: str, date_root: Path)
                 child_exit_code=code,
                 historical_ledger=ledger_stage,
                 delivery=delivery if "delivery" in locals() else None,
+            )
+            return 2
+        try:
+            _validate_parent_run_revision(
+                run_revision_record,
+                run_revision,
+                config_path=args.config,
+            )
+        except RunRevisionMismatch as exc:
+            manifest.finalize(
+                ok=False,
+                status="FAILED",
+                reason="run_revision_gate_failed",
+                error_type=type(exc).__name__,
+                error=str(exc),
+                child_exit_code=code,
+                historical_ledger=ledger_stage,
             )
             return 2
         manifest.transition(

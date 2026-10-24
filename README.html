@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>chanlun-quant V51</title>
+  <style>
+    body { max-width: 920px; margin: 40px auto; padding: 0 24px; color: #18212b; line-height: 1.75; font-family: "Times New Roman", KaiTi, STKaiti, serif; }
+    :lang(zh-CN), p, li, td, th { font-family: "Times New Roman", KaiTi, STKaiti, serif; }
+    code, pre { font-family: "Times New Roman", KaiTi, STKaiti, serif; background: #f4f6f8; }
+    code { padding: 2px 5px; } pre { padding: 14px; overflow: auto; }
+    h1, h2 { border-bottom: 1px solid #d7dde3; padding-bottom: 7px; }
+    .status { background: #eef8f0; border-left: 4px solid #298a47; padding: 10px 14px; }
+  </style>
+</head>
+<body>
+  <h1>chanlun-quant V51</h1>
+  <p class="status">正式规则：<code>ver9_legal_whole_priority_v51_cold_recursive_legal_refinement</code></p>
+  <p>该源码包包含 Python L0→L4 核心、Rust 工具、MT5 同步运行时、MQL5 指标/EA 源码与 A 股扫描入口。行情、运行状态、账户配置、缓存和用户终端目录不在包内。</p>
+  <h2>新电脑</h2>
+  <p>完整 MT5 链路需要 Windows 10/11 64 位、Python 3.11+ 64 位、Rust stable、Visual Studio C++ Build Tools/Windows SDK，以及已安装并登录的 MetaTrader 5。首次依赖安装和 Rust 构建需要网络。</p>
+  <pre>setup_new_machine.cmd</pre>
+  <p>安装器创建虚拟环境、安装 Python 包、按锁文件构建 Rust 二进制，并运行不接触 broker 的 V51 离线自检。它不会启动同步或复制指标。</p>
+  <h2>先预检，再同步</h2>
+  <pre>$env:MT5_PREFLIGHT_ONLY = '1'
+cmd /c run_mt5_sync_18_once.cmd
+Remove-Item Env:\MT5_PREFLIGHT_ONLY
+
+run_mt5_sync_18_once.cmd</pre>
+  <p>多个终端时先设置 <code>MT5_FILES_DIR</code>。固定 18 品种必须与券商 Market Watch 的名称、后缀和空格完全一致。</p>
+  <h2>指标</h2>
+  <pre>.\.venv\Scripts\python.exe delivery\scripts\setup_new_machine.py --install-indicator</pre>
+  <p>复制后在 MetaEditor 打开安装脚本打印的 <code>indicator_dir</code>（目标终端 <code>MQL5\Indicators\Free Indicators</code>）里的指标源码，按 F7 编译。确认同目录出现对应 <code>.ex5</code> 后刷新终端导航器、加载到图表。详细内容以 <code>README.md</code> 和 <code>docs\QUICKSTART.md</code> 为准。</p>
+</body>
+</html>

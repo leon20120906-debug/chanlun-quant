@@ -38,16 +38,16 @@ def _segment(idx, direction, p1, p2, roots, *, t1, t2, children=None, source_lev
 
 def _third_buy_fixture():
     l2 = [
-        _segment(1, "up", 100, 108, [1, 2, 3], t1="2026.01.01 09:00:00", t2="2026.01.01 09:10:00"),
-        _segment(2, "down", 108, 102, [4, 5, 6], t1="2026.01.01 09:10:00", t2="2026.01.01 09:20:00"),
-        _segment(3, "up", 102, 120, [7, 8, 9], t1="2026.01.01 09:20:00", t2="2026.01.01 09:30:00"),
-        _segment(4, "down", 120, 112, [10, 11, 12], t1="2026.01.01 09:30:00", t2="2026.01.01 09:40:00", children=[10, 11, 12], source_level="L1"),
-        _segment(5, "up", 112, 118, [13, 14, 15], t1="2026.01.01 09:40:00", t2="2026.01.01 09:50:00"),
+        _segment(1, "down", 110, 102, [1, 2, 3], t1="2026.01.01 09:00:00", t2="2026.01.01 09:10:00"),
+        _segment(2, "up", 102, 108, [4, 5, 6], t1="2026.01.01 09:10:00", t2="2026.01.01 09:20:00"),
+        _segment(3, "down", 108, 104, [7, 8, 9], t1="2026.01.01 09:20:00", t2="2026.01.01 09:30:00"),
+        _segment(4, "up", 104, 120, [10, 11, 12], t1="2026.01.01 09:30:00", t2="2026.01.01 09:40:00"),
+        _segment(5, "down", 120, 112, [13, 14, 15], t1="2026.01.01 09:40:00", t2="2026.01.01 09:50:00", children=[13, 14, 15], source_level="L1"),
     ]
     l1 = [
-        _segment(10, "down", 120, 116, [10], t1="2026.01.01 09:30:00", t2="2026.01.01 09:33:00"),
-        _segment(11, "up", 116, 118, [11], t1="2026.01.01 09:33:00", t2="2026.01.01 09:36:00"),
-        _segment(12, "down", 118, 112, [12], t1="2026.01.01 09:36:00", t2="2026.01.01 09:40:00", children=[12], source_level="L0"),
+        _segment(13, "down", 120, 116, [13], t1="2026.01.01 09:40:00", t2="2026.01.01 09:43:00"),
+        _segment(14, "up", 116, 118, [14], t1="2026.01.01 09:43:00", t2="2026.01.01 09:46:00"),
+        _segment(15, "down", 118, 112, [15], t1="2026.01.01 09:46:00", t2="2026.01.01 09:50:00", children=[15], source_level="L0"),
     ]
     l0 = [
         _segment(idx, "down" if idx % 2 else "up", 120 - idx, 119 - idx, [idx], t1=f"2026.01.01 09:{idx:02d}:00", t2=f"2026.01.01 09:{idx + 1:02d}:00")
@@ -56,8 +56,8 @@ def _third_buy_fixture():
     l0[11].update({"dir": "DOWN", "direction": "down"})
     center = {
         "center_id": 7,
-        "zd": 100.0,
-        "zg": 110.0,
+        "zd": 104.0,
+        "zg": 108.0,
         "start_seg_idx": 1,
         "end_seg_idx": 3,
         "segment_indices": [1, 2, 3],
@@ -94,10 +94,11 @@ def test_detect_official_third_buy_candidate_and_build_nesting_scope():
     assert event["actionability"]["status"] == "ANALYSIS_ONLY"
     assert event["event_revision"].startswith("sha256:")
     assert event["target_level"] == "L2"
-    assert event["leave_leg"]["segment_idx"] == 3
-    assert event["critical_leg"]["segment_idx"] == 4
-    assert event["center"]["zg"] == 110.0
-    assert event["invalidation"]["price"] == 110.0
+    assert event["leave_leg"]["segment_idx"] == 4
+    assert event['structural_candidate']['leave_leg'] == event['leave_leg']
+    assert event["critical_leg"]["segment_idx"] == 5
+    assert event["center"]["zg"] == 108.0
+    assert event["invalidation"]["price"] == 108.0
     assert event["evidence"]["pullback_low"] == 112.0
     assert event["evidence"]["pullback_stays_outside_center"] is True
     assert event["interval_nesting"]["status"] == "NOT_EVALUATED"
@@ -117,8 +118,8 @@ def test_third_buy_rejects_pullback_that_reenters_center():
     from chan_bsp.third_class import detect_third_class_events
 
     levels, centers = _third_buy_fixture()
-    levels["L2"]["segments"][3]["p2"] = 109.0
-    levels["L2"]["segments"][3]["low"] = 109.0
+    levels["L2"]["segments"][4]["p2"] = 107.0
+    levels["L2"]["segments"][4]["low"] = 107.0
     events = detect_third_class_events(
         symbol="XAUUSD",
         base_level="1M",
@@ -138,10 +139,10 @@ def test_third_buy_rejects_pullback_that_reenters_center():
 def test_third_buy_accepts_boundary_touch_but_rejects_crossing_and_uses_whole_pullback_low():
     from chan_bsp.third_class import detect_third_class_events
 
-    for low, expected_count in ((110.0, 1), (109.0, 0)):
+    for low, expected_count in ((108.0, 1), (107.0, 0)):
         levels, centers = _third_buy_fixture()
-        levels["L2"]["segments"][3]["p2"] = 112.0
-        levels["L2"]["segments"][3]["low"] = low
+        levels["L2"]["segments"][4]["p2"] = 112.0
+        levels["L2"]["segments"][4]["low"] = low
         events = detect_third_class_events(
             symbol="XAUUSD",
             base_level="1M",
@@ -191,7 +192,7 @@ def test_third_buy_requires_leave_eligible_center_lifecycle() -> None:
         "algorithm_revision": "same-level-v1",
         "level_revision": "sha256:l2",
     }
-    for state in ("LIVE_TAIL_OPEN", "PARENT_BOUNDARY_NO_LEAVE"):
+    for state in ("LIVE_TAIL_OPEN",):
         levels, centers = _third_buy_fixture()
         centers["L2"][0].update(
             {
@@ -217,8 +218,8 @@ def test_third_buy_requires_leave_eligible_center_lifecycle() -> None:
     ) == 1
 
 
-def test_parent_boundary_center_cannot_borrow_next_parent_segment_as_leave() -> None:
-    """A visible next segment across the parent boundary is not a legal leave."""
+def test_parent_boundary_center_accepts_continuous_confirmed_same_level_sequence() -> None:
+    """A final upper-level cut does not hide a confirmed lower-level shape."""
     from chan_bsp.third_class import detect_third_class_events
 
     levels, centers = _third_buy_fixture()
@@ -228,9 +229,10 @@ def test_parent_boundary_center_cannot_borrow_next_parent_segment_as_leave() -> 
         {
             "lifecycle_state": "PARENT_BOUNDARY_NO_LEAVE",
             "eligible_for_leave_based_bsp": False,
+            "leave_seg_idx": None,
         }
     )
-    assert detect_third_class_events(
+    assert len(detect_third_class_events(
         symbol="XAUUSD",
         base_level="1M",
         target_level="L2",
@@ -241,14 +243,14 @@ def test_parent_boundary_center_cannot_borrow_next_parent_segment_as_leave() -> 
         structure_manifest_revision="sha256:structure",
         algorithm_revision="same-level-v1",
         level_revision="sha256:l2",
-    ) == []
+    )) == 1
 
 
 def test_third_buy_rejects_unspecified_completion_state():
     from chan_bsp.third_class import detect_third_class_events
 
     levels, centers = _third_buy_fixture()
-    levels["L2"]["segments"][3].pop("is_sure")
+    levels["L2"]["segments"][4].pop("is_sure")
     events = detect_third_class_events(
         symbol="XAUUSD",
         base_level="1M",
@@ -269,7 +271,7 @@ def test_third_buy_rejects_return_with_same_direction_as_departure():
     from chan_bsp.third_class import detect_third_class_events
 
     levels, centers = _third_buy_fixture()
-    levels["L2"]["segments"][3].update({"dir": "UP", "direction": "up"})
+    levels["L2"]["segments"][4].update({"dir": "UP", "direction": "up"})
     events = detect_third_class_events(
         symbol="XAUUSD", base_level="1M", target_level="L2",
         levels=levels, centers_by_level=centers, as_of_root_l0_idx=15,
@@ -322,14 +324,12 @@ def test_detect_official_third_sell_candidate():
     from chan_bsp.third_class import detect_third_class_events
 
     levels, centers = _third_buy_fixture()
-    l2 = levels["L2"]["segments"]
-    l2[0].update({"dir": "DOWN", "direction": "down", "p1": 100, "p2": 90, "low": 90, "high": 100})
-    l2[1].update({"dir": "UP", "direction": "up", "p1": 90, "p2": 100, "low": 90, "high": 100})
-    l2[2].update({"dir": "DOWN", "direction": "down", "p1": 100, "p2": 80, "low": 80, "high": 100})
-    l2[3].update({"dir": "UP", "direction": "up", "p1": 80, "p2": 88, "low": 80, "high": 88})
-    centers["L2"][0].update({"zd": 90.0, "zg": 100.0})
-    levels["L1"]["segments"][-1].update({"dir": "UP", "direction": "up"})
-    levels["L0"]["segments"][11].update({"dir": "UP", "direction": "up"})
+    for payload in levels.values():
+        for row in payload['segments']:
+            p1, p2 = 200 - row['p1'], 200 - row['p2']
+            direction = 'up' if row['direction'] == 'down' else 'down'
+            row.update(p1=p1, p2=p2, low=min(p1, p2), high=max(p1, p2), direction=direction, dir=direction.upper())
+    centers["L2"][0].update({"zd": 92.0, "zg": 96.0})
 
     events = detect_third_class_events(
         symbol="XAUUSD",
@@ -348,7 +348,7 @@ def test_detect_official_third_sell_candidate():
     assert events[0]["bsp_type"] == "third_sell"
     assert events[0]["side"] == "sell"
     assert events[0]["evidence"]["pullback_high"] == 88.0
-    assert events[0]["invalidation"]["price"] == 90.0
+    assert events[0]["invalidation"]["price"] == 92.0
     assert events[0]["invalidation"]["operator"] == ">"
 
 
@@ -401,4 +401,19 @@ def test_third_class_candidate_rejects_snapshot_newer_than_as_of_cutoff():
     assert event["interval_nesting"]["snapshot_as_of_verified"] is False
     assert event["as_of"]["verified"] is False
     assert event["readiness"]["status"] == "BLOCKED_UNVERIFIED_SNAPSHOT"
+
+
+def test_third_buy_rejects_broken_departure_return_provenance():
+    from chan_bsp.third_class import detect_third_class_events
+
+    for patch in ({'source_root_l0_segment_indices': [12, 14, 15]},
+                  {'t1': '2026.01.01 09:41:00'}, {'p1': 121.0}):
+        levels, centers = _third_buy_fixture()
+        levels['L2']['segments'][4].update(patch)
+        assert detect_third_class_events(
+            symbol='XAUUSD', base_level='1M', target_level='L2', levels=levels,
+            centers_by_level=centers, as_of_root_l0_idx=15,
+            input_snapshot_mode='prefix_recomputed', structure_manifest_revision='sha256:structure',
+            algorithm_revision='same-level-v1', level_revision='sha256:l2',
+        ) == []
 

@@ -14,6 +14,9 @@ use crate::{
 
 use super::element::{Element, ElementProvider};
 
-pub use model::CSeg;
+pub use model::{
+    CSeg, FeatureSequenceElementEvidence, FeatureSequenceNodeEvidence,
+    SegmentFeatureSequenceEvidence,
+};
 pub(crate) use model::CSegEndpoint;
 pub use reason::SegReason;

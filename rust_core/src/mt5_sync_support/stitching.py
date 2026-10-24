@@ -154,3 +154,27 @@ def _continuity_issues(segments: Sequence[dict]) -> list[dict]:
                 issues.append({"index": idx, "previous_t2": str(prev.get("t2") or ""), "current_t1": str(cur.get("t1") or "")})
         prev = cur
     return issues
+
+
+def stitch_frozen_completed_l0(previous_segments: Sequence[dict], new_segments: Sequence[dict]) -> list[dict]:
+    """Keep confirmed L0 atoms and append the new frontier at their exact end."""
+    frozen = [dict(row) for row in previous_segments if row.get("is_sure") is not False]
+    if not frozen:
+        return [dict(row) for row in new_segments]
+    frontier_time = _segment_end_dt(frozen[-1])
+    frontier_price = round(float(frozen[-1]["p2"]), 8)
+    matches = [
+        offset for offset, row in enumerate(new_segments)
+        if _segment_start_dt(dict(row)) == frontier_time
+        and round(float(row["p1"]), 8) == frontier_price
+    ]
+    if not matches:
+        if all((_segment_end_dt(dict(row)) or datetime.max) <= frontier_time for row in new_segments):
+            return frozen
+        raise RuntimeError("frozen_l0_frontier_not_found_in_common_window")
+    if len(matches) != 1:
+        raise RuntimeError("frozen_l0_frontier_is_ambiguous")
+    stitched = [*frozen, *[dict(row) for row in new_segments[matches[0]:]]]
+    if _continuity_issues(stitched):
+        raise RuntimeError("frozen_l0_frontier_continuity_failed")
+    return stitched

@@ -35,13 +35,20 @@ def resolve_mt5_files_dir(configured_value: str | Path | None) -> Path:
     env_override = str(os.environ.get("MT5_FILES_DIR") or "").strip()
     if env_override:
         env_path = Path(env_override).expanduser().resolve()
-        if env_path.exists():
+        if env_path.is_dir():
             return env_path
+        raise FileNotFoundError(
+            f"explicit MT5_FILES_DIR is not an existing directory: {env_path}"
+        )
 
     if configured_text and configured_text.upper() != "AUTO":
         configured_path = Path(configured_text).expanduser().resolve()
-        if configured_path.exists():
+        if configured_path.is_dir():
             return configured_path
+        raise FileNotFoundError(
+            "explicit config['mt5_files_dir'] is not an existing directory: "
+            f"{configured_path}"
+        )
 
     discovered = _discover_mt5_terminal_roots()
     if discovered:
@@ -80,15 +87,11 @@ def _write_json_atomic(path: Path, payload: Any, *, ensure_ascii: bool = False, 
     tmp_path = _atomic_tmp_path(path)
     tmp_path.write_text(text, encoding="utf-8")
     try:
-        try:
-            _replace_path_with_retry(tmp_path, path)
-        except PermissionError:
-            # MT5/MQL5 FileOpen does not share delete access, so Windows can
-            # reject atomic rename while an indicator is reading the old JSON.
-            # Fall back to direct overwrite to avoid failing the whole cycle.
-            # MQ5 readers already tolerate empty/malformed in-flight files by
-            # returning false and retrying on the next timer tick.
-            path.write_text(text, encoding="utf-8")
+        # If Windows keeps the destination open past the bounded retry window,
+        # fail this cycle and retain the previous valid file.  A direct
+        # overwrite would truncate that file and violate this API's atomic
+        # contract.
+        _replace_path_with_retry(tmp_path, path)
     finally:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)

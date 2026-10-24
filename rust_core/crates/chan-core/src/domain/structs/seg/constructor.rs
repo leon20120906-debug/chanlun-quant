@@ -69,6 +69,7 @@ impl<T: Element + ElementProvider> CSeg<T> {
             ele_inside_is_sure: false,
             last_eigen_third_element_idx: None,
             last_eigen_third_was_sure: false,
+            feature_sequence_evidence: None,
             _phantom: PhantomData,
         };
 

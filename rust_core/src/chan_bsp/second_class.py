@@ -1,6 +1,7 @@
 """Second-class BSP candidates anchored to a confirmed strict first-class event."""
 from __future__ import annotations
 
+import math
 from typing import Any, Mapping, Sequence
 
 from .events import BSP_RULES_REVISION, bsp_event_revision, source_fingerprint, stable_second_class_event_id
@@ -57,6 +58,60 @@ def _high(row: Mapping[str, Any]) -> float:
     if row.get("high") is not None:
         values.append(float(row["high"]))
     return max(values)
+
+
+def _finite_number(value: Any) -> float | None:
+    """Return one finite price, keeping missing/NaN evidence fail-closed."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _second_class_first_extreme(
+    anchor: Mapping[str, Any],
+    anchor_leg: Mapping[str, Any],
+    side: str,
+) -> float | None:
+    """Resolve the first-point anchor from evidence, then authoritative geometry."""
+    candidate = dict(anchor.get("structural_candidate") or {})
+    if "first_extreme" in candidate:
+        return _finite_number(candidate.get("first_extreme"))
+    keys = ["p1", "p2"]
+    envelope_key = "low" if side == "buy" else "high"
+    if envelope_key in anchor_leg:
+        keys.append(envelope_key)
+    values = [_finite_number(anchor_leg.get(key)) for key in keys]
+    if any(value is None for value in values):
+        return None
+    return min(values) if side == "buy" else max(values)
+
+
+def _second_class_extreme_gate(
+    *,
+    side: str,
+    first_extreme: Any,
+    return_extreme: Any,
+) -> dict[str, Any]:
+    """Enforce the defining 2B/2S anchor: equality holds, a strict break fails."""
+    first = _finite_number(first_extreme)
+    returned = _finite_number(return_extreme)
+    if side not in {"buy", "sell"} or first is None or returned is None:
+        return {
+            "passed": False,
+            "reason": "second_class_anchor_extreme_evidence_missing_or_non_finite",
+            "first_extreme": first,
+            "return_extreme": returned,
+        }
+    broken = returned < first if side == "buy" else returned > first
+    return {
+        "passed": not broken,
+        "reason": "" if not broken else "second_class_first_extreme_strictly_broken",
+        "first_extreme": first,
+        "return_extreme": returned,
+        "operator": ">=" if side == "buy" else "<=",
+    }
 
 
 def _valid_three_leg_roots(groups: Sequence[Sequence[int]], cutoff: int) -> bool:
@@ -192,7 +247,7 @@ def detect_second_class_events(
     candidate cannot feed a second-class event in the same prefix.
     """
     level = str(target_level).strip().upper()
-    if not level.startswith("L") or int(level[1:]) < 1:
+    if not level.startswith("L") or int(level[1:]) < 0:
         return []
     normalized_symbol = str(symbol).strip().upper()
     normalized_base = str(base_level).strip().upper()
@@ -360,18 +415,23 @@ def detect_second_class_events(
         departure_roots, return_roots = _roots(departure), _roots(return_leg)
         if not _valid_three_leg_roots([anchor_roots, departure_roots, return_roots], int(as_of_root_l0_idx)):
             continue
+        first_extreme = _second_class_first_extreme(anchor, anchor_leg, side)
         try:
-            first_extreme = float(
-                dict(anchor.get("structural_candidate") or {})["first_extreme"]
-            )
-        except (KeyError, TypeError, ValueError):
-            try:
-                first_extreme = (
-                    _low(anchor_leg) if side == "buy" else _high(anchor_leg)
-                )
-            except (TypeError, ValueError):
-                continue
-        return_extreme = _low(return_leg) if side == "buy" else _high(return_leg)
+            return_extreme = _low(return_leg) if side == "buy" else _high(return_leg)
+        except (TypeError, ValueError):
+            continue
+        extreme_gate = _second_class_extreme_gate(
+            side=side,
+            first_extreme=first_extreme,
+            return_extreme=return_extreme,
+        )
+        # A second point ceases to exist when its first-point anchor is
+        # strictly broken.  Equality remains a valid hold.  Do not emit a
+        # lower-quality 2B/2S that downstream code could later trigger.
+        if extreme_gate["passed"] is not True:
+            continue
+        first_extreme = float(extreme_gate["first_extreme"])
+        return_extreme = float(extreme_gate["return_extreme"])
         if return_extreme > first_extreme:
             relative_to_first_extreme = "above"
         elif return_extreme < first_extreme:
@@ -460,7 +520,7 @@ def detect_second_class_events(
             },
             "quality": {
                 "holds_first_extreme": holds_first_extreme,
-                "classification_effect": "quality_only_not_structural_validity",
+                "classification_effect": "hard_structural_validity_gate",
             },
             "semantic_mapping": engineering_semantic_mapping(
                 [("departure_leg", departure), ("first_return_leg", return_leg)],

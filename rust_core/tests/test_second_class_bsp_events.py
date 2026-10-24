@@ -269,37 +269,51 @@ def test_rejects_forged_revision_or_unverified_anchor_snapshot():
     assert _run(levels, anchors) == []
 
 
-def test_first_return_may_end_above_equal_or_below_first_buy_extreme():
+def test_first_buy_return_must_hold_or_equal_first_extreme():
     cases = [
-        (86.0, "above", True),
-        (85.0, "equal", True),
-        (84.0, "below", False),
+        (94.0, "above", True),
+        (90.0, "equal", True),
+        (89.0, "below", False),
     ]
     for return_low, relation, holds_first_extreme in cases:
-        levels, anchors = _fixture()
-        levels["L2"]["segments"][-1].update({"p2": 86.0, "low": return_low})
+        levels, anchor = _production_l1_fixture("buy")
+        levels["L1"]["segments"][-1].update({"p2": 94.0, "low": return_low})
 
-        event = _run(levels, anchors)[0]
+        events = _run(levels, [anchor], target_level="L1", as_of_root_l0_idx=8)
+        if not holds_first_extreme:
+            assert events == []
+            continue
+        event = events[0]
 
         assert event["structural_candidate"]["relative_to_first_extreme"] == relation
-        assert event["quality"]["holds_first_extreme"] is holds_first_extreme
+        assert event["quality"] == {
+            "holds_first_extreme": True,
+            "classification_effect": "hard_structural_validity_gate",
+        }
         assert event["invalidation"]["price"] == return_low
 
 
-def test_first_return_may_end_below_equal_or_above_first_sell_extreme():
+def test_first_sell_return_must_hold_or_equal_first_extreme():
     cases = [
-        (114.0, "below", True),
-        (115.0, "equal", True),
-        (116.0, "above", False),
+        (106.0, "below", True),
+        (110.0, "equal", True),
+        (111.0, "above", False),
     ]
     for return_high, relation, holds_first_extreme in cases:
-        levels, anchors = _fixture("sell")
-        levels["L2"]["segments"][-1].update({"p2": 114.0, "high": return_high})
+        levels, anchor = _production_l1_fixture("sell")
+        levels["L1"]["segments"][-1].update({"p2": 106.0, "high": return_high})
 
-        event = _run(levels, anchors)[0]
+        events = _run(levels, [anchor], target_level="L1", as_of_root_l0_idx=8)
+        if not holds_first_extreme:
+            assert events == []
+            continue
+        event = events[0]
 
         assert event["structural_candidate"]["relative_to_first_extreme"] == relation
-        assert event["quality"]["holds_first_extreme"] is holds_first_extreme
+        assert event["quality"] == {
+            "holds_first_extreme": True,
+            "classification_effect": "hard_structural_validity_gate",
+        }
         assert event["invalidation"]["price"] == return_high
 
 
@@ -372,15 +386,17 @@ def test_second_and_third_class_may_coexist_on_the_same_completed_return():
     from chan_bsp.third_class import detect_third_class_events
 
     levels, anchors = _fixture("buy")
+    levels['L2']['segments'][7].update(p2=110.0, high=110.0)
+    levels['L2']['segments'][8].update(p1=110.0, p2=106.0, low=106.0, high=110.0)
     second = _run(levels, anchors)[0]
     centers = {"L2": [{
         "center_id": 99,
-        "zd": 80.0,
-        "zg": 84.0,
-        "start_seg_idx": 4,
-        "end_seg_idx": 8,
-        "segment_indices": [4, 5, 6, 7, 8],
-        "leave_seg_idx": 9,
+        "zd": 92.0,
+        "zg": 100.0,
+        "start_seg_idx": 5,
+        "end_seg_idx": 7,
+        "segment_indices": [5, 6, 7],
+        "leave_seg_idx": 8,
     }]}
     third = detect_third_class_events(
         symbol="XAUUSD",

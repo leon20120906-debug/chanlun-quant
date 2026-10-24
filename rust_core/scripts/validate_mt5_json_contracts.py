@@ -8,6 +8,9 @@ from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DELIVERY_SRC = _REPO_ROOT / "delivery" / "src"
+_RUST_SRC = _REPO_ROOT / "rust_core" / "src"
+if str(_RUST_SRC) not in sys.path:
+    sys.path.insert(0, str(_RUST_SRC))
 if str(_DELIVERY_SRC) not in sys.path:
     sys.path.insert(0, str(_DELIVERY_SRC))
 from chan_recursive_engine.production_api import (  # noqa: E402
@@ -91,9 +94,37 @@ def validate(
     stubs: list[str],
     profile: str = "sidepath",
 ) -> tuple[list[str], dict[str, Any]]:
-    """Delegate to the production facade's single profile source."""
+    """Validate the unchanged structural profile and formal signal contract."""
 
-    return validate_mt5_output_contract(files_dir, stubs, profile=profile)
+    errors, summary = validate_mt5_output_contract(files_dir, stubs, profile=profile)
+    from mt5_sync_support.fractal_publication import validate_fractal_bsp_display
+    from mt5_sync_support.naming import build_symbol_level_stub
+    for stub in stubs:
+        info = summary["stubs"][stub]
+        name = f"{stub}_fractal_bsp.json"
+        try:
+            marker = _load_json(Path(files_dir) / name)
+            generation = _load_json(Path(files_dir) / f"{stub}_generation.json")
+            # Filename tokens lose spaces and dots. The publication generation
+            # retains the exact identity; also bind it back to this filename.
+            symbol, level = generation.get("symbol"), generation.get("base_level")
+            if not all(isinstance(value, str) and value.strip() for value in (symbol, level)):
+                marker_errors = ["generation symbol/base_level must be non-empty strings"]
+            else:
+                marker_errors = validate_fractal_bsp_display(
+                    marker, str(generation.get("revision") or ""),
+                    expected_symbol=symbol,
+                    expected_base_level=level,
+                )
+                if build_symbol_level_stub(symbol, level) != str(stub):
+                    marker_errors.append("generation identity does not match publication stub")
+        except (OSError, ValueError, TypeError) as exc:
+            marker_errors = [f"unavailable or invalid JSON: {type(exc).__name__}"]
+        info["statuses"][name] = "invalid" if marker_errors else "ok"
+        errors.extend(f"{name}: {message}" for message in marker_errors)
+        if marker_errors:
+            info["statuses"]["contract"] = "invalid"
+    return errors, summary
 
 
 def main() -> int:
@@ -102,9 +133,9 @@ def main() -> int:
     parser.add_argument("--symbols", nargs="*", default=[])
     parser.add_argument(
         "--profile",
-        choices=("sidepath", "legacy", "shadow"),
+        choices=("sidepath",),
         default="sidepath",
-        help="JSON output profile (authoritative sidepath by default)",
+        help="Authoritative twelve-file sidepath JSON output profile",
     )
     args = parser.parse_args()
 

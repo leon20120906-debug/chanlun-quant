@@ -3,14 +3,37 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import chan_recursive_engine.pipeline.same_level_delivery as same_level_delivery_module
 from chan_recursive_engine.pipeline.same_level_delivery import (
     build_l0_to_l4_delivery,
+    sidepath_algorithm_revision,
     write_l0_to_l4_delivery,
 )
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SOURCE = REPO_ROOT / "artifacts" / "l0_trend_visualization" / "l0_four_center_dedup_containment_midpoint_trends_500.json"
+
+
+def test_sidepath_algorithm_revision_tracks_formal_confirmation_source(monkeypatch) -> None:
+    """A controlled formal-confirmation source change invalidates the revision."""
+    baseline = sidepath_algorithm_revision()
+    original_read_bytes = Path.read_bytes
+    formal_path = (
+        Path(same_level_delivery_module.__file__).resolve().parent
+        / "formal_walk_confirmation.py"
+    )
+
+    def read_bytes_with_formal_change(path: Path) -> bytes:
+        content = original_read_bytes(path)
+        if path.resolve() == formal_path:
+            return content + b"\n# controlled hash-input mutation\n"
+        return content
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes_with_formal_change)
+    changed = sidepath_algorithm_revision()
+
+    assert changed != baseline
 
 
 def test_sidepath_delivery_contract_is_complete_versioned_and_atomic(tmp_path: Path) -> None:

@@ -327,6 +327,11 @@ def test_bundle_uses_first_class_morphology_to_discover_historical_second_class(
 def test_official_bundle_emits_historical_morphology_without_claiming_trigger():
     from chan_bsp.bundle import _canonical_revision, build_ea_signal_from_official_events, build_official_bsp_event_bundle
     source_levels, source_centers = _third_buy_fixture()
+    source_levels['L0']['segments'].append({
+        **source_levels['L0']['segments'][-1], 'idx': 16,
+        'source_root_l0_segment_indices': [16],
+        't1': '2026.01.01 09:50:00', 't2': '2026.01.01 09:51:00',
+    })
     levels = {
         "L0": source_levels["L0"],
         "L1": source_levels["L2"],
@@ -351,7 +356,7 @@ def test_official_bundle_emits_historical_morphology_without_claiming_trigger():
             ]
         },
     }
-    levels["L1"]["segments"][3]["source_level"] = "L0"
+    levels["L1"]["segments"][4]["source_level"] = "L0"
     centers = {"L1": source_centers["L2"]}
     centers["L1"][0].update(
         {
@@ -397,6 +402,11 @@ def test_official_bundle_separates_historical_morphology_from_current_growth():
     from chan_bsp.bundle import _canonical_revision, build_official_bsp_event_bundle
 
     source_levels, source_centers = _third_buy_fixture()
+    source_levels['L0']['segments'].append({
+        **source_levels['L0']['segments'][-1], 'idx': 16,
+        'source_root_l0_segment_indices': [16],
+        't1': '2026.01.01 09:50:00', 't2': '2026.01.01 09:51:00',
+    })
     levels = {
         "L0": source_levels["L0"],
         "L1": source_levels["L2"],
@@ -421,7 +431,7 @@ def test_official_bundle_separates_historical_morphology_from_current_growth():
             ]
         },
     }
-    levels["L1"]["segments"][3]["source_level"] = "L0"
+    levels["L1"]["segments"][4]["source_level"] = "L0"
     centers = {"L1": source_centers["L2"]}
     centers["L1"][0].update(
         {
@@ -857,5 +867,4 @@ def test_official_bundle_routes_all_six_prewatch_codes_into_dedicated_macd_lane(
     assert prewatch_rows[0]["watch_stage_eligibility"]["reason"] == (
         "official_l0_movement_not_formed"
     )
-
 

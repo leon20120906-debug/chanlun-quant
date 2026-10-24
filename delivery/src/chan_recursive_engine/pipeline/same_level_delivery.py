@@ -10,13 +10,39 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .same_level_recursive import (
+    ANALYSIS_CHAIN,
+    _STATE_EPHEMERAL_BINDING_KEYS,
+    _revision as _state_revision,
     canonicalize_root_l0_segments,
     classify_l0_to_l4,
     classify_same_level_authoritative,
     _strip_internal_state_provenance,
 )
-from .final_walk_audit import audit_final_same_level_walks, classify_final_walk_issue_severity
-from .l0_movement_classifier import rescan_l0_centers_within_preliminary_trends
+from .v26_tail_scope import geometry as _tail_scope_geometry
+from .v26_tail_scope import (
+    make_rule_change_rebaseline_plan,
+    make_tail_scope_plan,
+    rule_change_rebaseline_enabled,
+    use_tail_scope,
+)
+from .final_walk_audit import (
+    audit_final_same_level_walks, classify_final_walk_issue_severity,
+    use_independent_audit_replay_cache,
+)
+from .l0_movement_classifier import (
+    classify_l0_internal_center_shapes,
+    rescan_l0_centers_within_preliminary_trends,
+)
+from .frozen_pending_incremental import (
+    PENDING_ONLY_POLICY,
+    configured_pending_only_enabled,
+    migrate_successful_bundle_state,
+    pending_only_enabled,
+)
+from .pending_segment_preview import (
+    pending_segment_preview,
+    mt5_segment_display_revision_core,
+)
 
 
 STRICT_CENTER_PARENT_LEVELS = (("L0", "L1"), ("L1", "L2"), ("L2", "L3"), ("L3", "L4"))
@@ -126,22 +152,55 @@ def _display_revision(display_core: Mapping[str, Any]) -> str:
     return _revision(revision_core)
 
 
-def sidepath_algorithm_revision() -> str:
-    """Hash the rule-owning modules so code changes invalidate cached output."""
-    root = Path(__file__).resolve().parent
-    names = (
-        "l0_movement_classifier.py",
-        "l0_same_level_partition_solver.py",
-        "final_walk_audit.py",
-        "final_walk_repair.py",
-        "same_level_recursive.py",
-        "same_level_delivery.py",
-    )
+def _sidepath_rule_digest():
+    """Return the source/rule digest before runtime processing policy is added."""
+    pipeline_root = Path(__file__).resolve().parent
+    package_root = pipeline_root.parent
+    paths = [
+        path
+        for path in pipeline_root.rglob("*.py")
+        if "__pycache__" not in path.parts and "tests" not in path.parts
+    ]
+    paths.append(package_root / "production_api.py")
     digest = hashlib.sha256()
-    for name in names:
-        path = root / name
-        digest.update(name.encode("utf-8"))
+    for path in sorted(set(paths), key=lambda item: item.relative_to(package_root).as_posix()):
+        relative = path.relative_to(package_root).as_posix()
+        digest.update(relative.encode("utf-8"))
         digest.update(path.read_bytes())
+    from .l0_whole_priority import rule_configuration
+    digest.update(json.dumps(rule_configuration(), sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return digest
+
+
+def sidepath_rule_revision() -> str:
+    """Hash business-rule source without pending window/runtime configuration."""
+    return "sha256:" + _sidepath_rule_digest().hexdigest()
+
+
+def sidepath_algorithm_revision() -> str:
+    """Hash rule source plus configured production processing policy."""
+    digest = _sidepath_rule_digest()
+    if configured_pending_only_enabled():
+        try:
+            l2_window_count = int(
+                os.environ.get("CHAN_PENDING_WINDOW_L2_COUNT") or "2"
+            )
+        except ValueError:
+            l2_window_count = -1
+        processing_policy = {
+            "incremental_scope": "pending_only",
+            "processing_policy": PENDING_ONLY_POLICY,
+            "common_window_source": "most_recent_l2_segments",
+            "l2_segment_count": l2_window_count,
+            "structural_warmup_days": 0,
+        }
+        digest.update(
+            json.dumps(
+                processing_policy,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
     return "sha256:" + digest.hexdigest()
 
 
@@ -163,6 +222,229 @@ def _compact_segment(row: Mapping[str, Any]) -> dict[str, Any]:
         elif key in row:
             compact[key] = row.get(key)
     return compact
+
+
+_COORDINATE_UNIT_FIELDS = (
+    "final_unit_id",
+    "final_unit_label",
+    "unit_type",
+    "direction",
+    "segment_indices",
+    "boundary_pending_side",
+    "is_sure",
+)
+
+
+def _compact_coordinate_units(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    units: list[dict[str, Any]] = []
+    for raw in payload.get("final_units") or []:
+        if not isinstance(raw, Mapping):
+            continue
+        unit = {key: raw.get(key) for key in _COORDINATE_UNIT_FIELDS if key in raw}
+        unit["segment_indices"] = [int(value) for value in raw.get("segment_indices") or []]
+        unit_type = str(raw.get("unit_type") or "")
+        unit["confirmation_status"] = (
+            "confirmed" if unit_type == "walk" else "pending"
+            if unit_type == "boundary_pending" else "non_formal"
+        )
+        units.append(unit)
+    return units
+
+
+def _single_chain_formal_payload(
+    payload: Mapping[str, Any],
+    *,
+    level: str,
+    source_index_map: Mapping[int, int],
+) -> dict[str, Any]:
+    """Project authoritative units into formal coordinates without solving again."""
+
+    source_indices = sorted(int(value) for value in source_index_map)
+    if source_indices and source_indices != list(
+        range(source_indices[0], source_indices[-1] + 1)
+    ):
+        raise RuntimeError(f"single_chain_formal_source_internal_gap:{level}")
+    source_min = min(source_indices, default=None)
+    source_max = max(source_indices, default=None)
+    projected_units: list[dict[str, Any]] = []
+    for raw_unit in payload.get("final_units") or []:
+        if not isinstance(raw_unit, Mapping):
+            raise RuntimeError(f"single_chain_invalid_authoritative_unit:{level}")
+        try:
+            unit_indices = [
+                int(value) for value in raw_unit.get("segment_indices") or []
+            ]
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(
+                f"single_chain_invalid_authoritative_unit_indices:{level}"
+            ) from exc
+        if not unit_indices or unit_indices != list(
+            range(unit_indices[0], unit_indices[-1] + 1)
+        ):
+            raise RuntimeError(
+                f"single_chain_noncontiguous_authoritative_unit:{level}"
+            )
+        missing = [value for value in unit_indices if value not in source_index_map]
+        unit_type = str(raw_unit.get("unit_type") or "")
+        if missing and unit_type == "walk":
+            raise RuntimeError(
+                f"single_chain_formal_walk_source_missing:{level}:"
+                f"{raw_unit.get('final_unit_id')}"
+            )
+        if missing and source_min is not None and source_max is not None and any(
+            source_min <= value <= source_max for value in missing
+        ):
+            raise RuntimeError(
+                f"single_chain_nonformal_internal_unit_gap:{level}:"
+                f"{raw_unit.get('final_unit_id')}"
+            )
+        retained = [value for value in unit_indices if value in source_index_map]
+        if not retained:
+            # A residual/pending unit wholly outside the formal edge is a
+            # diagnostic view only.  It remains present in the WATCH context.
+            continue
+        mapped = [int(source_index_map[value]) for value in retained]
+        if mapped != list(range(mapped[0], mapped[-1] + 1)):
+            raise RuntimeError(
+                f"single_chain_projected_unit_internal_gap:{level}:"
+                f"{raw_unit.get('final_unit_id')}"
+            )
+        unit = dict(raw_unit)
+        unit["segment_indices"] = mapped
+        projected_units.append(unit)
+
+    classified = [
+        int(value)
+        for unit in projected_units
+        for value in unit.get("segment_indices") or []
+    ]
+    expected = list(range(1, len(source_indices) + 1))
+    if classified != expected:
+        raise RuntimeError(f"single_chain_formal_unit_coverage_mismatch:{level}")
+    projected = dict(payload)
+    projected["final_units"] = projected_units
+    return projected
+
+
+def _single_chain_formal_segments(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    level: str,
+    source_index_map: Mapping[int, int],
+) -> tuple[list[dict[str, Any]], dict[int, int]]:
+    """Remap one report projection to its deterministic publication coordinates."""
+
+    projected: list[dict[str, Any]] = []
+    output_index_map: dict[int, int] = {}
+    for position, raw in enumerate(rows, start=1):
+        if raw.get("is_sure") is False:
+            raise RuntimeError(f"single_chain_formal_output_is_unconfirmed:{level}")
+        try:
+            original_idx = int(raw.get("idx"))
+            declared_sources = [
+                int(value)
+                for value in raw.get("source_level_local_indices") or []
+            ]
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(
+                f"single_chain_invalid_formal_output_identity:{level}"
+            ) from exc
+        if original_idx in output_index_map:
+            raise RuntimeError(f"single_chain_duplicate_formal_output_idx:{level}")
+        missing_sources = [
+            value for value in declared_sources if value not in source_index_map
+        ]
+        if missing_sources:
+            raise RuntimeError(
+                f"single_chain_formal_walk_source_missing:{level}:"
+                f"{raw.get('source_final_unit_id')}"
+            )
+        mapped_sources = [int(source_index_map[value]) for value in declared_sources]
+        if not mapped_sources or mapped_sources != list(
+            range(mapped_sources[0], mapped_sources[-1] + 1)
+        ):
+            raise RuntimeError(
+                f"single_chain_formal_output_source_gap:{level}:"
+                f"{raw.get('source_final_unit_id')}"
+            )
+        row = _compact_segment(raw)
+        row["idx"] = position
+        row["name"] = f"seg{position}"
+        row["source_level_local_indices"] = mapped_sources
+        row["segment_count"] = len(mapped_sources)
+        projected.append(row)
+        output_index_map[original_idx] = position
+    return projected, output_index_map
+
+
+def _coordinate_source_identity_revision(rows: Sequence[Mapping[str, Any]]) -> str:
+    identity_fields = (
+        "idx", "name", "t1", "p1", "t2", "p2", "is_sure",
+        "source_level", "source_level_local_indices",
+        "source_root_l0_segment_indices",
+    )
+    identity = [
+        {key: row.get(key) for key in identity_fields if key in row}
+        for row in rows
+    ]
+    return _revision(identity)
+
+
+def _coordinate_lane_context(
+    segments_by_level: Mapping[str, Sequence[Mapping[str, Any]]],
+    payload_by_level: Mapping[str, Mapping[str, Any]],
+    *,
+    source: str,
+) -> dict[str, Any]:
+    levels: dict[str, Any] = {}
+    for level in ("L0", "L1", "L2", "L3", "L4"):
+        rows = list(segments_by_level.get(level) or [])
+        payload = payload_by_level.get(level)
+        if isinstance(payload, Mapping):
+            execution_status = "executed"
+        elif level == "L4":
+            execution_status = "terminal_output"
+        elif not rows:
+            execution_status = "not_executed_no_input"
+        else:
+            execution_status = "evidence_unavailable"
+        final_units = _compact_coordinate_units(payload or {})
+        classified_indices = [
+            int(value)
+            for unit in final_units
+            for value in unit.get("segment_indices") or []
+        ]
+        classified_index_set = set(classified_indices)
+        rows_by_idx = {int(row.get("idx", -1)): row for row in rows}
+        classified_rows = [
+            rows_by_idx[idx] for idx in classified_indices if idx in rows_by_idx
+        ]
+        unclassified_indices = [
+            int(row.get("idx", -1)) for row in rows
+            if int(row.get("idx", -1)) not in classified_index_set
+        ]
+        unclassified_rows = [
+            rows_by_idx[idx] for idx in unclassified_indices if idx in rows_by_idx
+        ]
+        levels[level] = {
+            "source": source,
+            "execution_status": execution_status,
+            "segment_count": len(rows),
+            "segment_revision": _revision(rows),
+            "source_identity_revision": _coordinate_source_identity_revision(rows),
+            "classified_segment_indices": classified_indices,
+            "classified_segment_revision": _revision(classified_rows),
+            "classified_source_identity_revision": (
+                _coordinate_source_identity_revision(classified_rows)
+            ),
+            "unclassified_segment_indices": unclassified_indices,
+            "unclassified_segment_revision": _revision(unclassified_rows),
+            "unclassified_source_identity_revision": (
+                _coordinate_source_identity_revision(unclassified_rows)
+            ),
+            "final_units": final_units,
+        }
+    return {"levels": levels}
 
 
 def _mt5_time(value: Any) -> str:
@@ -210,7 +492,10 @@ def _stable_market_cutoff(rows: Sequence[Mapping[str, Any]]) -> str:
     return cutoff.isoformat(timespec="seconds")
 
 
-def _mt5_segment_payload(rows: Sequence[Mapping[str, Any]], *, color: str, generated_at: str) -> dict[str, Any]:
+def _mt5_segment_payload(
+    rows: Sequence[Mapping[str, Any]], *, color: str, generated_at: str,
+    preview_segments: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
     segments = [
         {
             "name": f"seg{pos}",
@@ -223,12 +508,14 @@ def _mt5_segment_payload(rows: Sequence[Mapping[str, Any]], *, color: str, gener
         }
         for pos, row in enumerate(rows, start=1)
     ]
-    return {
-        "revision": _revision(segments),
+    payload = {
         "combined_date": generated_at,
         "segment_count": len(segments),
+        "preview_segment_count": len(preview_segments),
         "segments": segments,
+        "preview_segments": [dict(row) for row in preview_segments],
     }
+    return {"revision": _revision(mt5_segment_display_revision_core(payload)), **payload}
 
 
 _AUDIT_SEGMENT_FIELDS = (
@@ -275,72 +562,119 @@ def _canonical_audit_segments(rows: Sequence[Mapping[str, Any]]) -> list[dict[st
 def _mt5_center_payload(
     centers: Sequence[Mapping[str, Any]],
     *,
+    preview_centers: Sequence[Mapping[str, Any]],
     level: str,
     symbol: str,
     base_level: str,
     level_segments: Sequence[Mapping[str, Any]],
+    watch_level_segments: Sequence[Mapping[str, Any]],
     generated_at: str,
 ) -> dict[str, Any]:
-    by_idx = {int(row.get("idx", -1)): row for row in level_segments}
-    rows: list[dict[str, Any]] = []
-    for pos, raw in enumerate(centers, start=1):
+    formal_by_idx = {int(row.get("idx", -1)): row for row in level_segments}
+    watch_by_idx = {int(row.get("idx", -1)): row for row in watch_level_segments}
+
+    def display_row(
+        raw: Mapping[str, Any],
+        *,
+        pos: int,
+        name_prefix: str,
+        coordinate_map: Mapping[int, Mapping[str, Any]],
+        preview: bool,
+    ) -> dict[str, Any]:
         center = dict(raw)
         start_idx, end_idx = int(center["start_seg_idx"]), int(center["end_seg_idx"])
-        start_segment, end_segment = by_idx.get(start_idx, {}), by_idx.get(end_idx, {})
-        rows.append(
-            {
-                "name": f"{level}C_{pos}",
-                "level": level,
-                "center_id": center.get("center_id"),
-                "center_idx": pos,
-                "start_seg_idx": start_idx,
-                "end_seg_idx": end_idx,
-                "start_time": _mt5_time(start_segment.get("t1")),
-                "end_time": _mt5_time(end_segment.get("t2")),
-                "zd": float(center["zd"]),
-                "zg": float(center["zg"]),
-                "dd": float(center.get("dd", center["zd"])),
-                "gg": float(center.get("gg", center["zg"])),
-                "is_sure": bool(center.get("is_sure", True)),
-                "segment_count": int(center.get("segment_count") or 0),
-                "parent_level": str(center.get("parent_level") or ""),
-                "parent_segment_idx": center.get("parent_segment_idx"),
-                "parent_segment_name": str(center.get("parent_segment_name") or ""),
-                "parent_trend_id": center.get("parent_trend_id"),
-                "parent_direction": str(center.get("parent_direction") or ""),
-                "parent_name": str(center.get("parent_segment_name") or center.get("parent_trend_id", "")),
-                "source_level": str(center.get("source_level") or ""),
-                "scope_rule": str(center.get("scope_rule") or ""),
-                "lifecycle_state": str(center.get("lifecycle_state") or ""),
-                "has_in_parent_leave": bool(center.get("has_in_parent_leave")),
-                "is_live_tail": bool(center.get("is_live_tail")),
-                "eligible_for_leave_based_bsp": bool(center.get("eligible_for_leave_based_bsp")),
-                "parent_is_global_last": bool(center.get("parent_is_global_last")),
-                "parent_is_sure": center.get("parent_is_sure"),
-                "parent_reaches_child_tail": bool(center.get("parent_reaches_child_tail")),
-                "terminal_child_is_sure": center.get("terminal_child_is_sure"),
-                "leave_is_sure": center.get("leave_is_sure"),
-                "parent_pending": center.get("parent_pending"),
-                "parent_pending_unit_id": center.get("parent_pending_unit_id"),
-                "parent_pending_side": center.get("parent_pending_side"),
-                "parent_source_level_local_indices": center.get(
-                    "parent_source_level_local_indices"
-                ),
-                "parent_source_root_l0_segment_indices": center.get(
-                    "parent_source_root_l0_segment_indices"
-                ),
-                "parent_scope_fingerprint": center.get("parent_scope_fingerprint"),
-            }
+        start_segment = coordinate_map.get(start_idx, {})
+        end_segment = coordinate_map.get(end_idx, {})
+        row = {
+            "name": f"{level}{name_prefix}_{pos}",
+            "level": level,
+            "center_id": center.get("center_id"),
+            "center_idx": pos,
+            "start_seg_idx": start_idx,
+            "end_seg_idx": end_idx,
+            "start_time": _mt5_time(start_segment.get("t1")),
+            "end_time": _mt5_time(end_segment.get("t2")),
+            "zd": float(center["zd"]),
+            "zg": float(center["zg"]),
+            "dd": float(center.get("dd", center["zd"])),
+            "gg": float(center.get("gg", center["zg"])),
+            "is_sure": False if preview else bool(center.get("is_sure", True)),
+            "segment_count": int(center.get("segment_count") or 0),
+            "parent_level": str(center.get("parent_level") or ""),
+            "parent_segment_idx": center.get("parent_segment_idx"),
+            "parent_segment_name": str(center.get("parent_segment_name") or ""),
+            "parent_trend_id": center.get("parent_trend_id"),
+            "parent_direction": str(center.get("parent_direction") or ""),
+            "parent_name": str(center.get("parent_segment_name") or center.get("parent_trend_id", "")),
+            "source_level": str(center.get("source_level") or ""),
+            "scope_rule": str(center.get("scope_rule") or ""),
+            "lifecycle_state": str(center.get("lifecycle_state") or ""),
+            "has_in_parent_leave": bool(center.get("has_in_parent_leave")),
+            "is_live_tail": bool(center.get("is_live_tail")),
+            "eligible_for_leave_based_bsp": bool(center.get("eligible_for_leave_based_bsp")),
+            "parent_is_global_last": bool(center.get("parent_is_global_last")),
+            "parent_is_sure": center.get("parent_is_sure"),
+            "parent_reaches_child_tail": bool(center.get("parent_reaches_child_tail")),
+            "terminal_child_is_sure": center.get("terminal_child_is_sure"),
+            "leave_is_sure": center.get("leave_is_sure"),
+            "parent_pending": center.get("parent_pending"),
+            "parent_pending_unit_id": center.get("parent_pending_unit_id"),
+            "parent_pending_side": center.get("parent_pending_side"),
+            "parent_source_level_local_indices": center.get(
+                "parent_source_level_local_indices"
+            ),
+            "parent_source_root_l0_segment_indices": center.get(
+                "parent_source_root_l0_segment_indices"
+            ),
+            "parent_scope_fingerprint": center.get("parent_scope_fingerprint"),
+        }
+        if preview:
+            row.update(
+                {
+                    "watch_only": True,
+                    "watch_reason": str(center.get("watch_reason") or ""),
+                    "coordinate_lane": str(center.get("coordinate_lane") or "watch"),
+                }
+            )
+        return row
+
+    rows = [
+        display_row(
+            raw,
+            pos=pos,
+            name_prefix="C",
+            coordinate_map=formal_by_idx,
+            preview=False,
         )
+        for pos, raw in enumerate(centers, start=1)
+    ]
+    preview_rows: list[dict[str, Any]] = []
+    for raw in preview_centers:
+        if not _drawable_watch_center(raw):
+            continue
+        coordinate_lane = str(raw.get("coordinate_lane") or "watch")
+        coordinate_map = formal_by_idx if coordinate_lane == "formal" else watch_by_idx
+        preview_rows.append(
+            display_row(
+                raw,
+                pos=len(preview_rows) + 1,
+                name_prefix="PC",
+                coordinate_map=coordinate_map,
+                preview=True,
+            )
+        )
+    revision_core = {"centers": rows, "preview_centers": preview_rows}
     return {
         "schema_version": "mt5_centers_v1",
-        "revision": _revision(rows),
+        "revision": _revision(revision_core),
         "generated_at": generated_at.replace("-", "."),
         "symbol": symbol,
         "base_level": base_level,
         "level": level,
         "center_count": len(rows),
+        "preview_center_count": len(preview_rows),
         "centers": rows,
+        "preview_centers": preview_rows,
     }
 
 
@@ -393,13 +727,62 @@ def _formal_center(center: Mapping[str, Any]) -> bool:
     return len(indices) >= 3 and segment_count >= 3
 
 
-def _watch_center(center: Mapping[str, Any], *, reason: str) -> dict[str, Any]:
-    """Mark a rejected formal candidate as a display/watch-only probe."""
+def _drawable_watch_center(center: Mapping[str, Any]) -> bool:
+    """Return true only for a real three-or-more-member watch center."""
+    if not bool(center.get("watch_only")) or _explicit_sure(center) is not False:
+        return False
+    indices = [value for value in center.get("segment_indices") or [] if value is not None]
+    try:
+        segment_count = int(center.get("segment_count") or len(indices))
+    except (TypeError, ValueError):
+        segment_count = len(indices)
+    return len(indices) >= 3 and segment_count >= 3
+
+
+def _watch_center(
+    center: Mapping[str, Any],
+    *,
+    reason: str,
+    coordinate_lane: str = "watch",
+) -> dict[str, Any]:
+    """Mark a rejected candidate as a display/watch-only probe in one lane."""
     row = dict(center)
     row["watch_only"] = True
     row["watch_reason"] = str(row.get("watch_reason") or reason)
     row["is_sure"] = False
+    row["coordinate_lane"] = str(coordinate_lane)
     return row
+
+
+def _formal_rejected_watch_center(
+    center: Mapping[str, Any],
+    *,
+    parent_segments: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Bind a downgraded formal candidate to its actual formal parent source."""
+    row = dict(center)
+    parent_idx = int(row.get("parent_segment_idx") or -1)
+    parent = next(
+        (
+            value for value in parent_segments
+            if int(value.get("idx", -1)) == parent_idx
+        ),
+        None,
+    )
+    if parent is not None:
+        row["parent_source_level_local_indices"] = [
+            int(value)
+            for value in parent.get("source_level_local_indices") or []
+        ]
+        row["parent_source_root_l0_segment_indices"] = [
+            int(value)
+            for value in parent.get("source_root_l0_segment_indices") or []
+        ]
+    return _watch_center(
+        row,
+        reason="formal_center_requires_three_confirmed_children",
+        coordinate_lane="formal",
+    )
 
 
 def _center_lifecycle_metadata(
@@ -412,65 +795,18 @@ def _center_lifecycle_metadata(
 ) -> dict[str, Any]:
     """Classify a center without prematurely finalizing the mutable tail.
 
-    ``LIVE_TAIL_OPEN`` is structural, not an ``is_sure`` hint: any global-last
-    parent reaching the current child tail remains mutable even when a leave or
-    explicit confirmation is visible.  Only a parent with a right-side
-    successor can become a completed boundary/leave state.
+    Shared with the contract validator.  Formal centers must pass the formal
+    child coordinate stream, not the watch stream.
     """
-    source_by_idx = {int(row.get("idx", -1)): row for row in source_segments}
-    source_tail_idx = max(source_by_idx, default=-1)
-    parent_scope = [int(value) for value in parent.get("source_level_local_indices") or []]
-    parent_tail_idx = max(parent_scope, default=-1)
-    terminal_child = source_by_idx.get(parent_tail_idx)
-    leave_idx_raw = center.get("leave_seg_idx")
-    leave_idx = int(leave_idx_raw) if leave_idx_raw is not None else None
-    has_leave = leave_idx is not None
-    parent_reaches_child_tail = parent_tail_idx == source_tail_idx and source_tail_idx >= 0
-    parent_is_sure = _explicit_sure(parent)
-    terminal_child_is_sure = _explicit_sure(terminal_child)
-    leave_is_sure = _explicit_sure(source_by_idx.get(leave_idx)) if has_leave else None
+    from .same_level_sidepath_contracts import derive_center_lifecycle_metadata
 
-    # The current global-last parent is still mutable whenever it reaches the
-    # current child tail.  A visible leave or explicit ``is_sure=True`` does
-    # not provide right-side evidence: a later child atom can extend/rewrite
-    # that parent and retract the apparent historical BSP.  Keep every such
-    # center in the watch-only lane until a non-tail successor parent exists.
-    parent_is_mutable = (
-        parent_is_confirmed is False
-        or (parent_is_global_last and parent_reaches_child_tail)
+    return derive_center_lifecycle_metadata(
+        center=center,
+        parent=parent,
+        source_segments=source_segments,
+        parent_is_global_last=parent_is_global_last,
+        parent_is_confirmed=parent_is_confirmed,
     )
-    if parent_is_mutable:
-        lifecycle_state = "LIVE_TAIL_OPEN"
-    elif has_leave:
-        lifecycle_state = "LEFT_INSIDE_PARENT"
-    else:
-        lifecycle_state = "PARENT_BOUNDARY_NO_LEAVE"
-
-    member_rows = [
-        source_by_idx.get(int(value))
-        for value in center.get("segment_indices") or []
-    ]
-    # Missing lifecycle flags are legacy input, not an explicit rejection.
-    # Treat only a concrete ``False`` child as unconfirmed; otherwise a
-    # historical center rescanned from compact V7 data would be downgraded to
-    # ``is_sure=False`` merely because the old source omitted the field.
-    members_have_explicit_false = any(
-        _explicit_sure(row) is False for row in member_rows
-    )
-    members_are_sure = bool(member_rows) and not members_have_explicit_false
-    is_live_tail = lifecycle_state == "LIVE_TAIL_OPEN"
-    return {
-        "lifecycle_state": lifecycle_state,
-        "has_in_parent_leave": has_leave,
-        "is_live_tail": is_live_tail,
-        "eligible_for_leave_based_bsp": lifecycle_state == "LEFT_INSIDE_PARENT",
-        "is_sure": bool(members_are_sure and not is_live_tail),
-        "parent_is_global_last": bool(parent_is_global_last),
-        "parent_is_sure": parent_is_sure,
-        "parent_reaches_child_tail": bool(parent_reaches_child_tail),
-        "terminal_child_is_sure": terminal_child_is_sure,
-        "leave_is_sure": leave_is_sure,
-    }
 
 
 def _rescan_centers_within_final_parent_segments(
@@ -480,17 +816,31 @@ def _rescan_centers_within_final_parent_segments(
     source_segments: Sequence[Mapping[str, Any]],
     parent_segments: Sequence[Mapping[str, Any]],
     parent_level_payload: Mapping[str, Any] | None = None,
+    source_level_payload: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Rebuild centers inside immutable final parent-segment boundaries.
 
     Recursive classification needs preliminary centers before the next level
     exists.  Those preliminary centers are not authoritative for delivery:
     once final parent segments exist, every published child-level center is
-    rescanned from scratch inside exactly one parent segment.  When available,
-    ``parent_level_payload`` is also used to reject a center whose containing
-    parent atom is still a boundary-pending unit; projected atoms alone carry
-    ``is_sure=True`` and are not sufficient right-side evidence.
+    rescanned from scratch inside exactly one parent segment.  The containing
+    parent segment's explicit ``is_sure`` value is authoritative for this
+    child center.  ``parent_level_payload`` remains an API-compatibility input;
+    its final units describe whether those parent segments form the next level
+    and must not downgrade an already confirmed direct parent.
     """
+    from .l0_whole_priority import is_uniform_whole_priority, same_level_geometry_rows
+    uniform_rules = is_uniform_whole_priority(source_level_payload or {})
+    source_endpoint_policy = str(
+        ((source_level_payload or {}).get("rules") or {}).get("endpoint_policy")
+        or "legacy_compatible"
+    )
+    if uniform_rules:
+        source_segments = same_level_geometry_rows(
+            source_segments,
+            base_level=source_level,
+            endpoint_policy=source_endpoint_policy,
+        )
     parent_rows: list[dict[str, Any]] = []
     parent_by_idx: dict[int, dict[str, Any]] = {}
     for raw_parent in parent_segments:
@@ -513,21 +863,90 @@ def _rescan_centers_within_final_parent_segments(
     if not parent_rows:
         return []
     last_parent_idx = max(int(row["normalized_trend_id"]) for row in parent_rows)
-    parent_confirmation: dict[int, bool] = {}
-    for unit in (dict(parent_level_payload or {}).get("final_units") or []):
-        if not isinstance(unit, Mapping):
-            continue
-        unit_type = str(unit.get("unit_type") or "")
-        if unit_type not in {"walk", "boundary_pending"}:
-            continue
-        confirmed = unit_type == "walk"
-        for value in unit.get("segment_indices") or []:
-            try:
-                parent_confirmation[int(value)] = confirmed
-            except (TypeError, ValueError):
-                continue
+    from .l0_whole_priority import selected_l0_ruleset
+    rescanned = rescan_l0_centers_within_preliminary_trends(
+        source_segments,
+        parent_rows,
+        paired_extension_members=bool(
+            str(source_level).upper() == "L1"
+            and selected_l0_ruleset() == "ver9"
+        ),
+    )
+    if uniform_rules:
+        from .final_walk_audit import _v2_complete_walk_centers
+        source_by_idx = {int(row["idx"]): dict(row) for row in source_segments}
+        selected_centers = []
+        for parent in parent_rows:
+            parent_idx = int(parent["normalized_trend_id"])
+            indices = list(range(int(parent["start_seg_idx"]), int(parent["end_seg_idx"]) + 1))
+            child_rows = [source_by_idx[index] for index in indices]
+            parsed = _v2_complete_walk_centers(
+                {"final_unit_id": parent_idx},
+                indices=indices,
+                rows=child_rows,
+                policy="ver9",
+                preserve_non_extreme_front_members=(
+                    source_endpoint_policy == "legacy_compatible"
+                ),
+            )
+            if parsed is None:
+                raise ValueError(f"Invalid formal {source_level} role parse inside {parent_level}.{parent_idx}")
+            for center in parsed[0]:
+                selected = dict(center)
+                selected["local_center_id"] = selected["center_id"]
+                selected["core_start_seg_idx"] = selected["core_segment_indices"][0]
+                selected["core_end_seg_idx"] = selected["core_segment_indices"][-1]
+                selected["extension_segment_indices"] = list(selected["extension_global_indices"])
+                selected["range_low"] = selected["dd"]
+                selected["range_high"] = selected["gg"]
+                selected["parent_direction"] = parent["direction"]
+                member_end = int(selected["end_seg_idx"])
+                selected["leave_seg_idx"] = member_end + 1 if member_end < indices[-1] else None
+                selected["center_id"] = len(selected_centers)
+                selected_centers.append(selected)
+        rescanned = {**dict(rescanned), "centers": selected_centers}
+    elif str(source_level).upper() == "L1" and selected_l0_ruleset() == "ver9":
+        from .l1_role_reinterpretation import select_l1_complete_walk_roles
 
-    rescanned = rescan_l0_centers_within_preliminary_trends(source_segments, parent_rows)
+        source_by_idx = {
+            int(row["idx"]): dict(row)
+            for row in source_segments
+            if row.get("idx") is not None
+        }
+        preferred_by_parent: dict[int, list[dict[str, Any]]] = {}
+        for center in classify_l0_internal_center_shapes(rescanned).get("centers") or []:
+            preferred_by_parent.setdefault(
+                int(center.get("parent_trend_id", -1)), []
+            ).append(dict(center))
+        selected_centers: list[dict[str, Any]] = []
+        for parent in parent_rows:
+            parent_idx = int(parent["normalized_trend_id"])
+            child_rows = [
+                source_by_idx[index]
+                for index in range(
+                    int(parent["start_seg_idx"]), int(parent["end_seg_idx"]) + 1
+                )
+                if index in source_by_idx
+            ]
+            if not child_rows:
+                continue
+            role_facts = select_l1_complete_walk_roles(
+                child_rows,
+                preferred_centers=preferred_by_parent.get(parent_idx, []),
+                confirmation_rows=source_segments,
+            )
+            if not role_facts["valid"]:
+                continue
+            for center in role_facts["centers"]:
+                selected = dict(center)
+                selected["parent_trend_id"] = parent_idx
+                selected["local_center_id"] = int(
+                    selected.get("center_id", len(selected_centers))
+                )
+                selected_centers.append(selected)
+        for center_id, center in enumerate(selected_centers):
+            center["center_id"] = int(center_id)
+        rescanned = {**dict(rescanned), "centers": selected_centers}
     centers: list[dict[str, Any]] = []
     for raw_center in rescanned.get("centers") or []:
         center = dict(raw_center)
@@ -550,7 +969,7 @@ def _rescan_centers_within_final_parent_segments(
                 parent=parent,
                 source_segments=source_segments,
                 parent_is_global_last=parent_idx == last_parent_idx,
-                parent_is_confirmed=parent_confirmation.get(parent_idx),
+                parent_is_confirmed=_explicit_sure(parent),
             )
         )
         centers.append(center)
@@ -581,6 +1000,14 @@ def _rescan_centers_within_official_boundary_pending_parent(
     visible.  Therefore they can be drawn and observed, never used by a formal
     leave-based BSP gate.
     """
+    from .l0_whole_priority import is_uniform_whole_priority, same_level_geometry_rows
+    uniform_rules = is_uniform_whole_priority(level_payload)
+    if uniform_rules:
+        source_segments = same_level_geometry_rows(
+            source_segments,
+            base_level=source_level,
+            endpoint_policy=(level_payload.get("rules") or {}).get("endpoint_policy"),
+        )
     source_by_idx = {
         int(row.get("idx", -1)): dict(row)
         for row in source_segments
@@ -657,9 +1084,14 @@ def _rescan_centers_within_official_boundary_pending_parent(
         "start_seg_idx": child_indices[0],
         "end_seg_idx": child_indices[-1],
     }
+    from .l0_whole_priority import selected_l0_ruleset
     rescanned = rescan_l0_centers_within_preliminary_trends(
         source_segments,
         [provisional_parent],
+        paired_extension_members=bool(
+            uniform_rules or (str(source_level).upper() == "L1"
+            and selected_l0_ruleset() == "ver9")
+        ),
     )
     raw_centers = list(rescanned.get("centers") or [])
     # A sub-three-atom suffix is diagnostic evidence only.  Mark it explicitly
@@ -829,34 +1261,27 @@ def build_l0_to_l4_delivery(
     symbol: str = "",
     base_level: str = "1M",
     report: Mapping[str, Any] | None = None,
+    formal_report_override: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a compact, versioned delivery contract without touching MT5 files."""
+    if formal_report_override is not None:
+        raise RuntimeError(
+            "single_chain_formal_report_override_is_forbidden"
+        )
     # Canonicalize the complete root stream before any confirmed/pending
     # projection.  The canonical rows are the only source of publication
     # coordinates: a zero-based Rust capture and a one-based MT5 capture must
     # therefore produce the same watch/root identity.
     canonical_l0 = canonicalize_root_l0_segments(l0_segments)
     canonical_l0_by_local_idx = {int(row["idx"]): row for row in canonical_l0}
-    report = dict(report) if isinstance(report, Mapping) else classify_l0_to_l4(l0_segments, symbol=symbol)
-    diagnostic_report = report
-    # The all-row classifier remains the source of watch/diagnostic evidence.
-    # When the input carries an explicit unconfirmed suffix, run the formal
-    # recursive projection on a copied confirmed prefix as well.  This keeps
-    # historical formal levels stable while retaining the complete all-row
-    # frontier for watch consumers.
-    formal_report = report
-    explicit_false_l0 = any(row.get("is_sure") is False for row in canonical_l0)
-    if explicit_false_l0:
-        # Classify only the confirmed canonical copy.  Its local indices are
-        # intentionally regenerated by the recursive classifier, while the
-        # canonical source/root provenance ([3]..[20] in a head+tail pending
-        # stream) remains attached to every copied row.
-        formal_input = [
-            dict(row)
-            for row in canonical_l0
-            if row.get("is_sure") is not False
-        ]
-        formal_report = classify_l0_to_l4(formal_input, symbol=symbol)
+    report = (
+        dict(report)
+        if isinstance(report, Mapping)
+        else classify_l0_to_l4(l0_segments, symbol=symbol)
+    )
+    report_chain = str((report.get("rules") or {}).get("analysis_chain") or "")
+    if report_chain != ANALYSIS_CHAIN:
+        raise RuntimeError("single_chain_authoritative_report_required")
     algorithm_revision = sidepath_algorithm_revision()
     generated_at = _stable_market_cutoff(l0_segments)
     # Keep the classifier's complete L0 stream for diagnostics/watch and
@@ -882,67 +1307,124 @@ def build_l0_to_l4_delivery(
             # classification needs explicit unfinished evidence at the live L0
             # tail.  Preserve the canonical input value instead of guessing.
             row["is_sure"] = canonical.get("is_sure") is not False
-    formal_l0_rows = [
-        dict(row) for row in all_l0_rows if row.get("is_sure") is not False
-    ]
-    # L0 publication coordinates are local to the formal confirmed stream.
-    # Reindex only this copied lane; source-level/root provenance and all
-    # geometry/time fields remain the canonical values above.
-    for local_idx, row in enumerate(formal_l0_rows, start=1):
-        row["idx"] = local_idx
-        row["name"] = f"seg{local_idx}"
+    formal_l0_rows: list[dict[str, Any]] = []
+    formal_index_maps: dict[str, dict[int, int]] = {"L0": {}}
+    for row in all_l0_rows:
+        if row.get("is_sure") is False:
+            continue
+        original_idx = int(row["idx"])
+        formal_idx = len(formal_l0_rows) + 1
+        formal_row = dict(row)
+        formal_row["idx"] = formal_idx
+        formal_row["name"] = f"seg{formal_idx}"
+        formal_l0_rows.append(formal_row)
+        formal_index_maps["L0"][original_idx] = formal_idx
+    kept_l0_indices = sorted(formal_index_maps["L0"])
+    if kept_l0_indices and kept_l0_indices != list(
+        range(kept_l0_indices[0], kept_l0_indices[-1] + 1)
+    ):
+        raise RuntimeError("single_chain_formal_source_internal_gap:L0")
     level_segments: dict[str, list[dict[str, Any]]] = {"L0": formal_l0_rows}
     level_centers: dict[str, list[dict[str, Any]]] = {}
     watch_centers: dict[str, list[dict[str, Any]]] = {}
-    # ``next_segments`` may contain an explicit pending tail for display and
-    # watch consumers.  Keep that diagnostic lane separate from the formal
-    # confirmed-only level segments used by recursive/BSP publication.
+    # Both views are deterministic projections of the same report.  WATCH
+    # retains ``next_segments`` while formal publication consumes that
+    # report's ``formal_next_segments``; neither view invokes a classifier.
     watch_level_segments: dict[str, list[dict[str, Any]]] = {"L0": list(all_l0_rows)}
     level_runs: list[dict[str, Any]] = []
     provenance: list[dict[str, Any]] = []
     anomalies: list[dict[str, Any]] = []
-    diagnostic_entries = list(diagnostic_report.get("levels") or [])
-    for entry_index, entry in enumerate(formal_report.get("levels") or []):
+    payload_by_level: dict[str, dict[str, Any]] = {}
+    watch_payload_by_level: dict[str, dict[str, Any]] = {}
+    for raw_entry in report.get("levels") or []:
+        if not isinstance(raw_entry, Mapping):
+            raise RuntimeError("single_chain_authoritative_report_entry_invalid")
+        entry = dict(raw_entry)
         level = str(entry["level"])
         next_level = str(entry["next_level"])
-        next_rows = [_compact_segment(row) for row in entry.get("next_segments") or []]
-        diagnostic_entry = (
-            diagnostic_entries[entry_index]
-            if entry_index < len(diagnostic_entries)
-            else {}
+        if level not in formal_index_maps:
+            raise RuntimeError(f"single_chain_formal_source_map_missing:{level}")
+        payload = dict(entry.get("payload") or {})
+        watch_payload_by_level[level] = payload
+        payload_by_level[level] = _single_chain_formal_payload(
+            payload,
+            level=level,
+            source_index_map=formal_index_maps[level],
         )
-        diagnostic_next_rows = [
+        next_rows = [
             _compact_segment(row)
-            for row in (diagnostic_entry.get("next_segments") or [])
+            for row in entry.get("next_segments") or []
+            if isinstance(row, Mapping)
         ]
-        formal_rows = [
-            row for row in next_rows if row.get("is_sure") is not False
-        ]
+        if "formal_next_segments" not in entry:
+            raise RuntimeError(
+                f"single_chain_formal_next_segments_missing:{level}"
+            )
+        formal_rows, next_index_map = _single_chain_formal_segments(
+            [
+                row
+                for row in entry.get("formal_next_segments") or []
+                if isinstance(row, Mapping)
+            ],
+            level=next_level,
+            source_index_map=formal_index_maps[level],
+        )
+        formal_index_maps[next_level] = next_index_map
         level_segments[next_level] = formal_rows
-        watch_level_segments[next_level] = diagnostic_next_rows or list(next_rows)
+        watch_level_segments[next_level] = next_rows
         level_centers[level] = [
             center
-            for center in _flatten_centers(entry["payload"])
+            for center in _flatten_centers(payload_by_level[level])
             if _formal_center(center)
         ]
         watch_centers[level] = [
             _watch_center(center, reason="classifier_preliminary_watch")
-            for center in _flatten_centers(diagnostic_entry.get("payload") or entry["payload"])
+            for center in _flatten_centers(payload)
             if not _formal_center(center)
         ]
-        level_audit = audit_final_same_level_walks(
-            {
-                "base_level": level,
-                # Incremental tail stitching keeps a compact identity view in
-                # ``segments``.  When available, audit the complete enriched
-                # classifier frontier from this run so center roles/probes
-                # remain evidence rather than being silently dropped.
-                "segments": entry["payload"].get("classifier_segments")
-                or entry["payload"].get("segments")
-                or [],
-                "final_units": entry["payload"].get("final_units") or [],
-            }
-        )
+        if pending_only_enabled() and entry["payload"].get("pending_only_incremental"):
+            # Completed units were audited before they became frozen.  The
+            # pending-only classifier audits only the live slice and stores a
+            # composite result.  Re-running this function over the complete
+            # history would defeat the selected mode and could reinterpret a
+            # frozen V30 boundary.
+            level_audit = dict(
+                (entry["payload"].get("fallback_repair") or {}).get("after_audit")
+                or {}
+            )
+            if str(level_audit.get("schema_version") or "") != (
+                "pending_only_composite_audit_v1"
+            ):
+                raise RuntimeError(
+                    f"pending_only_composite_audit_missing:{level}"
+                )
+        else:
+            level_audit = audit_final_same_level_walks(
+                {
+                    "base_level": level,
+                    "rule_version": entry["payload"].get("rule_version"),
+                    "rules": dict(entry["payload"].get("rules") or {}),
+                    "experimental_pending_reverse_no_extreme_enabled": bool(
+                        entry["payload"].get(
+                            "experimental_pending_reverse_no_extreme_enabled"
+                        ) is True
+                    ),
+                    # Incremental tail stitching keeps a compact identity view in
+                    # ``segments``.  When available, audit the complete enriched
+                    # classifier frontier from this run so center roles/probes
+                    # remain evidence rather than being silently dropped.
+                    "segments": entry["payload"].get("classifier_segments")
+                    or entry["payload"].get("segments")
+                    or [],
+                    "final_units": entry["payload"].get("final_units") or [],
+                    "whole_priority_diagnostics": dict(
+                        entry["payload"].get("whole_priority_diagnostics") or {}
+                    ),
+                    "third_bsp_boundary_protections": (
+                        entry["payload"].get("third_bsp_boundary_protections") or []
+                    ),
+                }
+            )
         # The classifier's fallback metadata is path-dependent: a tail repair
         # may retain a compact counter-only summary while a cold run carries
         # the full read-only audit.  Rebuild the post-assembly audit from the
@@ -961,7 +1443,7 @@ def build_l0_to_l4_delivery(
             end = int(unit.get("end_seg_idx", -1))
             input_count = int(entry["input_segment_count"])
             scope = "head" if start == 1 else ("tail" if end == input_count else "middle")
-            severity = classify_final_walk_issue_severity(unit, input_segment_count=input_count)
+            severity = classify_final_walk_issue_severity(unit, input_segment_count=input_count, base_level=level)
             anomalies.append(
                 {
                     "level": level,
@@ -1012,9 +1494,21 @@ def build_l0_to_l4_delivery(
                 "level": level,
                 "next_level": next_level,
                 "input_segment_count": int(entry["input_segment_count"]),
-            "output_segment_count": int(len(formal_rows)),
+                "output_segment_count": int(len(formal_rows)),
                 "validation": level_validation,
                 "timings_ms": dict(entry.get("timings_ms") or {}),
+                "pending_only": dict(
+                    payload.get("pending_only_incremental") or {}
+                ),
+                "formal_pending_only": dict(
+                    payload.get("pending_only_incremental") or {}
+                ),
+                "tail_window_optimization": dict(
+                    (entry["payload"].get("whole_priority_diagnostics") or {}).get(
+                        "tail_window_optimization"
+                    )
+                    or {}
+                ),
                 "fallback_before": dict((entry["payload"].get("fallback_repair") or {}).get("before_audit") or {}),
                 "fallback_after": dict(level_audit),
             }
@@ -1034,15 +1528,7 @@ def build_l0_to_l4_delivery(
         level_segments.setdefault(level, [])
         level_centers.setdefault(level, [])
         watch_centers.setdefault(level, [])
-        watch_level_segments.setdefault(level, list(level_segments[level]))
-    payload_by_level = {
-        str(entry.get("level") or ""): dict(entry.get("payload") or {})
-        for entry in formal_report.get("levels") or []
-    }
-    diagnostic_payload_by_level = {
-        str(entry.get("level") or ""): dict(entry.get("payload") or {})
-        for entry in diagnostic_report.get("levels") or []
-    }
+        watch_level_segments.setdefault(level, [])
     live_center_counts: dict[str, int] = {}
     for source_level, parent_level in STRICT_CENTER_PARENT_LEVELS:
         rescanned_formal_candidates = _rescan_centers_within_final_parent_segments(
@@ -1056,14 +1542,18 @@ def build_l0_to_l4_delivery(
             source_segments=level_segments[source_level],
             parent_segments=level_segments[parent_level],
             parent_level_payload=payload_by_level.get(parent_level) or {},
+            source_level_payload=payload_by_level.get(source_level) or {},
         )
         formal_centers = [
-            center
+            {**center, "coordinate_lane": "formal"}
             for center in rescanned_formal_candidates
             if _formal_center(center)
         ]
         rejected_centers = [
-            _watch_center(center, reason="formal_center_requires_three_confirmed_children")
+            _formal_rejected_watch_center(
+                center,
+                parent_segments=level_segments[parent_level],
+            )
             for center in rescanned_formal_candidates
             if not _formal_center(center)
         ]
@@ -1072,11 +1562,7 @@ def build_l0_to_l4_delivery(
             parent_level=parent_level,
             source_segments=watch_level_segments[source_level],
             final_parent_segments=level_segments[parent_level],
-            level_payload=(
-                diagnostic_payload_by_level.get(source_level)
-                or payload_by_level.get(source_level)
-                or {}
-            ),
+            level_payload=watch_payload_by_level.get(source_level) or {},
             center_id_offset=max(
                 (int(row.get("center_id", 0)) for row in formal_centers),
                 default=0,
@@ -1094,9 +1580,30 @@ def build_l0_to_l4_delivery(
         deduped_watch: list[dict[str, Any]] = []
         seen_watch: set[tuple[Any, ...]] = set()
         for center in watch_rows:
+            coordinate_lane = str(center.get("coordinate_lane") or "watch")
+            coordinate_rows = (
+                level_segments[source_level]
+                if coordinate_lane == "formal"
+                else watch_level_segments[source_level]
+            )
+            coordinate_map = {
+                int(row.get("idx", -1)): row for row in coordinate_rows
+            }
+            member_roots = tuple(
+                int(root)
+                for member_idx in center.get("segment_indices") or []
+                for root in (
+                    coordinate_map.get(int(member_idx), {}).get(
+                        "source_root_l0_segment_indices"
+                    )
+                    or []
+                )
+            )
             key = (
+                coordinate_lane,
+                member_roots,
                 center.get("parent_level"),
-                center.get("parent_segment_idx"),
+                tuple(center.get("parent_source_root_l0_segment_indices") or []),
                 center.get("start_seg_idx"),
                 center.get("end_seg_idx"),
             )
@@ -1126,6 +1633,23 @@ def build_l0_to_l4_delivery(
                 int(row.get("end_seg_idx", -1)),
             ),
         )
+    coordinate_context_core = {
+        "schema_version": "same_level_coordinate_context_v1",
+        "formal": _coordinate_lane_context(
+            level_segments,
+            payload_by_level,
+            source="single_authoritative_report_formal_projection",
+        ),
+        "watch": _coordinate_lane_context(
+            watch_level_segments,
+            watch_payload_by_level,
+            source="single_authoritative_report_complete_frontier",
+        ),
+    }
+    coordinate_context = {
+        **coordinate_context_core,
+        "revision": _revision(coordinate_context_core),
+    }
     compact_levels = {
         level: {
             "schema_version": "same_level_sidepath_segments_v1",
@@ -1134,23 +1658,43 @@ def build_l0_to_l4_delivery(
             "level": level,
             "segment_count": len(rows),
             "segments": rows,
+            "watch_segment_count": len(watch_level_segments[level]),
+            "watch_segments": list(watch_level_segments[level]),
+            "watch_segment_revision": _revision(watch_level_segments[level]),
             "revision": _structural_revision(rows),
         }
         for level, rows in level_segments.items()
     }
     display_generated_at = generated_at.replace("T", " ")[:19]
     colors = {"L0": "red", "L1": "blue", "L2": "green", "L3": "orange", "L4": "purple"}
+    preview_segments_by_level: dict[str, list[dict[str, Any]]] = {"L0": []}
+    for source_level, parent_level in STRICT_CENTER_PARENT_LEVELS:
+        preview_segments_by_level[parent_level] = pending_segment_preview(
+            source_level=source_level,
+            parent_level=parent_level,
+            formal_rows=level_segments[source_level],
+            watch_rows=watch_level_segments[source_level],
+            parent_rows=level_segments[parent_level],
+            root_rows=watch_level_segments["L0"],
+            coordinate_context=coordinate_context,
+            color=colors[parent_level],
+        )
     mt5_segments_by_level = {
-        level: _mt5_segment_payload(value["segments"], color=colors[level], generated_at=display_generated_at)
+        level: _mt5_segment_payload(
+            value["segments"], color=colors[level], generated_at=display_generated_at,
+            preview_segments=preview_segments_by_level[level],
+        )
         for level, value in compact_levels.items()
     }
     mt5_centers_by_level = {
         level: _mt5_center_payload(
             level_centers[level],
+            preview_centers=watch_centers[level],
             level=level,
             symbol=str(symbol),
             base_level=str(base_level),
             level_segments=level_segments[level],
+            watch_level_segments=watch_level_segments[level],
             generated_at=display_generated_at,
         )
         for level in ("L0", "L1", "L2", "L3", "L4")
@@ -1162,6 +1706,10 @@ def build_l0_to_l4_delivery(
     }
     displayed_centers = {
         level: payload["centers"][-display_limits["centers"] :]
+        for level, payload in mt5_centers_by_level.items()
+    }
+    displayed_preview_centers = {
+        level: payload["preview_centers"][-display_limits["centers"] :]
         for level, payload in mt5_centers_by_level.items()
     }
     displayed_watch_centers = {
@@ -1176,14 +1724,21 @@ def build_l0_to_l4_delivery(
         "limits": display_limits,
         "counts": {
             **{level: len(rows) for level, rows in displayed_segments.items()},
+            **{f"{level}_preview_segments": len(rows) for level, rows in preview_segments_by_level.items()},
             **{f"{level}_centers": len(rows) for level, rows in displayed_centers.items()},
+            **{
+                f"{level}_preview_centers": len(rows)
+                for level, rows in displayed_preview_centers.items()
+            },
             **{
                 f"{level}_watch_centers": len(rows)
                 for level, rows in displayed_watch_centers.items()
             },
         },
         "segments": displayed_segments,
+        "preview_segments": preview_segments_by_level,
         "centers": displayed_centers,
+        "preview_centers": displayed_preview_centers,
         "watch_centers": displayed_watch_centers,
     }
     mt5_combined_display = {
@@ -1229,12 +1784,51 @@ def build_l0_to_l4_delivery(
     # are visible audit states accepted by the sidepath rules.  They must not
     # downgrade an otherwise structurally valid production result.
     delivery_status = "ok" if severe_anomaly_count == 0 else "degraded"
+    # Persist the authoritative report through the current per-level audit
+    # files.  Incremental cache recovery deliberately does not read the old
+    # retained full bundle, so each current level must carry enough evidence
+    # to reconstruct and independently validate the one analysis chain.
+    public_report = _strip_internal_state_provenance(report)
+    public_levels: list[dict[str, Any]] = []
+    for raw_entry in report.get("levels") or []:
+        entry = dict(raw_entry)
+        payload = dict(entry.get("payload") or {})
+        payload.pop("classifier_segments", None)
+        entry["payload"] = payload
+        public_levels.append(entry)
+    public_report["levels"] = public_levels
+    public_entries = {
+        str(entry.get("level") or ""): entry
+        for entry in public_levels
+        if isinstance(entry, Mapping)
+    }
+    analysis_chain_evidence_revisions: dict[str, str] = {}
+    for level in ("L0", "L1", "L2", "L3", "L4"):
+        evidence_core = {
+            "schema_version": "same_level_authoritative_chain_evidence_v1",
+            "analysis_chain": ANALYSIS_CHAIN,
+            "report_schema_version": str(public_report.get("schema_version") or ""),
+            "report_symbol": str(public_report.get("symbol") or symbol),
+            "report_rules": dict(public_report.get("rules") or {}),
+            "requested_max_level": public_report.get("requested_max_level"),
+            "highest_materialized_level": public_report.get(
+                "highest_materialized_level"
+            ),
+            "level": level,
+            "entry": public_entries.get(level),
+        }
+        evidence = {**evidence_core, "revision": _revision(evidence_core)}
+        compact_levels[level]["authoritative_chain_evidence"] = evidence
+        analysis_chain_evidence_revisions[level] = evidence["revision"]
     manifest_core = {
         "schema_version": "same_level_l0_to_l4_sidepath_manifest_v1",
         "symbol": str(symbol),
         "base_level": str(base_level),
         "supported_levels": ["L0", "L1", "L2", "L3", "L4"],
+        "analysis_chain": ANALYSIS_CHAIN,
+        "analysis_chain_evidence_revisions": analysis_chain_evidence_revisions,
         "algorithm_revision": algorithm_revision,
+        "coordinate_context": coordinate_context,
         "highest_materialized_level": report.get("highest_materialized_level"),
         "level_runs": level_runs,
         "level_revisions": {level: value["revision"] for level, value in compact_levels.items()},
@@ -1329,19 +1923,53 @@ def build_l0_to_l4_delivery(
         "combined_display_revision": mt5_combined_display["revision"],
     }
     mt5_generation = {**generation_core, "revision": _revision(generation_core)}
-    # ``classifier_segments`` is an incremental seam diagnostic retained in
-    # private state for the next append.  It is not part of the public bundle;
-    # the published report already contains the canonical stitched segments
-    # and the complete read-only after-audit above.
-    public_report = _strip_internal_state_provenance(report)
-    public_levels: list[dict[str, Any]] = []
-    for raw_entry in report.get("levels") or []:
-        entry = dict(raw_entry)
-        payload = dict(entry.get("payload") or {})
-        payload.pop("classifier_segments", None)
-        entry["payload"] = payload
-        public_levels.append(entry)
-    public_report["levels"] = public_levels
+    # ``classifier_segments`` remains private state; ``public_report`` above
+    # is the manifest-bound report reconstructed from current level files.
+    public_payload_by_level = {
+        str(entry.get("level") or ""): dict(entry.get("payload") or {})
+        for entry in public_levels
+        if isinstance(entry, Mapping)
+    }
+    for level, level_payload in compact_levels.items():
+        analysis_payload = public_payload_by_level.get(level) or {}
+        pending_units: list[dict[str, Any]] = []
+        for raw_unit in analysis_payload.get("final_boundary_pending_units") or []:
+            if not isinstance(raw_unit, Mapping):
+                continue
+            pending_units.append(
+                {
+                    "final_unit_id": raw_unit.get("final_unit_id"),
+                    "unit_type": str(raw_unit.get("unit_type") or ""),
+                    "segment_indices": [
+                        int(value) for value in raw_unit.get("segment_indices") or []
+                    ],
+                    "direction": str(raw_unit.get("direction") or "").lower(),
+                    "boundary_pending_side": str(
+                        raw_unit.get("boundary_pending_side") or ""
+                    ),
+                    "is_sure": raw_unit.get("is_sure"),
+                    "recursive_projection_blocked": raw_unit.get(
+                        "recursive_projection_blocked"
+                    ),
+                }
+            )
+        pending_core = {
+            "schema_version": "same_level_pending_analysis_evidence_v1",
+            "level": level,
+            "source_segment_indices": [
+                int(row.get("idx"))
+                for row in analysis_payload.get("segments") or []
+                if isinstance(row, Mapping) and row.get("idx") is not None
+            ],
+            "watch_segment_revision": str(
+                level_payload.get("watch_segment_revision") or ""
+            ),
+            "final_boundary_pending_units": pending_units,
+        }
+        level_payload["pending_analysis_evidence"] = {
+            **pending_core,
+            "revision": _revision(pending_core),
+        }
     return {
         "schema_version": "same_level_l0_to_l4_sidepath_bundle_v1",
         "generated_at": generated_at,
@@ -1372,6 +2000,9 @@ def build_authoritative_l0_to_l4_outcome(
     base_level: str = "1M",
     previous_state: Mapping[str, Any] | None = None,
     force_full: bool = False,
+    tail_scope_baseline: Mapping[str, Any] | None = None,
+    incremental_window_start: str | None = None,
+    frozen_baseline_proof: Mapping[str, Any] | None = None,
     builder=None,
 ) -> dict[str, Any]:
     """Shared authoritative entry used by production and batch adapters.
@@ -1381,30 +2012,329 @@ def build_authoritative_l0_to_l4_outcome(
     signal/online/MT5 code while preserving the original full API.
     """
     algorithm_revision = sidepath_algorithm_revision()
-    outcome = classify_same_level_authoritative(
-        l0_segments,
-        symbol=symbol,
-        base_level=base_level,
-        previous_state=previous_state,
-        algorithm_revision=algorithm_revision,
-        force_full=force_full,
-    )
-    bundle_builder = builder or build_l0_to_l4_delivery
-    try:
-        bundle = bundle_builder(
+    expected_revision = str(os.environ.get("CHAN_EXPECTED_ALGORITHM_REVISION") or "")
+    if expected_revision and expected_revision != algorithm_revision:
+        raise RuntimeError(
+            "sidepath source revision does not match launcher preflight: "
+            f"expected {expected_revision}, loaded {algorithm_revision}"
+        )
+
+    scope_plan: dict[str, Any] | None = None
+    pending_mode = pending_only_enabled()
+    rebaseline_mode = rule_change_rebaseline_enabled()
+    if rebaseline_mode and tail_scope_baseline is None:
+        raise RuntimeError(
+            "rule_change_rebaseline_requires_verified_full_baseline"
+        )
+    effective_previous_state = None if rebaseline_mode else previous_state
+    if tail_scope_baseline is not None:
+        if not isinstance(tail_scope_baseline, Mapping):
+            raise ValueError("V26 tail scope baseline must be one full sidepath bundle")
+        baseline_manifest = tail_scope_baseline.get("manifest")
+        baseline_levels = tail_scope_baseline.get("levels")
+        if not isinstance(baseline_manifest, Mapping) or not isinstance(baseline_levels, Mapping):
+            raise ValueError("V26 tail scope baseline is missing manifest or levels")
+        if not str(baseline_manifest.get("revision") or ""):
+            raise ValueError("V26 tail scope baseline manifest revision is missing")
+        if not str(baseline_manifest.get("algorithm_revision") or ""):
+            raise ValueError("V26 tail scope baseline algorithm revision is missing")
+        coordinate_context = baseline_manifest.get("coordinate_context")
+        if not isinstance(coordinate_context, Mapping):
+            raise ValueError("V26 tail scope baseline coordinate context is missing")
+        coordinate_revision = str(coordinate_context.get("revision") or "")
+        coordinate_core = {
+            key: value for key, value in coordinate_context.items() if key != "revision"
+        }
+        if not coordinate_revision or coordinate_revision != _revision(coordinate_core):
+            raise ValueError("V26 tail scope baseline coordinate context revision is invalid")
+        formal_context = coordinate_context.get("formal")
+        formal_levels = (
+            formal_context.get("levels")
+            if isinstance(formal_context, Mapping)
+            else None
+        )
+        if not isinstance(formal_levels, Mapping):
+            raise ValueError("V26 tail scope baseline formal coordinate levels are missing")
+        watch_context = coordinate_context.get("watch")
+        watch_levels = (
+            watch_context.get("levels")
+            if isinstance(watch_context, Mapping)
+            else None
+        )
+        baseline_watch_segments = tail_scope_baseline.get(
+            "watch_segments_by_level"
+        )
+        if not isinstance(watch_levels, Mapping) or not isinstance(
+            baseline_watch_segments, Mapping
+        ):
+            raise ValueError(
+                "V26 tail scope baseline watch coordinate evidence is missing"
+            )
+        level_segments: dict[str, list[dict[str, Any]]] = {}
+        projection_watch_segments: dict[str, list[dict[str, Any]]] = {}
+        manifest_level_revisions = baseline_manifest.get("level_revisions") or {}
+        if not isinstance(manifest_level_revisions, Mapping):
+            raise ValueError("V26 tail scope baseline level revisions are missing")
+        for level in ("L0", "L1", "L2", "L3", "L4"):
+            level_payload = baseline_levels.get(level)
+            if not isinstance(level_payload, Mapping):
+                raise ValueError(f"V26 tail scope baseline is missing {level}")
+            rows = level_payload.get("segments")
+            if not isinstance(rows, list):
+                raise ValueError(f"V26 tail scope baseline {level} segments are invalid")
+            actual_revision = _structural_revision(rows)
+            embedded_revision = str(level_payload.get("revision") or "")
+            manifest_revision = str(manifest_level_revisions.get(level) or "")
+            if not embedded_revision or embedded_revision != manifest_revision:
+                raise ValueError(
+                    f"V26 tail scope baseline {level} level revision does not match manifest"
+                )
+            if actual_revision != embedded_revision:
+                raise ValueError(
+                    f"V26 tail scope baseline {level} segment revision is invalid"
+                )
+            level_segments[level] = [dict(row) for row in rows if isinstance(row, Mapping)]
+            if len(level_segments[level]) != len(rows):
+                raise ValueError(f"V26 tail scope baseline {level} contains invalid rows")
+            formal_level = formal_levels.get(level)
+            if not isinstance(formal_level, Mapping):
+                raise ValueError(
+                    f"V26 tail scope baseline formal coordinate {level} is missing"
+                )
+            if int(formal_level.get("segment_count") or 0) != len(rows):
+                raise ValueError(
+                    f"V26 tail scope baseline formal coordinate {level} count is invalid"
+                )
+            if str(formal_level.get("segment_revision") or "") != _revision(rows):
+                raise ValueError(
+                    f"V26 tail scope baseline formal coordinate {level} segment revision is invalid"
+                )
+            if str(formal_level.get("source_identity_revision") or "") != (
+                _coordinate_source_identity_revision(rows)
+            ):
+                raise ValueError(
+                    f"V26 tail scope baseline formal coordinate {level} source identity is invalid"
+                )
+            watch_rows = baseline_watch_segments.get(level)
+            watch_level = watch_levels.get(level)
+            if not isinstance(watch_rows, list) or not isinstance(
+                watch_level, Mapping
+            ):
+                raise ValueError(
+                    f"V26 tail scope baseline watch coordinate {level} is invalid"
+                )
+            projection_watch_segments[level] = [
+                dict(row) for row in watch_rows if isinstance(row, Mapping)
+            ]
+            if len(projection_watch_segments[level]) != len(watch_rows):
+                raise ValueError(
+                    f"V26 tail scope baseline watch {level} contains invalid rows"
+                )
+            if int(watch_level.get("segment_count") or 0) != len(watch_rows):
+                raise ValueError(
+                    f"V26 tail scope baseline watch coordinate {level} count is invalid"
+                )
+            if str(watch_level.get("segment_revision") or "") != _revision(
+                watch_rows
+            ):
+                raise ValueError(
+                    f"V26 tail scope baseline watch coordinate {level} segment revision is invalid"
+                )
+            if str(watch_level.get("source_identity_revision") or "") != (
+                _coordinate_source_identity_revision(watch_rows)
+            ):
+                raise ValueError(
+                    f"V26 tail scope baseline watch coordinate {level} source identity is invalid"
+                )
+        previous_policy = str(
+            (effective_previous_state or {}).get("processing_policy") or ""
+        )
+        if pending_mode and previous_policy != PENDING_ONLY_POLICY:
+            # The full bundle has already passed manifest, formal/watch
+            # coordinate and source-identity checks above.  Adopt its exact
+            # completed partition as the first frozen state.  A shifted
+            # current window does not need to contain the historical head.
+            effective_previous_state = migrate_successful_bundle_state(
+                tail_scope_baseline,
+                symbol=symbol,
+                base_level=base_level,
+                algorithm_revision=algorithm_revision,
+                frozen_baseline_proof=frozen_baseline_proof,
+                previous_state_revision=str(
+                    (effective_previous_state or {}).get("revision") or ""
+                ),
+            )
+        elif not pending_mode:
+            root_l0_index_offset = 0
+            baseline_l0 = level_segments["L0"]
+            if rebaseline_mode:
+                current_l0 = canonicalize_root_l0_segments(l0_segments)
+                current_root_head = list(
+                    (current_l0[0] if current_l0 else {}).get(
+                        "source_root_l0_segment_indices"
+                    ) or []
+                )
+                if current_l0 and current_root_head != [1]:
+                    raise ValueError(
+                        "rule_change_rebaseline_requires_complete_root_domain"
+                    )
+                if baseline_l0:
+                    baseline_roots = list(
+                        baseline_l0[0].get("source_root_l0_segment_indices") or []
+                    )
+                    if len(baseline_roots) != 1 or int(baseline_roots[0]) < 1:
+                        raise ValueError(
+                            "rule_change_rebaseline_baseline_root_identity_invalid"
+                        )
+                    root_l0_index_offset = int(baseline_roots[0]) - 1
+                scope_plan = make_rule_change_rebaseline_plan(
+                    baseline_manifest,
+                    level_segments,
+                    root_l0_index_offset=root_l0_index_offset,
+                    projection_watch_segments=projection_watch_segments,
+                )
+            elif baseline_l0:
+                current_l0 = canonicalize_root_l0_segments(l0_segments)
+                baseline_head = baseline_l0[0]
+                matching_heads = [
+                    row for row in current_l0
+                    if _tail_scope_geometry(row) == _tail_scope_geometry(baseline_head)
+                ]
+                if len(matching_heads) != 1:
+                    raise ValueError(
+                        "V26 tail scope baseline formal L0 head is not uniquely "
+                        "present in current canonical input"
+                    )
+                root_values = list(
+                    matching_heads[0].get("source_root_l0_segment_indices") or []
+                )
+                if len(root_values) != 1:
+                    raise ValueError(
+                        "V26 tail scope current canonical L0 head root identity is invalid"
+                    )
+                root_l0_index_offset = int(root_values[0]) - 1
+                if root_l0_index_offset < 0:
+                    raise ValueError(
+                        "V26 tail scope current canonical L0 head root identity is invalid"
+                    )
+            if not rebaseline_mode:
+                scope_plan = make_tail_scope_plan(
+                    baseline_manifest,
+                    level_segments,
+                    root_l0_index_offset=root_l0_index_offset,
+                    projection_watch_segments=projection_watch_segments,
+                )
+
+    def assemble_scoped_outcome() -> tuple[dict[str, Any], dict[str, Any]]:
+        scoped_outcome = classify_same_level_authoritative(
             l0_segments,
             symbol=symbol,
             base_level=base_level,
-            report=outcome["report"],
+            previous_state=effective_previous_state,
+            algorithm_revision=algorithm_revision,
+            # V26 source-closure scope owns the mutable seam.  The historical
+            # incremental stitcher cannot prove that seam, so it is disabled.
+            force_full=bool(force_full or scope_plan is not None),
+            incremental_window_start=incremental_window_start,
         )
-    except TypeError as exc:
-        # Keep compatibility with narrow test/embedding builders that expose
-        # the historical full API but not the optional report keyword.
-        if "report" not in str(exc):
-            raise
-        bundle = bundle_builder(l0_segments, symbol=symbol, base_level=base_level)
+        effective_l0_segments = (
+            scoped_outcome.get("effective_l0_segments") or l0_segments
+        )
+        bundle_builder = builder or build_l0_to_l4_delivery
+        try:
+            scoped_bundle = bundle_builder(
+                effective_l0_segments,
+                symbol=symbol,
+                base_level=base_level,
+                report=scoped_outcome["report"],
+            )
+        except TypeError as exc:
+            if "report" not in str(exc):
+                raise
+            # A builder that cannot consume the already computed report would
+            # trigger a second solve if called again without it.  Reject that
+            # legacy adapter explicitly; publication must remain single-chain.
+            raise RuntimeError(
+                "single_chain_builder_must_accept_precomputed_report"
+            ) from exc
+        return scoped_outcome, scoped_bundle
+
+    def build_scoped_outcome() -> tuple[dict[str, Any], dict[str, Any]]:
+        binding = algorithm_revision + ":" + str((scope_plan or {}).get("scope_revision") or "cold")
+        with use_independent_audit_replay_cache(binding=binding):
+            return assemble_scoped_outcome()
+
+    scope_state: dict[str, Any] | None = None
+    if scope_plan is None:
+        outcome, bundle = build_scoped_outcome()
+    else:
+        with use_tail_scope(scope_plan) as active_scope:
+            outcome, bundle = build_scoped_outcome()
+            scope_state = dict(active_scope)
+
+    scope_binding: dict[str, Any] | None = None
+    if scope_plan is not None:
+        resolutions = dict((scope_state or {}).get("resolutions") or {})
+        current_level_has_input = {
+            level: bool(((bundle.get("levels") or {}).get(level) or {}).get("segments"))
+            for level in ("L0", "L1", "L2", "L3")
+        }
+        missing_resolutions = [
+            level
+            for level in ("L0", "L1", "L2", "L3")
+            if current_level_has_input[level] and level not in resolutions
+        ]
+        if missing_resolutions:
+            raise RuntimeError(
+                "V26 tail scope did not resolve every execution level: "
+                + ",".join(missing_resolutions)
+            )
+        scope_binding = {
+            "schema_version": "v26_runtime_tail_scope_binding_v1",
+            "rule_change_rebaseline": bool(
+                scope_plan.get("rule_change_rebaseline")
+            ),
+            "scope_revision": str(scope_plan.get("scope_revision") or ""),
+            "baseline_manifest_revision": str(
+                scope_plan.get("baseline_manifest_revision") or ""
+            ),
+            "baseline_algorithm_revision": str(
+                scope_plan.get("baseline_algorithm_revision") or ""
+            ),
+            "level_status": {
+                level: (
+                    str((resolutions.get(level) or {}).get("status") or "missing")
+                    if current_level_has_input[level]
+                    else "not_applicable_empty"
+                )
+                for level in ("L0", "L1", "L2", "L3")
+            },
+            "scope_errors": {
+                level: list((resolutions.get(level) or {}).get("errors") or [])
+                for level in ("L0", "L1", "L2", "L3")
+                if (resolutions.get(level) or {}).get("errors")
+            },
+        }
+        diagnostics = dict(outcome.get("diagnostics") or {})
+        diagnostics["tail_scope_binding"] = dict(scope_binding)
+        if rebaseline_mode:
+            diagnostics["rule_change_rebaseline"] = {
+                "enabled": True,
+                "old_partition_reused": False,
+                "all_current_source": True,
+            }
+        outcome["diagnostics"] = diagnostics
+        next_state = dict(outcome.get("next_state") or {})
+        next_state["tail_scope_binding"] = dict(scope_binding)
+        state_core = {
+            key: value
+            for key, value in next_state.items()
+            if key != "revision" and key not in _STATE_EPHEMERAL_BINDING_KEYS
+        }
+        next_state["revision"] = _state_revision(state_core)
+        outcome["next_state"] = next_state
     manifest = dict(bundle.get("manifest") or {})
-    manifest["diagnostics"] = {
+    manifest_diagnostics = {
         "allowed_metadata_differences": ["source_final_unit_label"],
         "level_update_modes": [
             {
@@ -1415,13 +2345,28 @@ def build_authoritative_l0_to_l4_outcome(
             for row in (outcome.get("diagnostics") or {}).get("levels") or []
             if isinstance(row, Mapping)
         ],
+        "pending_only_slices": [
+            dict(row)
+            for row in (outcome.get("diagnostics") or {}).get("levels") or []
+            if isinstance(row, Mapping)
+            and str(row.get("mode") or "") == "pending_only"
+        ],
     }
+    if scope_binding is not None:
+        manifest_diagnostics["tail_scope_binding"] = dict(scope_binding)
+    manifest["diagnostics"] = manifest_diagnostics
     bundle["manifest"] = manifest
     bundle["authoritative_outcome"] = {
         "update_mode": outcome["update_mode"],
         "requires_full_audit": bool(outcome["requires_full_audit"]),
         "diagnostics": dict(outcome.get("diagnostics") or {}),
     }
+    current_revision = sidepath_algorithm_revision()
+    if current_revision != algorithm_revision:
+        raise RuntimeError(
+            "sidepath source changed during authoritative build: "
+            f"started {algorithm_revision}, ended {current_revision}"
+        )
     return {
         **outcome,
         "bundle": bundle,
@@ -1452,6 +2397,7 @@ def write_l0_to_l4_delivery(
         center_key = f"{level}_centers"
         paths[center_key] = output_dir / f"{stub}_{level}_centers_sidepath.json"
         centers = bundle["centers_by_level"].get(level) or []
+        watch_centers = bundle["watch_centers_by_level"].get(level) or []
         _atomic_write_json(
             paths[center_key],
             {
@@ -1461,6 +2407,9 @@ def write_l0_to_l4_delivery(
                 "level": level,
                 "center_count": len(centers),
                 "centers": centers,
+                "watch_center_count": len(watch_centers),
+                "watch_centers": watch_centers,
+                "watch_center_revision": _revision(watch_centers),
                 "revision": _revision(centers),
             },
         )
@@ -1497,6 +2446,7 @@ __all__ = [
     "build_l0_to_l4_delivery",
     "build_authoritative_l0_to_l4_outcome",
     "sidepath_algorithm_revision",
+    "sidepath_rule_revision",
     "audit_lifecycle_metadata",
     "write_l0_to_l4_delivery",
 ]

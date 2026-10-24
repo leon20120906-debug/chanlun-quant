@@ -55,13 +55,21 @@ def _path_direction(segments: Sequence[Mapping[str, Any]]) -> str:
 def _geometry_segment(mapping: Mapping[str, Any], *, idx_offset: int = 1, level: str) -> dict[str, Any]:
     geom = dict(mapping.get("target_geometry") or {})
     idx = int(mapping.get("target_segment_idx") or 0) + int(idx_offset)
+    p1 = float(geom.get("p1") or 0.0)
+    p2 = float(geom.get("p2") or 0.0)
+    endpoint_low = min(p1, p2)
+    endpoint_high = max(p1, p2)
+    low = _as_float(geom.get("low", mapping.get("low")), endpoint_low)
+    high = _as_float(geom.get("high", mapping.get("high")), endpoint_high)
     return {
         "idx": idx,
         "name": str(mapping.get("mt5_segment_name") or mapping.get("target_display_name") or f"{level}-{idx}"),
         "t1": str(geom.get("t1") or ""),
-        "p1": float(geom.get("p1") or 0.0),
+        "p1": p1,
         "t2": str(geom.get("t2") or ""),
-        "p2": float(geom.get("p2") or 0.0),
+        "p2": p2,
+        "low": min(endpoint_low, low),
+        "high": max(endpoint_high, high),
         "dir": str(geom.get("dir") or "").strip().lower(),
         "is_sure": bool(geom.get("is_sure", True)),
         "source_group_segment_count": int(mapping.get("source_group_segment_count") or 0),

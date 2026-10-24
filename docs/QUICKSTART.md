@@ -1,82 +1,55 @@
-# Clone 后验收清单（GitHub 用户）
+# V51 新电脑运行清单
 
-目标：别人 `git clone` 后按本文能完成 **环境就绪** 与 **离线自检**；有 MT5 时再跑通烟雾同步。
+## 1. 安装前置组件
 
-## 0. 系统要求
+- Windows 10/11 64 位。
+- Python 3.11+ 64 位（`python` 或 `py -3.11` 可用）。
+- Rust stable、Visual Studio C++ Build Tools/Windows SDK。
+- MetaTrader 5 已安装并登录，Market Watch 中已加载目标品种。
 
-| 组件 | 建议 |
-|------|------|
-| OS | Windows 10/11（完整 MT5 链路）；Linux/macOS 可做 Python/Rust 算法 |
-| Python | 3.11+ |
-| Rust | stable（[rustup](https://rustup.rs)），需要 L0 runner / MT5 时 |
-| MT5 | 可选；`MetaTrader5` Python 包仅 Windows 常见 |
+首次 pip 安装和 Rust 构建需要网络。
 
-## 1. 安装
+## 2. 初始化与离线自检
 
-```powershell
-cd chan.py_ver8
-powershell -ExecutionPolicy Bypass -File scripts\setup_clone.ps1
-python scripts\verify_clone.py
+```bat
+setup_new_machine.cmd
 ```
 
-期望：`verify_clone: PASS`。
+成功标准：`verify_clone: PASS`，并存在 `rust_core\target\release\seg_runner.exe` 与 `cache_filter.exe`。此步骤不连接 MT5/broker，不同步，不迁移旧状态。
 
-## 2. 离线测试（不依赖 MT5）
+## 3. 选择正确终端
 
-```powershell
-pytest -q ^
-  tests/test_mt5_indicator_startup_contract.py ^
-  delivery/tests/test_json_contract.py ^
-  delivery/tests/test_sidepath_periodic_integration.py ^
-  delivery/tests/test_sidepath_mt5_indicator.py ^
-  delivery/tests/test_same_level_sidepath_contracts.py
-```
-
-`test_same_level_sidepath_contracts` 依赖仓库内 `artifacts/l0_trend_visualization/*.json` 黄金样例。
-
-## 3. 编译 Rust
+只有一个终端时可用 `AUTO`。多个终端时：
 
 ```powershell
-cargo build --manifest-path rust_core\Cargo.toml --workspace --bins --release
+$env:MT5_FILES_DIR = 'C:\...\MetaQuotes\Terminal\<终端ID>\MQL5\Files'
 ```
 
-产物：`rust_core/target/release/seg_runner.exe`（Windows）。
+固定 18 品种必须与券商 Market Watch 名称完全一致。
 
-若默认 toolchain 链接失败，可参考 `rust_core/.cargo/config.toml.example`（MSYS2 GNU），复制为 `config.toml` 并改路径。**不要提交你的本机 config.toml。**
-
-## 4. MT5 烟雾（可选）
-
-1. 编辑 `rust_core/config/mt5_sync.local.json`（由 template 生成）
-2. `mt5_files_dir` 用 `AUTO` 或真实 `MQL5\Files`
-3. 运行：
+## 4. 只做正式启动预检
 
 ```powershell
-python scripts\mt5\smoke_sync_once.py --symbol EURUSD --base-level 1M --days 3
+$env:MT5_PREFLIGHT_ONLY = '1'
+cmd /c run_mt5_sync_18_once.cmd
+Remove-Item Env:\MT5_PREFLIGHT_ONLY
 ```
 
-## 5. 常见问题
+## 5. 单轮/周期同步
 
-### `ModuleNotFoundError: chan_recursive_engine`
+```bat
+run_mt5_sync_18_once.cmd
+run_mt5_sync_18_half_hourly.cmd
+```
+
+周期运行在前台，按 `Ctrl+C` 停止。新机使用全新输出目录，不复制其他电脑的 state、manifest 或 receipt。
+
+## 6. 安装并编译指标
 
 ```powershell
-python -m pip install -e delivery/
-# 或确保 PYTHONPATH / pytest.ini 的 pythonpath 生效
+.\.venv\Scripts\python.exe delivery\scripts\setup_new_machine.py --install-indicator
 ```
 
-### 导入到了错误版本的包
+用目标机器 MetaEditor 打开上一步打印的 `indicator_dir`（终端 `MQL5\Indicators\Free Indicators`）里的 `DrawChanSidepathL0L4.mq5` 和 `DrawChanSidepathCentersL0L4.mq5`，按 F7 编译。确认对应 `.ex5` 也在该终端目录，再刷新导航器并加载到品种图表；只编译项目目录会把产物留在项目内。
 
-卸载可编辑旧安装或保证本仓库 `delivery/src` 在 `sys.path` 最前（`add_project_paths()` / `pytest.ini`）。
-
-### 测试找不着 golden JSON
-
-确认 `artifacts/l0_trend_visualization/` 下有 `l0_four_center_*.json` 等文件；若你 clone 时被 LFS/忽略规则丢掉，从发布方重新获取 fixtures。
-
-### 不想用本机绝对路径
-
-所有脚本应通过 `scripts/_paths.py` 解析仓库根；贡献代码时不要写死盘符路径。
-
-## 6. 不要提交的内容
-
-- `**/*.local.json`、`config/telegram.local.json`、`.env`
-- `var/`、`output/`、`rust_core/target/`
-- 个人 MT5 terminal 路径、bot token
+失败时先看 `artifacts\mt5_sync_v24\logs`。预检通过只代表环境和配置可启动，不代表 broker 历史权限、品种映射或真实同步已经成功。

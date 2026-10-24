@@ -1,0 +1,2 @@
+# Offline L0 rules and focused tests do not need MT5 or market-data libraries.
+pytest>=8.0

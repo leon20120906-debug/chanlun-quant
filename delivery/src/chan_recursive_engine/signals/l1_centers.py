@@ -34,7 +34,11 @@ def _segment_idx(segment: Mapping[str, Any], *, fallback: int = 0) -> int:
 def _segment_low_high(segment: Mapping[str, Any]) -> tuple[float, float]:
     p1 = _as_float(segment.get("p1"))
     p2 = _as_float(segment.get("p2"))
-    return min(p1, p2), max(p1, p2)
+    endpoint_low = min(p1, p2)
+    endpoint_high = max(p1, p2)
+    low = _as_float(segment.get("low"), endpoint_low)
+    high = _as_float(segment.get("high"), endpoint_high)
+    return min(endpoint_low, low), max(endpoint_high, high)
 
 
 def _ranges_overlap(left_low: float, left_high: float, right_low: float, right_high: float) -> bool:

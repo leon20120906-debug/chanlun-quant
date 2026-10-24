@@ -903,14 +903,14 @@ def test_rule_upgrade_cancels_old_setup_and_forces_warmup_without_backfill_emiss
     )
 
 
-def test_loading_v9_state_forces_v10_warmup_even_when_pending_flag_is_false(
+def test_loading_v10_state_forces_v11_warmup_even_when_pending_flag_is_false(
     tmp_path: Path,
 ) -> None:
     from chan_bsp.events import BSP_RULES_REVISION
     from chan_bsp.online.orchestrator import OnlineBspOrchestrator
 
-    old_revision = "chan-l1-bsp-history-all-families-current-nesting-l0-movement-v9"
-    state_path = tmp_path / "v9-state.json"
+    old_revision = "chan-l1-bsp-history-all-families-current-nesting-l0-movement-v10"
+    state_path = tmp_path / "v10-state.json"
     state_path.write_text(
         json.dumps(
             {
@@ -933,7 +933,7 @@ def test_loading_v9_state_forces_v10_warmup_even_when_pending_flag_is_false(
         symbol="XAUUSD", base_level="1M", state_path=state_path
     )
     assert observer._state["pending_rules_upgrade"] is True
-    assert BSP_RULES_REVISION.endswith("-v10")
+    assert BSP_RULES_REVISION.endswith("-v11")
 
 
 def test_warmup_records_l0_turn_candidate_for_next_prefix_only() -> None:

@@ -1,5 +1,12 @@
-MetaTrader5>=5.0
+MetaTrader5>=5.0; sys_platform == 'win32'
 pandas>=2.0
 yfinance>=0.2
-baostock>=0.8
+baostock>=0.9.4
 pytdx>=1.72
+tzdata>=2024.1
+fastapi>=0.110
+uvicorn>=0.29
+jinja2>=3.1
+matplotlib>=3.8
+Pillow>=10.0
+akshare>=1.14

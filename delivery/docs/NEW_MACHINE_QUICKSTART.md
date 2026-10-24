@@ -1,96 +1,25 @@
-# 新电脑 10 分钟快速部署
+# 新电脑快速部署（V51）
 
-## 1. 先安装
+在仓库根目录执行 `setup_new_machine.cmd`。它检查 Python 3.11+ 64 位，创建 `.venv`，联网安装完整依赖，按锁文件构建两个 Rust 二进制，并运行 V51 离线 L0→L4 自检。它不会连接 broker、同步数据或覆盖 MT5 用户文件。
 
-- Python 3.11+
-- MetaTrader 5
+完整链路还需要 Rust stable MSVC、Visual Studio C++ Build Tools/Windows SDK，以及已安装并登录的 MT5。多终端时设置 `MT5_FILES_DIR` 指向所选终端的 `MQL5\Files`。
 
-并确保：
+先执行预检：
 
-- MT5 已经能正常启动
-- 至少登录过一次账号
-- `XAUUSD` 在 MT5 中可见
-
----
-
-## 2. 打开项目根目录
-
-进入：
-
-`chan.py_ver8`
-
----
-
-## 3. 执行初始化
-
-```bat
-setup_new_machine.cmd
+```powershell
+$env:MT5_PREFLIGHT_ONLY='1'
+cmd /c run_mt5_sync_once.bat
+Remove-Item Env:\MT5_PREFLIGHT_ONLY
 ```
 
-完成后会得到：
+然后运行 `run_mt5_sync_once.bat` 或 `run_mt5_sync_half_hourly.bat`。两者是固定 18 品种兼容入口，不接受品种覆盖参数；券商品种名不匹配时应复制配置，使用通用 runner。
 
-- `.venv`
-- `rust_core\config\mt5_sync.local.json`（权威配置，已存在时不覆盖）
-- MT5 指标已复制到 `Indicators\Free Indicators`
+指标不会自动复制。确认终端后显式执行：
 
----
-
-## 4. 跑第一次同步
-
-```bat
-run_mt5_sync_once.bat --symbols XAUUSD
+```powershell
+.\.venv\Scripts\python.exe delivery\scripts\setup_new_machine.py --install-indicator
 ```
 
----
+最后在 MetaEditor 中编译 `.mq5`。包内不含行情、旧状态、账户凭据或离线 wheelhouse；新机不能在完全断网状态完成首次安装。
 
-## 5. 查看结果
-
-本地目录：
-
-`artifacts\mt5_periodic_sync\XAUUSD_KL_TYPE_K_1M\`
-
-至少应出现：
-
-- `XAUUSD_KL_TYPE_K_1M_L0.json`
-- `XAUUSD_KL_TYPE_K_1M_L1.json`
-- `XAUUSD_KL_TYPE_K_1M_L2.json`、`XAUUSD_KL_TYPE_K_1M_L3.json`、`XAUUSD_KL_TYPE_K_1M_L4.json`
-
----
-
-## 6. 在 MT5 画线
-
-打开 MT5 图表，加载：
-
-- `DrawChanSidepathL0L4.ex5`、`DrawChanSidepathCentersL0L4.ex5`（`DrawChanLinesv1` 仅兼容）
-
-即可读取刚生成的 JSON 画线。
-
----
-
-## 7. 启动常驻同步
-
-```bat
-run_mt5_sync_half_hourly.bat --symbols XAUUSD
-```
-
-停止：
-
-```bat
-在运行窗口按 `Ctrl+C` 停止前台 half-hourly runner（没有独立的 stop 脚本）。
-```
-
----
-
-## 8. 如果自动识别 MT5 失败
-
-手工编辑：
-
-`rust_core\config\mt5_sync.local.json`
-
-把：
-
-- `mt5_files_dir`
-
-改成你自己机器上的：
-
-`C:\Users\<用户名>\AppData\Roaming\MetaQuotes\Terminal\<终端目录>\MQL5\Files`
+指标编译位置必须是安装脚本打印的 `indicator_dir`，即目标终端的 `MQL5/Indicators/Free Indicators`。在 MetaEditor 打开此处的 `.mq5` 按 F7，确认 `.ex5` 也在此处后刷新终端导航器。

@@ -1,21 +1,12 @@
 from __future__ import annotations
 
 import shutil
-import hashlib
-import json
 import time
 from bisect import bisect_left
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
-from mt5_sync_support.display import (
-    _build_auxiliary_exports,
-    _continuity_issues,
-    _stitch_segments,
-    build_display_payload,
-    build_display_segments,
-)
 from mt5_sync_support.closed_bars import select_proven_closed_rows
 from mt5_sync_support.fetch import (
     _parse_dt,
@@ -27,7 +18,7 @@ from mt5_sync_support.fetch import (
     resolve_incremental_fetch_plan,
 )
 from mt5_sync_support.io import _write_json_atomic
-from mt5_sync_support.runtime import run_cache_filter, run_python_l1l2, run_rust_l0
+from mt5_sync_support.runtime import run_cache_filter, run_rust_l0
 from mt5_sync_support.kline_cache_store import (
     GENERATION_SCHEMA_VERSION,
     LEGACY_SCHEMA_VERSION,
@@ -445,8 +436,9 @@ def _write_kline_cache_and_filter_analysis_rows(
         generation = append_delta(
             symbol_dir=symbol_dir,
             stub=legacy_stub,
-            rows=fetched_rows,
+            rows=snapshot.pending_delta_rows or [],
             base_row_count=max(0, len(logical_rows) - len(fetched_rows)),
+            tail_rows=fetched_rows,
             symbol=symbol,
             base_level=base_level,
             logical_rows=logical_rows,
@@ -575,6 +567,13 @@ def _write_kline_cache_and_filter_analysis_rows(
     )
     return closed_rows, analysis_rows
 
+class NativeL0Segments(list):
+    """Keep the legacy list API while carrying independent native evidence."""
+    def __init__(self, rows, terminal_source=None):
+        super().__init__(rows)
+        self.terminal_source = terminal_source
+
+
 def _run_symbol_rust_l0(
     *,
     base_level: str,
@@ -586,275 +585,6 @@ def _run_symbol_rust_l0(
 ) -> list[dict]:
     csv_path = symbol_dir / f"{legacy_stub}_klines.csv"
     rust_data = run_rust_l0(analysis_rows, csv_path, rust_bin, base_level=base_level, timeout_seconds=rust_timeout)
-    return rust_data["segments"]
+    return NativeL0Segments(rust_data["segments"], rust_data.get("terminal_source"))
 
 
-def _run_symbol_python_l1l2(
-    *,
-    symbol: str,
-    base_level: str,
-    max_depth: int,
-    segments: list[dict],
-) -> tuple[list[dict], list[dict], dict]:
-    flow = run_python_l1l2(segments, symbol, base_level, max_depth)
-    l1_segs = flow["l1_projection"]["final_l1_segments"]
-    l2_segs = flow["l2_projection"]["final_l2_segments"]
-    return l1_segs, l2_segs, flow
-
-def _stitch_and_build_display_payloads(
-    *,
-    mode: str,
-    incremental_plan: dict[str, Any],
-    previous_segments: dict[str, list[dict]],
-    l0_segments: list[dict],
-    l1_segments: list[dict],
-    l2_segments: list[dict],
-) -> dict[str, Any]:
-    if mode == "incremental":
-        replace_start = incremental_plan["requested_replace_start_dt"]
-        full_l0 = _stitch_segments(previous_segments["L0"], l0_segments, replace_start)
-        full_l1 = _stitch_segments(previous_segments["L1"], l1_segments, replace_start)
-        full_l2 = _stitch_segments(previous_segments["L2"], l2_segments, replace_start)
-    else:
-        full_l0 = list(l0_segments)
-        full_l1 = list(l1_segments)
-        full_l2 = list(l2_segments)
-
-    continuity = {"L0": _continuity_issues(full_l0), "L1": _continuity_issues(full_l1), "L2": _continuity_issues(full_l2)}
-    display_segments = {
-        "L0": build_display_segments(full_l0),
-        "L1": build_display_segments(full_l1),
-        "L2": build_display_segments(full_l2),
-    }
-    display_payloads = {
-        "L0_full": build_display_payload(full_l0),
-        "L1_full": build_display_payload(full_l1),
-        "L2_full": build_display_payload(full_l2),
-        "combined_full": build_display_payload(full_l1),
-        "L0": build_display_payload(full_l0),
-        "L1": build_display_payload(full_l1),
-        "L2": build_display_payload(full_l2),
-        "combined": build_display_payload(full_l1),
-    }
-    return {
-        "full_l0": full_l0,
-        "full_l1": full_l1,
-        "full_l2": full_l2,
-        "continuity": continuity,
-        "display_segments": display_segments,
-        "display_payloads": display_payloads,
-    }
-
-def _write_main_display_outputs(*, symbol_dir: Path, mt5_dir: Path, legacy_stub: str, display_payloads: dict[str, dict]) -> dict[str, Path]:
-    local_paths: dict[str, Path] = {}
-    for name, payload in display_payloads.items():
-        local_paths[name] = _write_json_atomic(symbol_dir / f"{legacy_stub}_{name}.json", payload, ensure_ascii=False, indent=2)
-    for name, payload in display_payloads.items():
-        _write_json_atomic(mt5_dir / f"{legacy_stub}_{name}.json", payload, ensure_ascii=False, indent=2)
-    return local_paths
-
-def _write_auxiliary_outputs(
-    *,
-    symbol: str,
-    base_level: str,
-    symbol_dir: Path,
-    mt5_dir: Path,
-    legacy_stub: str,
-    display_segments: dict[str, list[dict]],
-    merged_rows: list[dict],
-    local_paths: dict[str, Path],
-    center_recent_l2_count: int,
-) -> tuple[dict[str, dict], dict[str, str]]:
-    auxiliary_payloads = _build_auxiliary_exports(
-        symbol,
-        base_level,
-        display_segments,
-        merged_rows,
-        center_recent_l2_count=center_recent_l2_count,
-    )
-    auxiliary_failures = {
-        name: str(payload.get("reason") or payload.get("status") or "error")
-        for name, payload in auxiliary_payloads.items()
-        if str(payload.get("status") or "ok").lower() in {"error", "source_error"}
-    }
-    if auxiliary_failures:
-        print(f"  [{symbol}] WARNING: auxiliary MT5 exports failed: {auxiliary_failures}", flush=True)
-    for name, payload in auxiliary_payloads.items():
-        local_paths[name] = _write_json_atomic(symbol_dir / f"{legacy_stub}_{name}.json", payload, ensure_ascii=False, indent=2)
-        _write_json_atomic(mt5_dir / f"{legacy_stub}_{name}.json", payload, ensure_ascii=False, indent=2)
-    return auxiliary_payloads, auxiliary_failures
-
-
-def _write_l0_movement_sidecar(
-    *,
-    symbol: str,
-    base_level: str,
-    symbol_dir: Path,
-    legacy_stub: str,
-    l0_segments: list[dict],
-    local_paths: dict[str, Path],
-    upgrade_segment_count: int = 9,
-) -> dict[str, Any]:
-    try:
-        from chan_recursive_engine.production_api import build_l0_movement_payload
-
-        payload = build_l0_movement_payload(
-            l0_segments,
-            symbol=symbol,
-            base_level=base_level,
-            upgrade_segment_count=upgrade_segment_count,
-            recursive_projection_levels=1,
-        )
-        payload["status"] = "ok"
-    except Exception as exc:
-        payload = {
-            "schema_version": "l0_movements_v1",
-            "status": "error",
-            "symbol": str(symbol),
-            "base_level": str(base_level).upper(),
-            "reason": str(exc)[:500],
-            "segment_count": len(l0_segments),
-            "center_count": 0,
-            "movement_count": 0,
-            "walk_count": 0,
-            "candidate_l1_count": 0,
-            "candidate_l1_refined_count": 0,
-            "segments": [],
-            "centers": [],
-            "movements": [],
-            "walks": [],
-            "candidate_l1_segments": [],
-            "candidate_l1_refined_segments": [],
-            "recursive_projection": [],
-            "events": [],
-        }
-    local_paths["L0_movements"] = _write_json_atomic(
-        symbol_dir / f"{legacy_stub}_L0_movements.json",
-        payload,
-        ensure_ascii=False,
-        indent=2,
-    )
-    return payload
-
-
-def _recent_items(items: list[dict], count: int) -> list[dict]:
-    safe_count = int(count or 0)
-    if safe_count <= 0:
-        return list(items)
-    return list(items[-safe_count:])
-
-
-def _payload_segments(payload: dict[str, Any] | None) -> list[dict]:
-    if not isinstance(payload, dict):
-        return []
-    segments = payload.get("segments")
-    return list(segments) if isinstance(segments, list) else []
-
-
-def _payload_centers(payload: dict[str, Any] | None) -> list[dict]:
-    if not isinstance(payload, dict):
-        return []
-    centers = payload.get("centers")
-    return list(centers) if isinstance(centers, list) else []
-
-
-def _build_mt5_display_payload(
-    *,
-    symbol: str,
-    base_level: str,
-    display_payloads: dict[str, dict],
-    auxiliary_payloads: dict[str, dict],
-    l0_recent_count: int,
-    l1_recent_count: int,
-    l2_recent_count: int,
-    center_recent_count: int,
-    bsp_recent_count: int,
-) -> dict[str, Any]:
-    """Build one small MT5-facing display file.
-
-    This is additive to the legacy split JSON files.  The goal is to make the
-    primary MQ5 renderer read/parse one compact payload instead of several large
-    files.  Count=0 means full history for that layer.
-    """
-    l0 = _recent_items(_payload_segments(display_payloads.get("L0")), l0_recent_count)
-    l1 = _recent_items(_payload_segments(display_payloads.get("L1")), l1_recent_count)
-    l2 = _recent_items(_payload_segments(display_payloads.get("L2")), l2_recent_count)
-    l1_centers = _recent_items(_payload_centers(auxiliary_payloads.get("L1_centers")), center_recent_count)
-    l2_centers = _recent_items(_payload_centers(auxiliary_payloads.get("L2_centers")), center_recent_count)
-
-    body: dict[str, Any] = {
-        "schema_version": "mt5_display_v1",
-        "generated_at": datetime.now().strftime("%Y.%m.%d %H:%M:%S"),
-        "symbol": str(symbol),
-        "base_level": str(base_level),
-        "limits": {
-            "L0_recent_count": int(l0_recent_count or 0),
-            "L1_recent_count": int(l1_recent_count or 0),
-            "L2_recent_count": int(l2_recent_count or 0),
-            "center_recent_count": int(center_recent_count or 0),
-            "bsp_recent_count": 0,
-        },
-        "counts": {
-            "L0": len(l0),
-            "L1": len(l1),
-            "L2": len(l2),
-            "L1_centers": len(l1_centers),
-            "L2_centers": len(l2_centers),
-        },
-        "segments": {"L0": l0, "L1": l1, "L2": l2},
-        "centers": {"L1": l1_centers, "L2": l2_centers},
-    }
-    revision_source = json.dumps(
-        {
-            "segments": body["segments"],
-            "centers": body["centers"],
-            "limits": body["limits"],
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    body["revision"] = "sha256:" + hashlib.sha256(revision_source.encode("utf-8")).hexdigest()
-    return body
-
-
-def _write_mt5_display_output(
-    *,
-    symbol: str,
-    base_level: str,
-    symbol_dir: Path,
-    mt5_dir: Path,
-    legacy_stub: str,
-    display_payloads: dict[str, dict],
-    auxiliary_payloads: dict[str, dict],
-    local_paths: dict[str, Path],
-    l0_recent_count: int,
-    l1_recent_count: int,
-    l2_recent_count: int,
-    center_recent_count: int,
-    bsp_recent_count: int,
-) -> dict[str, Any]:
-    payload = _build_mt5_display_payload(
-        symbol=symbol,
-        base_level=base_level,
-        display_payloads=display_payloads,
-        auxiliary_payloads=auxiliary_payloads,
-        l0_recent_count=l0_recent_count,
-        l1_recent_count=l1_recent_count,
-        l2_recent_count=l2_recent_count,
-        center_recent_count=center_recent_count,
-        bsp_recent_count=bsp_recent_count,
-    )
-    local_paths["mt5_display"] = _write_json_atomic(
-        symbol_dir / f"{legacy_stub}_mt5_display.json",
-        payload,
-        ensure_ascii=False,
-        indent=None,
-    )
-    _write_json_atomic(
-        mt5_dir / f"{legacy_stub}_mt5_display.json",
-        payload,
-        ensure_ascii=False,
-        indent=None,
-    )
-    return payload

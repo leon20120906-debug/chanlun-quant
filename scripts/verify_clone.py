@@ -1,184 +1,173 @@
 #!/usr/bin/env python3
-"""Offline clone self-check for GitHub users (no MT5 / no network required)."""
+"""Offline V51 source-package check; never connects to MT5 or a broker."""
 from __future__ import annotations
 
-import sys
 import argparse
+import json
+import os
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
-
-REQUIRED_TRACKED_FILES = (
+EXPECTED_RULE_VERSION = "ver9_legal_whole_priority_v51_cold_recursive_legal_refinement"
+REQUIRED_FILES = (
     "delivery/src/chan_recursive_engine/production_api.py",
-    "delivery/tests/fixtures/same_level_l1_minor_endpoint_regression.json",
-    "delivery/tests/test_production_api.py",
-    "run_mt5_sync_half_hourly.bat",
+    "delivery/src/chan_recursive_engine/pipeline/deferred_completion_selection.py",
+    "delivery/src/chan_recursive_engine/pipeline/recursive_deferred_refinement.py",
+    "delivery/tests/fixtures/v30_xau_confirmed_shape_unconfirmed_tail.json",
+    "delivery/mql/DrawChanSidepathL0L4.mq5",
+    "delivery/mql/DrawChanSidepathCentersL0L4.mq5",
+    "delivery/mql/ChanMt5Common.mqh",
+    "rust_core/Cargo.toml",
+    "rust_core/Cargo.lock",
+    "rust_core/crates/chan-tools/src/bin/seg_runner.rs",
+    "rust_core/crates/chan-tools/src/bin/cache_filter.rs",
+    "rust_core/scripts/verify_mt5_runtime.py",
+    "rust_core/config/mt5_sync.18.json",
+    "run_mt5_sync_18_once.cmd",
+    "run_mt5_sync_18_half_hourly.cmd",
     "run_mt5_sync_once.bat",
+    "run_mt5_sync_half_hourly.bat",
     "setup_new_machine.cmd",
-    "rust_core/src/chan_bsp/online/l0_trend_turn_anchor.py",
-    "rust_core/src/mt5_sync_support/sidepath_observers.py",
-    "rust_core/src/mt5_sync_support/sidepath_transaction.py",
-    "rust_core/tests/test_bsp_causal_second_observer.py",
-    "rust_core/tests/test_bsp_original_style_first_second.py",
-    "scripts/audit/run_bsp_candidate_window_pilot.py",
-    "scripts/run_bsp_candidate_window_pilot.py",
-    "tests/test_bsp_candidate_window_pilot.py",
-    "tests/test_ver8_repository_contract.py",
 )
 
 
-def _untracked_required_files(repo_root: Path) -> list[str]:
-    missing: list[str] = []
-    for relative in REQUIRED_TRACKED_FILES:
+def _tracked_failures(root: Path) -> tuple[bool, list[str]]:
+    if not (root / ".git").exists():
+        return False, []
+    failures: list[str] = []
+    for relative in REQUIRED_FILES:
         result = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-files", "--error-unmatch", "--", relative],
+            ["git", "-C", str(root), "ls-files", "--error-unmatch", "--", relative],
             capture_output=True,
             text=True,
             check=False,
         )
         if result.returncode != 0:
-            missing.append(relative)
-    return missing
+            failures.append(relative)
+    return True, failures
+
+
+def _portable_smoke(root: Path, output_dir: Path) -> dict:
+    sys.path[:0] = [str(root / "delivery/src"), str(root / "rust_core/src"), str(root / "scripts")]
+    from chan_recursive_engine.pipeline.l0_whole_priority import RULE_VERSION
+    from chan_recursive_engine.pipeline.same_level_sidepath_contracts import (
+        validate_l0_to_l4_sidepath_bundle,
+    )
+    from chan_recursive_engine.production_api import build_authoritative_sidepath_outcome
+
+    if RULE_VERSION != EXPECTED_RULE_VERSION:
+        raise AssertionError(f"unexpected rule version: {RULE_VERSION}")
+    fixture = root / "delivery/tests/fixtures/v30_xau_confirmed_shape_unconfirmed_tail.json"
+    rows = json.loads(fixture.read_text(encoding="utf-8"))["segments"]
+    outcome = build_authoritative_sidepath_outcome(
+        rows, symbol="PORTABLE_SMOKE", base_level="1M", force_full=True
+    )
+    contract = validate_l0_to_l4_sidepath_bundle(outcome["bundle"])
+    if not contract.get("passed") or contract.get("error_count"):
+        raise AssertionError(f"sidepath contract failed: {contract.get('errors')}")
+
+    levels: list[dict] = []
+    for entry in outcome["report"]["levels"]:
+        validation = entry["validation"]
+        for key in (
+            "confirmed_plus_pending_exactly_covers_input",
+            "no_internal_pending_gap",
+            "no_same_direction_adjacent_walk",
+            "l1_projection_sequence_valid",
+        ):
+            if validation.get(key) is not True:
+                raise AssertionError(f"{entry['level']} failed {key}")
+        payload = entry["payload"]
+        if payload.get("rule_version") != EXPECTED_RULE_VERSION:
+            raise AssertionError(f"{entry['level']} rule version mismatch")
+        audit = (payload.get("fallback_repair") or {}).get("after_audit") or {}
+        if audit.get("fail_count") != 0:
+            raise AssertionError(f"{entry['level']} audit failures: {audit.get('failed_units')}")
+        for unit in audit.get("unit_audits") or []:
+            if unit.get("status") == "pending":
+                origin = (unit.get("formed_live_recheck") or {}).get("origin_is_directional_p1_p2_extreme")
+                if origin is not True:
+                    raise AssertionError(f"{entry['level']} pending origin is not a true p1/p2 extreme")
+            elif unit.get("status") == "pass":
+                left = (unit.get("endpoint_audit") or {}).get("left_boundary_start_audit") or {}
+                if left.get("start_is_directional_extreme") is not True:
+                    raise AssertionError(f"{entry['level']} completed origin audit failed")
+        levels.append(
+            {
+                "level": entry["level"],
+                "input_count": entry["input_segment_count"],
+                "formal_output_count": entry["output_segment_count"],
+                "audit_fail_count": audit.get("fail_count"),
+            }
+        )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    summary = {
+        "schema_version": "v51_portable_clone_smoke_v1",
+        "passed": True,
+        "rule_version": RULE_VERSION,
+        "contract_error_count": contract["error_count"],
+        "levels": levels,
+        "mt5_or_broker_contacted": False,
+    }
+    (output_dir / "verify_clone.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return summary
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Offline V8 tracked-clone self-check")
-    parser.add_argument(
-        "--require-tracked",
-        action="store_true",
-        help="fail when required V8 files are present but not Git-tracked",
-    )
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--require-tracked", action="store_true")
+    parser.add_argument("--smoke-output-dir", type=Path)
     args = parser.parse_args(argv)
-    scripts = Path(__file__).resolve().parent
-    sys.path.insert(0, str(scripts))
-    from _paths import (  # noqa: E402
-        DELIVERY_SRC,
-        MQL_ROOT,
-        REPO_ROOT,
-        RUST_CORE_ROOT,
-        add_project_paths,
-    )
+    root = Path(__file__).resolve().parents[1]
+    missing = [relative for relative in REQUIRED_FILES if not (root / relative).is_file()]
+    if missing:
+        print("[FAIL] missing required files:", ", ".join(missing))
+        return 1
+
+    has_git, untracked = _tracked_failures(root)
+    if args.require_tracked and not has_git:
+        print("[FAIL] --require-tracked requires a Git checkout; use it after clone, not from ZIP")
+        return 1
+    if untracked:
+        print("[FAIL] required files are untracked:", ", ".join(untracked))
+        return 1
+
+    from _paths import DELIVERY_SRC, MQL_ROOT, RUST_CORE_ROOT, add_project_paths
 
     add_project_paths()
-    errors: list[str] = []
+    import chan_recursive_engine  # noqa: F401
+    import mt5_sync_engine  # noqa: F401
+    from chan_recursive_engine.production_api import build_authoritative_sidepath_outcome
+    from mt5_sync_support import higher_level
 
-    untracked_required = _untracked_required_files(REPO_ROOT)
-    if untracked_required:
-        print("[WARN] required files are present but untracked:")
-        for relative in untracked_required:
-            print(f"       {relative}")
-        if args.require_tracked:
-            errors.append("required_tracked_files")
-    else:
-        print("[OK] required V8 files are Git-tracked")
-
-    checks = {
-        "delivery_src": (DELIVERY_SRC / "chan_recursive_engine").is_dir(),
-        "rust_cargo": (RUST_CORE_ROOT / "Cargo.toml").is_file(),
-        "mql": MQL_ROOT.is_dir() and any(MQL_ROOT.glob("*.mq5")),
-        "pytest_ini": (REPO_ROOT / "pytest.ini").is_file(),
-        "templates_mt5": (REPO_ROOT / "rust_core/config/mt5_sync.local.template.json").is_file(),
-        "default_sidepath": False,
-        "production_api": (DELIVERY_SRC / "chan_recursive_engine/production_api.py").is_file(),
-        "transaction_boundary": all(
-            (RUST_CORE_ROOT / "src/mt5_sync_support" / name).is_file()
-            for name in ("sidepath_transaction.py", "sidepath_observers.py")
-        ),
-        "delivery_entry_delegates": False,
-        "half_hourly_compat_entry": (REPO_ROOT / "run_mt5_sync_half_hourly.bat").is_file(),
-        "maintenance_sync_marker": False,
-        "mql_sidepath": all(
-            (MQL_ROOT / name).is_file()
-            for name in (
-                "DrawChanSidepathL0L4.mq5",
-                "DrawChanSidepathCentersL0L4.mq5",
-                "ChanMt5Common.mqh",
-            )
-        ),
-    }
-    try:
-        import json
-
-        defaults = json.loads(
-            (REPO_ROOT / "rust_core/config/mt5_sync.defaults.json").read_text(
-                encoding="utf-8"
-            )
-        )
-        checks["default_sidepath"] = (
-            str(defaults.get("higher_level_engine") or "").lower() == "sidepath"
-        )
-    except Exception:
-        checks["default_sidepath"] = False
-    try:
-        once = (REPO_ROOT / "delivery/scripts/run_mt5_sync_once.cmd").read_text(
-            encoding="utf-8"
-        )
-        periodic = (
-            REPO_ROOT / "delivery/scripts/run_mt5_sync_half_hourly.cmd"
-        ).read_text(encoding="utf-8")
-        checks["delivery_entry_delegates"] = (
-            "rust_core\\run_once.cmd" in once
-            and "rust_core\\run_half_hourly.cmd" in periodic
-        )
-        marker = (REPO_ROOT / "scripts/_sync_from_ver7.py").read_text(
-            encoding="utf-8"
-        )
-        checks["maintenance_sync_marker"] = "MAINTENANCE_ONLY = True" in marker
-    except (OSError, UnicodeError):
-        checks["delivery_entry_delegates"] = False
-        checks["maintenance_sync_marker"] = False
-    for name, ok in checks.items():
-        print(f"[{'OK' if ok else 'FAIL'}] {name}")
-        if not ok:
-            errors.append(name)
-
-    try:
-        import chan_recursive_engine  # noqa: F401
-        from chan_recursive_engine.production_api import expected_mt5_output_files
-        import mt5_sync_engine  # noqa: F401
-        from mt5_sync_support.higher_level import HIGHER_LEVEL_ENGINES
-
-        assert "sidepath" in HIGHER_LEVEL_ENGINES
-        assert len(expected_mt5_output_files("sidepath")) == 12
-        assert len(expected_mt5_output_files("legacy")) == 5
-        print("[OK] python imports")
-    except Exception as exc:  # pragma: no cover
-        print(f"[FAIL] python imports: {exc}")
-        errors.append("imports")
-
-    direct_pipeline_imports = []
-    for source in (RUST_CORE_ROOT / "src").rglob("*.py"):
-        if "__pycache__" in source.parts:
-            continue
-        try:
-            text = source.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        if "chan_recursive_engine.pipeline" in text:
-            direct_pipeline_imports.append(str(source.relative_to(REPO_ROOT)))
-    if direct_pipeline_imports:
-        print("[FAIL] direct pipeline imports:", ", ".join(direct_pipeline_imports))
-        errors.append("direct_pipeline_imports")
-    else:
-        print("[OK] rust_core production facade boundary")
-
-    rust_bin = RUST_CORE_ROOT / "target" / "release" / "seg_runner.exe"
-    if not rust_bin.is_file():
-        rust_bin = RUST_CORE_ROOT / "target" / "release" / "seg_runner"
-    if rust_bin.is_file():
-        print(f"[OK] rust binary {rust_bin.name}")
-    else:
-        print("[WARN] rust binary not built yet (optional for pure-Python checks)")
-        print("       cargo build --manifest-path rust_core/Cargo.toml --workspace --bins --release")
-
-    if errors:
-        print("FAILED:", ", ".join(errors))
+    if DELIVERY_SRC != root / "delivery/src" or RUST_CORE_ROOT != root / "rust_core":
+        print("[FAIL] repository-relative path resolution")
         return 1
-    if untracked_required:
-        print("verify_clone: PASS (workspace checks only; not a fresh-clone verification)")
+    if not MQL_ROOT.is_dir():
+        print("[FAIL] MQL source directory")
+        return 1
+    if higher_level.build_authoritative_l0_to_l4_outcome is not build_authoritative_sidepath_outcome:
+        print("[FAIL] higher_level is not bound to the production API outcome builder")
+        return 1
+
+    if args.smoke_output_dir:
+        summary = _portable_smoke(root, args.smoke_output_dir.resolve())
     else:
-        print("verify_clone: PASS")
-    print("repo:", REPO_ROOT)
+        temp_parent = Path(os.environ.get("TMPDIR") or os.environ.get("TEMP") or tempfile.gettempdir())
+        with tempfile.TemporaryDirectory(prefix="chan-v51-clone-", dir=temp_parent) as temporary:
+            summary = _portable_smoke(root, Path(temporary))
+    print("[OK] required source/package files")
+    print("[OK] repository-relative imports and formal production API binding")
+    print(f"[OK] V51 offline L0-L4 smoke: {len(summary['levels'])} executing levels, 0 audit/contract errors")
+    if has_git:
+        print("[OK] required files are Git-tracked")
+    else:
+        print("[OK] ZIP/source package mode (Git tracking check skipped)")
+    print("verify_clone: PASS")
     return 0
 
 

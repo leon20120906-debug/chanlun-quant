@@ -17,6 +17,7 @@ from typing import Any, Mapping, Sequence
 from mt5_sync_support.closed_bars import (
     kline_close_time,
     parse_kline_open_time,
+    period_delta,
 )
 
 from .events import business_revision_payload, source_fingerprint
@@ -115,7 +116,16 @@ def _latest_closed_bar(
             or latest.get("datetime")
             or latest.get("timestamp")
         )
-        closed = kline_close_time(latest, base_level=base_level)
+        semantics = str(latest.get("bar_time_semantics") or "open").lower()
+        if semantics == "end":
+            closed = opened
+            if latest.get("closed_at") and parse_kline_open_time(latest["closed_at"]) != closed:
+                raise ValueError("end-stamped bar closed_at differs from time")
+            opened = closed - period_delta(base_level)
+        elif semantics == "open":
+            closed = kline_close_time(latest, base_level=base_level)
+        else:
+            raise ValueError(f"unsupported bar_time_semantics: {semantics}")
     except ValueError as exc:
         return None, f"invalid_latest_proven_closed_kline_time: {exc}"
     close = _float(latest.get("close"))

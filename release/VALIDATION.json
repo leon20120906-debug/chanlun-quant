@@ -1,0 +1,92 @@
+{
+  "schema_version": "v51_core_source_release_validation_v1",
+  "passed": true,
+  "validated_at_utc": "2026-10-24T15:38:53.993396+00:00",
+  "rule_version": "ver9_legal_whole_priority_v51_cold_recursive_legal_refinement",
+  "default_pending_only_recent_2_l2_revision": "sha256:7e0f7408e4ef8de8c9dfc782c3c3ae4f7535161ea84dfea156fd055748065716",
+  "source_parity": {
+    "delivery/src": {
+      "files": 208,
+      "byte_identical": true
+    },
+    "rust_core/src": {
+      "files": 89,
+      "byte_identical": true
+    }
+  },
+  "formal_project_modified": false,
+  "python": {
+    "platform": "Windows x64",
+    "version": "3.11.0",
+    "clean_venv_install": true,
+    "pip_check": true,
+    "complete_runtime_imports": true,
+    "dependency_constraint_file": "constraints-windows-py311.txt",
+    "install_cache": "61 previously downloaded task-local archives, individually SHA256-matched to the PyPI resolution report",
+    "dependency_versions": 61,
+    "package_version": "0.51.0"
+  },
+  "bootstrap": {
+    "windows_powershell": "5.1",
+    "root_command": "setup_new_machine.cmd -RustToolchain stable-x86_64-pc-windows-gnu",
+    "passed": true,
+    "default_msvc_build_executed": false,
+    "changes_global_toolchain": false
+  },
+  "rust": {
+    "locked_source_build": true,
+    "toolchain": "stable-x86_64-pc-windows-gnu",
+    "toolchain_version": "1.95.0",
+    "compiler_support": "MSYS2 MinGW64 gcc/dlltool on task-scoped PATH",
+    "binaries": [
+      "seg_runner.exe",
+      "cache_filter.exe"
+    ],
+    "both_binaries_help_passed": true
+  },
+  "offline_smoke": {
+    "passed": true,
+    "actual_executing_levels": 2,
+    "audit_failures": 0,
+    "contract_errors": 0,
+    "source_exact_coverage": true,
+    "true_extreme_origins": true,
+    "formal_api_binding": true,
+    "fixture": "delivery/tests/fixtures/v30_xau_confirmed_shape_unconfirmed_tail.json"
+  },
+  "startup_preflight": {
+    "passed": true,
+    "mt5_files": "isolated empty shadow directory",
+    "broker_started": false
+  },
+  "stock_web_smoke": {
+    "health": 200,
+    "homepage": 200
+  },
+  "publication_scan": {
+    "high_confidence_secret_patterns": 0,
+    "candidate_assignments_reviewed": true,
+    "live_configs_state_data_and_binaries_excluded": true
+  },
+  "independent_review": {
+    "passed": true,
+    "role": "astra_reviewer",
+    "remaining_blocking_findings": 0
+  },
+  "previous_v51_saved_history_validation": {
+    "isolated_symbols_passed": 18,
+    "physical_l0": 93468,
+    "executing_levels": 72,
+    "projections": 15877,
+    "audit_failures": 0,
+    "is_a_new_full_history_rerun_for_this_release": false
+  },
+  "verification_limits": [
+    "No broker/online market-data run",
+    "No actual MT5 terminal file writes or sync",
+    "No MetaEditor indicator compilation",
+    "Default MSVC build not executed on this host",
+    "No full pytest suite; historical research helpers require separately supplied data",
+    "First clean install had candidate-discovery failure for a valid pinned yfinance wheel; exact cause unconfirmed; same pins subsequently installed successfully"
+  ]
+}

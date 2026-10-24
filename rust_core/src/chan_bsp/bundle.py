@@ -254,6 +254,7 @@ def build_official_bsp_event_bundle(
     l0_trend_turn_anchor_ledger: Sequence[Mapping[str, Any]] | None = None,
     macd_rows: Sequence[Mapping[str, Any]] | None = None,
     bundle_revision: str | None = None,
+    terminal_source: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Analyze the committed official snapshot without falling back to legacy BSP."""
     input_validation = dict(contract_validation or {})
@@ -355,6 +356,7 @@ def build_official_bsp_event_bundle(
                 macd_metrics_by_level=metrics_by_level,
                 macd_revision=macd_revision,
                 require_stable_parent_scope=True,
+                enumerate_history=True,
                 **common,
             )
         )
@@ -855,7 +857,16 @@ def build_official_bsp_event_bundle(
         prospective_tail_setups=prospective_tail_setups,
         execution_policy=execution_policy,
     )
+    live_observations = None
+    if terminal_source is not None or kline_rows:
+        from .online.nesting_positioning import build_live_nesting_observations
+        live_observations = build_live_nesting_observations(
+            bundle=bundle, terminal_source=terminal_source, klines=kline_rows,
+            l0_metrics=metrics_by_level.get("L0") or {}, macd_rows=shared_macd_rows,
+            symbol=symbol, base_level=base_level,
+        )
     return {
+        **({"live_nesting_observations": live_observations} if live_observations is not None else {}),
         "schema_version": "chan_bsp_events_v1",
         "execution_policy": execution_policy,
         "status": "warning" if macd_diagnostics["status"] == "unavailable" else "ok",

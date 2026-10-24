@@ -58,7 +58,6 @@ def _patch_l0_pipeline(monkeypatch, l0_segments: list[dict]) -> None:
 def test_authoritative_sidepath_skips_legacy_l1_l2_and_returns_l0_to_l4_counts(tmp_path, monkeypatch) -> None:
     l0 = [_seg(1, 1, 2), _seg(2, 2, 1), _seg(3, 1, 3)]
     _patch_l0_pipeline(monkeypatch, l0)
-    monkeypatch.setattr(job, "run_python_l1l2", lambda *a, **k: (_ for _ in ()).throw(AssertionError("legacy must not run")))
     captured = {}
 
     def fake_sidepath(segments, **kwargs):
@@ -103,33 +102,10 @@ def test_authoritative_sidepath_skips_legacy_l1_l2_and_returns_l0_to_l4_counts(t
     assert result["contract_validation_calls"] == 0
 
 
-def test_shadow_keeps_legacy_official_and_runs_sidepath_only_for_audit(tmp_path, monkeypatch) -> None:
-    l0 = [_seg(1, 1, 2), _seg(2, 2, 1), _seg(3, 1, 3)]
-    _patch_l0_pipeline(monkeypatch, l0)
-    legacy_called = {"value": False}
-
-    def fake_legacy(*args, **kwargs):
-        legacy_called["value"] = True
-        return {
-            "l1_projection": {"final_l1_segments": [l0[0]]},
-            "l2_projection": {"final_l2_segments": []},
-            "segment_provenance": {},
-        }
-
-    monkeypatch.setattr(job, "run_python_l1l2", fake_legacy)
-    monkeypatch.setattr(
-        mt5_sync_engine,
-        "run_sidepath_high_level",
-        lambda *a, **k: {
-            "status": "complete", "counts": {"L0": 3, "L1": 1, "L2": 0, "L3": 0, "L4": 0},
-            "manifest_path": str(tmp_path / "shadow.json"), "quality_gate": {}, "published_paths": {},
-        },
-    )
-    result = mt5_sync_engine.process_symbol(_args(tmp_path, "shadow"))
-    assert result["status"] == "ok"
-    assert legacy_called["value"] is True
-    assert result["authoritative_higher_level_engine"] == "legacy"
-    assert result["high_level_engine_status"] == "complete"
+@pytest.mark.parametrize("mode", ["legacy", "shadow"])
+def test_process_symbol_rejects_retired_modes(tmp_path, mode: str) -> None:
+    with pytest.raises(ValueError, match="must be sidepath"):
+        mt5_sync_engine.process_symbol(_args(tmp_path, mode))
 
 
 def test_process_symbol_recovers_before_unlocked_state_reads_and_invalidates_stable_shortcut(

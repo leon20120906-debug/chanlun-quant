@@ -270,7 +270,7 @@ bool DrawCenterLevel(string level, bool enabled, string templateName, color line
    string metaName = ChanBuildMetaObjectName("DrawChanSidepathCenters", prefix, level);
    string fingerprint = fileName + "|" + IntegerToString((int)lineColor) + "|" +
       IntegerToString(CenterDisplayCount) + "|" + (FillCenters ? "1" : "0") + "|" +
-      (ShowCenterLabels ? "1" : "0");
+      (ShowCenterLabels ? "1" : "0") + "|all_state_centers_preview_v1";
    string expectedRevision = "";
    if(level == "L0") expectedRevision = g_expectedL0;
    else if(level == "L1") expectedRevision = g_expectedL1;
@@ -307,6 +307,12 @@ bool DrawCenterLevel(string level, bool enabled, string templateName, color line
    }
 
    string inner = ChanExtractJsonArrayByKey(json, "centers");
+   string previewInner = ChanExtractJsonArrayByKey(json, "preview_centers");
+   if(previewInner != "")
+   {
+      if(inner != "") inner += ",";
+      inner += previewInner;
+   }
    int totalCenters = CountCenterObjects(inner);
    int skipCenters = CenterDisplayCount > 0 ? MathMax(0, totalCenters - CenterDisplayCount) : 0;
    int p = 0;
@@ -387,6 +393,11 @@ void OnTimer()
 void OnDeinit(const int reason)
 {
    EventKillTimer();
+   if(reason == REASON_CHARTCHANGE)
+   {
+      PrintFormat("[SIDE_PATH_CENTER_RUNTIME] DEINIT symbol=%s reason=%d preserved=1", _Symbol, reason);
+      return;
+   }
    if(DeleteObjectsOnRemove)
    {
       DeleteCenterLevelObjects("L0");

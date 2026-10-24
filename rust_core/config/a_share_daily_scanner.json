@@ -1,17 +1,24 @@
 {
   "market": "cn_sh_sz",
   "base_level": "5M",
+  "recommendation_level": "L0",
   "lookback_days": 183,
   "data_source": "tdx",
+  "fallback_data_source": "baostock",
+  "fallback_timeout_seconds": 45,
   "cache_root": "data/a_share/kline_cache",
   "output_dir": "output/a_share_daily",
   "rust_bin": "target/release/seg_runner.exe",
   "rust_timeout_seconds": 300,
   "bsp_expire_minutes": 1440,
+  "l0_screening_policy": {"max_event_age_bars": 48, "max_entry_gap_pct": null},
   "max_workers": 8,
   "executor": "process",
   "top_n": 20,
-  "watch_n": 80,
+  "watch_n": 0,
+  "include_bsp_codes": ["1B", "3B"],
+  "limit_per_bsp_code": true,
+  "deduplicate_stocks_per_bsp_code": true,
   "max_retry": 3,
   "scan_max_attempts": 3,
   "scan_retry_backoff_seconds": 1.0,
@@ -27,8 +34,7 @@
   "min_success_ratio": 0.95,
   "max_failure_count": null,
   "include_sides": [
-    "buy",
-    "sell"
+    "buy"
   ],
   "telegram": {
     "enabled": true,

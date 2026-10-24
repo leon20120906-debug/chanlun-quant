@@ -9,7 +9,9 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from chan_recursive_engine.io.data_sources import fetch_klines_from_source, parse_decimal_exact
+from chan_recursive_engine.io.data_sources import (
+    TdxNoDataError, TdxTransportError, fetch_klines_from_source, parse_decimal_exact,
+)
 
 from .universe import normalize_cn_symbol
 
@@ -41,6 +43,13 @@ def parse_datetime(value: Any) -> datetime | None:
 
 class KlineValidationError(ValueError):
     """A cached OHLCV row violates the production cache contract."""
+
+
+class KlineBatch(list):
+    """List-compatible bars with batch-level source binding, never per-bar mixing."""
+    def __init__(self, rows, provenance: Mapping[str, Any] | None = None):
+        super().__init__(rows)
+        self.provenance = dict(provenance or {})
 
 
 def _number(value: Any, field: str, *, positive: bool = False) -> float:
@@ -146,7 +155,14 @@ def validate_kline_rows(
             raise KlineValidationError("kline times must be strictly increasing")
         previous = dt
         if level == "5M" and str(market or "cn_sh_sz").strip().lower() in {"cn", "cn_sh_sz", "sh_sz"} and not _valid_5m_session(dt, bar_time_semantics=bar_time_semantics):
-            raise KlineValidationError(f"invalid 5M Shanghai/Shenzhen session end: {dt}")
+            failure = KlineValidationError(f"invalid 5M Shanghai/Shenzhen session end: {dt}")
+            failure.failure_context = {
+                "code": "invalid_5m_session", "invalid_time": dt.isoformat(),
+                "row_index": index, "bar_time_semantics": bar_time_semantics,
+                "provider_time_evidence": dict(raw.get("_provider_time_evidence") or {}),
+                "neighbor_rows": [dict(row) for row in rows[max(0, index - 1):index + 2]],
+            }
+            raise failure
         opened = _number(raw.get("open"), "open", positive=True)
         high = _number(raw.get("high"), "high", positive=True)
         low = _number(raw.get("low"), "low", positive=True)
@@ -211,7 +227,8 @@ def load_cached_klines(cache_root: str | Path, symbol: str, base_level: str = "5
     metadata = payload if isinstance(payload, Mapping) else {}
     semantics = str(metadata.get("bar_time_semantics") or bar_time_semantics)
     cache_market = str(metadata.get("market") or market)
-    return validate_kline_rows(parsed, base_level=base_level, bar_time_semantics=semantics, market=cache_market)
+    return KlineBatch(validate_kline_rows(parsed, base_level=base_level,
+        bar_time_semantics=semantics, market=cache_market), metadata.get("data_provenance"))
 
 
 def write_cached_klines(
@@ -231,6 +248,7 @@ def write_cached_klines(
         "base_level": str(base_level).upper(),
         "bar_time_semantics": str(bar_time_semantics or "end").lower(),
         "market": str(market or "cn_sh_sz"),
+        "data_provenance": dict(getattr(rows, "provenance", {}) or {}),
         "row_count": int(len(normalized_rows)),
         "actual_range": {
             "start": str(normalized_rows[0].get("time") if normalized_rows else ""),
@@ -309,7 +327,76 @@ def trim_lookback_rows(
             continue
         if start_dt <= dt < end_dt_exclusive:
             trimmed.append(row)
-    return trimmed
+    return KlineBatch(trimmed, getattr(rows, "provenance", {}))
+
+
+def combine_kline_batches(cached, fetched, *, start_dt: datetime, end_dt_exclusive: datetime,
+                          require_source_binding: bool = False) -> KlineBatch:
+    old = dict(getattr(cached, "provenance", {}) or {})
+    new = dict(getattr(fetched, "provenance", {}) or {})
+    require_source_binding = require_source_binding or bool(old.get("provider"))
+    keys = ("provider", "price_adjustment", "volume_unit", "bar_time_semantics")
+    same_source = bool(old.get("provider")) and all(old.get(key) == new.get(key) for key in keys)
+    if require_source_binding and (not same_source or new.get("whole_range_replacement")):
+        requested = new.get("requested_range") or {}
+        requested_start = parse_datetime(requested.get("start"))
+        requested_end = parse_datetime(requested.get("end_exclusive"))
+        if requested_start is None or requested_end is None or requested_start > start_dt or requested_end < end_dt_exclusive:
+            raise KlineValidationError("source_switch_requires_full_requested_range")
+        if cached and (not fetched or parse_datetime(fetched[0]["time"]) > parse_datetime(cached[0]["time"])
+                       or parse_datetime(fetched[-1]["time"]) < parse_datetime(cached[-1]["time"])):
+            raise KlineValidationError("replacement_does_not_cover_cached_range")
+        selected = fetched
+    else:
+        selected = [*cached, *fetched]
+    return trim_lookback_rows(KlineBatch(selected, new), start_dt=start_dt, end_dt_exclusive=end_dt_exclusive)
+
+
+def _fetch_baostock_fallback(*, symbol: str, start_dt: datetime, end_dt_exclusive: datetime,
+                             timeout_seconds: int, minimum_rows: int) -> KlineBatch:
+    from .baostock_fallback import fetch_baostock_response
+    response, evidence_path = fetch_baostock_response(symbol=symbol, start_dt=start_dt,
+        end_dt_exclusive=end_dt_exclusive, timeout_seconds=timeout_seconds)
+    try:
+        if response.get("status") != "SUCCEEDED":
+            raise KlineValidationError(str(response.get("error") or "baostock_fetch_failed"))
+        if response.get("response_adjustflag") != "3":
+            raise KlineValidationError("baostock_requires_unadjusted_response")
+        fields = response.get("fields") or []
+        rows = []
+        for raw in response.get("raw_rows") or []:
+            if len(raw) != len(fields):
+                raise KlineValidationError("baostock_field_count_mismatch")
+            row = dict(zip(fields, raw))
+            if row.get("code") != symbol or row.get("adjustflag") != "3":
+                raise KlineValidationError("baostock_symbol_or_adjustment_mismatch")
+            time_text = str(row.get("time") or "")
+            if len(time_text) != 17 or not time_text.isdigit():
+                raise KlineValidationError("baostock_invalid_minute_timestamp")
+            dt = datetime.strptime(time_text, "%Y%m%d%H%M%S%f")
+            if dt.strftime("%Y-%m-%d") != row.get("date") or not start_dt <= dt < end_dt_exclusive:
+                raise KlineValidationError("baostock_row_outside_requested_range")
+            # Both BaoStock and the decoded TDX security-bar volume are shares.
+            # Preserve the provider value; converting it to lots corrupts it.
+            volume = parse_decimal_exact(row.get("volume"), field="volume")
+            rows.append({"symbol": symbol, "time": dt.isoformat(sep=" "),
+                **{key: row.get(key) for key in ("open", "high", "low", "close")}, "volume": volume})
+        validated = validate_kline_rows(rows, base_level="5M", bar_time_semantics="end", market="cn_sh_sz")
+        target_date = (end_dt_exclusive - timedelta(days=1)).strftime("%Y-%m-%d")
+        if not validated or validated[-1]["time"] != f"{target_date} 15:00:00":
+            raise KlineValidationError("baostock_requested_session_not_closed_or_updated")
+        if len(validated) < max(800, int(minimum_rows)):
+            raise KlineValidationError(f"baostock_kline_count_below_{max(800, int(minimum_rows))}: {len(validated)}")
+        return KlineBatch(validated, {"provider": "baostock", "price_adjustment": "unadjusted",
+            "provider_adjustflag": "3", "volume_unit": "shares", "provider_volume_unit": "shares",
+            "bar_time_semantics": "end", "whole_range_replacement": True,
+            "requested_range": {"start": start_dt.isoformat(), "end_exclusive": end_dt_exclusive.isoformat()},
+            "evidence_path": str(evidence_path), "raw_sha256": response.get("raw_sha256")})
+    except Exception as exc:
+        failure = exc if isinstance(exc, KlineValidationError) else KlineValidationError(str(exc))
+        failure.failure_context = {**dict(getattr(failure, "failure_context", {}) or {}),
+            "fallback_provider": "baostock", "evidence_path": str(evidence_path)}
+        raise failure
 
 
 def fetch_symbol_klines(
@@ -325,6 +412,10 @@ def fetch_symbol_klines(
     market: str = "cn_sh_sz",
     fetcher: Callable[..., list[dict[str, Any]]] | None = None,
     evidence_sink: Callable[[Mapping[str, Any]], None] | None = None,
+    fallback_data_source: str = "",
+    fallback_start_dt: datetime | None = None,
+    fallback_timeout_seconds: int = 45,
+    fallback_min_rows: int = 800,
 ) -> list[dict[str, Any]]:
     normalized_symbol = normalize_cn_symbol(symbol)
     if not normalized_symbol:
@@ -337,27 +428,61 @@ def fetch_symbol_klines(
             end_dt_exclusive=end_dt_exclusive,
         )
     else:
-        rows = fetch_klines_from_source(
-            data_source=str(data_source),
-            symbol=normalized_symbol,
-            base_level=str(base_level).upper(),
-            start_dt=start_dt,
-            end_dt_exclusive=end_dt_exclusive,
-            market="cn",
-            instrument="stock",
-            max_retry=int(max_retry),
-            max_bars=int(max_bars),
-            evidence_sink=evidence_sink,
-        )
+        try:
+            rows = fetch_klines_from_source(
+                data_source=str(data_source),
+                symbol=normalized_symbol,
+                base_level=str(base_level).upper(),
+                start_dt=start_dt,
+                end_dt_exclusive=end_dt_exclusive,
+                market="cn",
+                instrument="stock",
+                max_retry=int(max_retry),
+                max_bars=int(max_bars),
+                evidence_sink=evidence_sink,
+                retry_invalid_5m_end=(
+                    str(base_level).upper() == "5M"
+                    and str(bar_time_semantics).strip().lower() == "end"
+                    and str(market).strip().lower() in {"cn", "cn_sh_sz", "sh_sz"}
+                ),
+            )
+        except Exception as primary_error:
+            recovery = dict(getattr(primary_error, "failure_context", {}) or {}).get("endpoint_recovery") or {}
+            exhausted = isinstance(primary_error, (TdxTransportError, TdxNoDataError)) or (
+                isinstance(primary_error, KlineValidationError) and recovery.get("exhausted") is True)
+            if not (str(fallback_data_source).lower() == "baostock" and str(data_source).lower() == "tdx"
+                    and str(base_level).upper() == "5M" and str(bar_time_semantics).lower() == "end"
+                    and str(market).lower() in {"cn", "cn_sh_sz", "sh_sz"} and exhausted):
+                raise
+            try:
+                replacement = _fetch_baostock_fallback(symbol=normalized_symbol,
+                    start_dt=fallback_start_dt or start_dt, end_dt_exclusive=end_dt_exclusive,
+                    timeout_seconds=fallback_timeout_seconds, minimum_rows=fallback_min_rows)
+            except Exception as fallback_error:
+                failure = KlineValidationError(f"tdx_and_baostock_failed: {fallback_error}")
+                failure.failure_context = {"primary_error": str(primary_error),
+                    "primary_failure_context": dict(getattr(primary_error, "failure_context", {}) or {}),
+                    "fallback_error": str(fallback_error),
+                    "fallback_failure_context": dict(getattr(fallback_error, "failure_context", {}) or {})}
+                raise failure from fallback_error
+            replacement.provenance["primary_error"] = str(primary_error)
+            replacement.provenance["primary_failure_context"] = dict(getattr(primary_error, "failure_context", {}) or {})
+            return replacement
     # Provider output is part of the trust boundary.  Validate before any
     # dedup/sort normalization so duplicate or out-of-order bars cannot be
     # hidden and later merged into a cache.
-    return validate_kline_rows(
+    validated = validate_kline_rows(
         list(rows or []),
         base_level=base_level,
         bar_time_semantics=bar_time_semantics,
         market=market,
     )
+    provenance = {} if fetcher is not None else {"provider": str(data_source).lower(),
+        "price_adjustment": "unadjusted" if str(data_source).lower() == "tdx" else "unspecified",
+        "volume_unit": "shares" if str(data_source).lower() == "tdx" else "unspecified",
+        "bar_time_semantics": str(bar_time_semantics).lower(),
+        "requested_range": {"start": start_dt.isoformat(), "end_exclusive": end_dt_exclusive.isoformat()}}
+    return KlineBatch(validated, provenance)
 
 
 def load_or_fetch_symbol_klines(
@@ -375,6 +500,8 @@ def load_or_fetch_symbol_klines(
     min_rows_for_cache: int = 0,
     bar_time_semantics: str = "end",
     market: str = "cn_sh_sz",
+    fallback_data_source: str = "",
+    fallback_timeout_seconds: int = 45,
 ) -> list[dict[str, Any]]:
     cache_invalid_error: KlineValidationError | None = None
     try:
@@ -395,11 +522,25 @@ def load_or_fetch_symbol_klines(
     cached_trimmed = trim_lookback_rows(cached, start_dt=start_dt, end_dt_exclusive=end_dt_exclusive)
     if not refresh and cached_trimmed:
         return cached_trimmed
+    cached_provenance = dict(getattr(cached_trimmed, "provenance", {}) or {})
+    source_replacement_required = fetcher is None and bool(cached_trimmed) and (
+        cached_provenance.get("provider") != str(data_source).strip().lower()
+        or (str(data_source).strip().lower() == "tdx" and (
+            cached_provenance.get("price_adjustment") != "unadjusted"
+            or cached_provenance.get("volume_unit") != "shares"
+            or cached_provenance.get("bar_time_semantics") != str(bar_time_semantics).lower())))
 
     min_rows = max(0, int(min_rows_for_cache))
     fetched: list[dict[str, Any]] = []
     last_error: Exception | None = None
     attempts = 2 if min_rows > 0 else 1
+    if (fetcher is None and str(data_source).strip().lower() == "tdx"
+            and str(base_level).upper() == "5M"
+            and str(bar_time_semantics).strip().lower() == "end"
+            and str(market).strip().lower() in {"cn", "cn_sh_sz", "sh_sz"}):
+        # TDX already owns the bounded whole-batch retry budget. A short
+        # replacement must not reset it or revisit a rejected endpoint.
+        attempts = 1
     for _ in range(attempts):
         try:
             fetched = fetch_symbol_klines(
@@ -413,6 +554,10 @@ def load_or_fetch_symbol_klines(
                 bar_time_semantics=bar_time_semantics,
                 market=market,
                 fetcher=fetcher,
+                fallback_data_source=fallback_data_source,
+                fallback_start_dt=start_dt,
+                fallback_timeout_seconds=fallback_timeout_seconds,
+                fallback_min_rows=max(800, min_rows),
             )
         except KlineValidationError as exc:
             # A deterministic provider/schema violation is never repaired by
@@ -426,6 +571,14 @@ def load_or_fetch_symbol_klines(
         if len(fetched) >= min_rows:
             break
     if not fetched:
+        if source_replacement_required:
+            if last_error is not None:
+                raise last_error
+            raise KlineValidationError("source_replacement_returned_no_rows")
+        if isinstance(last_error, KlineValidationError):
+            # Exhausted strict provider validation cannot become a successful
+            # stale-cache fallback, even when an older valid file exists.
+            raise last_error
         if cache_invalid_error is not None:
             if last_error is not None:
                 raise last_error
@@ -450,13 +603,12 @@ def load_or_fetch_symbol_klines(
         and len(fetched) < min_rows
         and len(cached_trimmed) >= min_rows
     ):
+        if source_replacement_required:
+            raise KlineValidationError("source_replacement_below_minimum_rows")
         return cached_trimmed
-    merge_source = fetched if cache_invalid_error is not None else [*cached_trimmed, *fetched]
-    merged = trim_lookback_rows(
-        merge_source,
-        start_dt=start_dt,
-        end_dt_exclusive=end_dt_exclusive,
-    )
+    merged = combine_kline_batches([] if cache_invalid_error is not None else cached_trimmed, fetched,
+        start_dt=start_dt, end_dt_exclusive=end_dt_exclusive,
+        require_source_binding=fetcher is None)
     write_cached_klines(cache_root, symbol, merged, base_level=base_level, bar_time_semantics=bar_time_semantics, market=market)
     return merged
 

@@ -25,7 +25,10 @@ class PartitionRuleProfile:
     """
 
     name: str
-    allowed_block_lengths: tuple[int, ...] = (3, 5, 7, 9, 11, 13)
+    # Empty means every length up to the current solve window.  L0 has no
+    # artificial 3/5/7/9/11/13 upper bound; callers that need a legacy cap
+    # provide an explicit tuple (the ordinary endpoint path does so).
+    allowed_block_lengths: tuple[int, ...] = ()
     min_segments: int = 3
     odd_only: bool = True
     require_direction_alternation: bool = True
@@ -33,6 +36,7 @@ class PartitionRuleProfile:
     long_walk_min_segments: int = 5
     require_strict_long_endpoints: bool = False
     allow_first_segment_full_range_terminal_exception: bool = False
+    allow_last_segment_full_range_initial_exception: bool = False
     require_positive_favorable_move: bool = True
     # Optional, solver-level handling for an incomplete physical right edge.
     # Disabled by default so all existing callers retain exact full-cover
@@ -53,6 +57,16 @@ class PartitionRuleProfile:
     prefer_favorable_move: bool = True
     # 迁移期允许复现已验收求解器的词典序评分；新规则不再新增专用 DP。
     scoring_mode: str = "default"
+    # Optional V8 reference partition.  Values are global ``seg`` indices at
+    # which the reference partition has a cut (the right hand segment of a
+    # block).  The reference objective is deliberately opt-in so callers that
+    # do not have an immutable baseline retain the historical score ordering.
+    reference_cut_indices: tuple[int, ...] = ()
+    # A caller may freeze a known clean subset of the reference cuts.  An empty
+    # value leaves all reference cuts as objective terms (so an unavoidable
+    # dirty cut can still be changed); final-walk repair supplies the clean
+    # subset explicitly after its hard-dirty seed pass.
+    preserved_cut_indices: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +91,11 @@ class PartitionDecision:
     source_segment_count: int
     right_boundary_pending_count: int = 0
     reasons: tuple[str, ...] = ()
+    reference_cut_indices: tuple[int, ...] = ()
+    preserved_cut_indices: tuple[int, ...] = ()
+    deleted_cut_indices: tuple[int, ...] = ()
+    added_cut_indices: tuple[int, ...] = ()
+    changed_cut_count: int = 0
 
 
 def _direction(candidate: Mapping[str, Any]) -> str:
@@ -119,6 +138,12 @@ def assess_candidate(
             and bool(candidate.get("start_is_expected_strict_extreme"))
         ):
             endpoint_status = "first_segment_spans_full_range_terminal_exception"
+        elif (
+            profile.allow_last_segment_full_range_initial_exception
+            and bool(candidate.get("last_segment_spans_full_range"))
+            and bool(candidate.get("end_is_expected_strict_extreme"))
+        ):
+            endpoint_status = "last_segment_spans_full_range_initial_exception"
         elif profile.require_strict_long_endpoints:
             reasons.append("long_walk_non_strict_endpoints")
             endpoint_status = "long_block_non_extreme"
@@ -157,12 +182,77 @@ def solve_partition_window(
     indices = tuple(int(index) for index in segment_indices)
     if not indices:
         return None
+    reference_cut_set = {
+        int(value)
+        for value in (profile.reference_cut_indices or ())
+    }
+    # The physical right edge of a solve window is not an internal cut.  A
+    # pending suffix still leaves the last selected block's end as a real
+    # internal cut, which is handled by ``_result_cut_metrics`` below.
+    reference_scope = {
+        int(value)
+        for value in reference_cut_set
+        if int(value) in set(indices[:-1])
+    }
+    preserved_cut_set = {
+        int(value)
+        for value in (profile.preserved_cut_indices or ())
+        if int(value) in reference_scope
+    }
+    reference_objective_enabled = bool(reference_cut_set) or profile.preserved_cut_indices is not None
+
+    def candidate_indices(candidate: Mapping[str, Any]) -> tuple[int, ...]:
+        raw = candidate.get("segment_indices")
+        if isinstance(raw, (list, tuple)):
+            try:
+                return tuple(int(value) for value in raw)
+            except (TypeError, ValueError):
+                return ()
+        try:
+            start = int(candidate.get("start_offset", -1))
+            end = int(candidate.get("end_offset", -1))
+        except (TypeError, ValueError):
+            return ()
+        if start < 0 or end < start or end >= len(indices):
+            return ()
+        return tuple(indices[start : end + 1])
+
+    def crosses_preserved_cut(candidate: Mapping[str, Any]) -> bool:
+        values = candidate_indices(candidate)
+        if len(values) < 2 or not preserved_cut_set:
+            return False
+        return any(
+            int(left) in preserved_cut_set
+            for left in values[:-1]
+        )
+
+    def result_cut_metrics(
+        blocks: Sequence[Mapping[str, Any]],
+    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], int]:
+        if not reference_objective_enabled:
+            return (), (), (), 0
+        selected: set[int] = set()
+        for block in blocks:
+            values = candidate_indices(block)
+            if len(values) >= 2 and int(values[-1]) != int(indices[-1]):
+                selected.add(int(values[-1]))
+        # The final physical edge is not a partition cut.  A block ending
+        # before a required right-edge pending suffix remains a real cut and
+        # is therefore retained in ``selected``.
+        deleted = tuple(sorted(reference_scope - selected))
+        added = tuple(sorted(selected - reference_scope))
+        preserved = tuple(sorted(reference_scope & selected))
+        return preserved, deleted, added, len(deleted) + len(added)
+    configured_lengths = profile.allowed_block_lengths or tuple(
+        range(int(profile.min_segments), len(indices) + 1)
+    )
     lengths = tuple(
         sorted(
             {
                 int(length)
-                for length in profile.allowed_block_lengths
+                for length in configured_lengths
                 if int(length) >= int(profile.min_segments)
+                and int(length) <= len(indices)
                 and (not profile.odd_only or int(length) % 2 == 1)
             }
         )
@@ -282,9 +372,19 @@ def solve_partition_window(
         """Compare complete DP results, including the pending suffix.
 
         Required-pending mode must choose the shortest positive suffix before
-        consulting the legacy score.  All other profiles retain the original
-        score-only ordering.
+        consulting the legacy score.  When a reference partition is present,
+        legality is still decided first, then the smallest cut delta, and only
+        then the historical score.
         """
+        if reference_objective_enabled:
+            left_preserved, left_deleted, _left_added, left_changed = result_cut_metrics(left[1])
+            right_preserved, right_deleted, _right_added, right_changed = result_cut_metrics(right[1])
+            if left_changed != right_changed:
+                return left_changed < right_changed
+            # Prefer deleting fewer reference cuts when two alternatives have
+            # the same symmetric delta.
+            if len(left_deleted) != len(right_deleted):
+                return len(left_deleted) < len(right_deleted)
         if profile.require_right_boundary_pending:
             left_pending = int(left[3])
             right_pending = int(right[3])
@@ -312,6 +412,8 @@ def solve_partition_window(
             if candidate is None:
                 continue
             row = dict(candidate)
+            if crosses_preserved_cut(row):
+                continue
             direction = _direction(row)
             if profile.require_direction_alternation and prior_direction and direction == prior_direction:
                 continue
@@ -384,6 +486,8 @@ def solve_partition_window(
                     continue
                 row, assessment = cached
                 direction = _direction(row)
+                if crosses_preserved_cut(row):
+                    continue
                 if profile.require_direction_alternation and prior_direction and direction == prior_direction:
                     continue
                 if not assessment.valid:
@@ -425,6 +529,7 @@ def solve_partition_window(
     if profile.require_direction_alternation and next_direction and blocks:
         if _direction(blocks[-1]) == str(next_direction):
             return None
+    preserved_cuts, deleted_cuts, added_cuts, changed_cut_count = result_cut_metrics(blocks)
     return PartitionDecision(
         profile_name=str(profile.name),
         blocks=blocks,
@@ -433,6 +538,11 @@ def solve_partition_window(
         source_segment_count=len(indices),
         right_boundary_pending_count=right_boundary_pending_count,
         reasons=(),
+        reference_cut_indices=tuple(sorted(reference_scope)),
+        preserved_cut_indices=preserved_cuts,
+        deleted_cut_indices=deleted_cuts,
+        added_cut_indices=added_cuts,
+        changed_cut_count=int(changed_cut_count),
     )
 
 

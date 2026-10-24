@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from chan_bsp.events import BSP_RULES_REVISION
 from chan_recursive_engine.a_share.kline_cache import (
     KlineValidationError,
+    combine_kline_batches,
     fetch_symbol_klines,
     load_cached_klines,
     load_or_fetch_symbol_klines,
@@ -288,6 +289,9 @@ def _exception_failure_code(exc: BaseException) -> tuple[str, str]:
     ``network``.  Only explicit transient exceptions are retryable; known
     no-data/range outcomes are deterministic.
     """
+    from .run_revision import RunRevisionMismatch
+    if isinstance(exc, RunRevisionMismatch):
+        return "run_revision_mismatch", "deterministic"
     if isinstance(exc, KlineValidationError):
         return "invalid_kline", "deterministic"
     if isinstance(exc, TdxProviderDataError):
@@ -336,7 +340,7 @@ def build_official_failure_diagnostics(
     message = str(exc or "").strip()
     is_severe = bool(severe) if severe is not None else (
         isinstance(exc, OfficialAnalysisError)
-        and any(marker in message.lower() for marker in ("severe", "contract_failed", "middle"))
+        and any(marker in message.lower() for marker in ("severe", "contract_failed", "middle", "source_internal_gap"))
     )
     return {
         "schema_version": OFFICIAL_FAILURE_DIAGNOSTICS_SCHEMA,
@@ -352,6 +356,7 @@ def build_official_failure_diagnostics(
         "same_level_rules": "unchanged",
         "final_walk_rules": "unchanged",
         "quality_gate": "unchanged",
+        "failure_context": dict(getattr(exc, "failure_context", {}) or {}),
     }
 
 
@@ -465,6 +470,11 @@ def analyze_official_snapshot(
     bsp_expire_minutes: int = 1_440,
     require_prospective: bool = True,
     include_structure_bundle: bool = False,
+    include_l0_signals: bool = False,
+    l0_screening_policy: Mapping[str, Any] | None = None,
+    l0_end_previous: Mapping[str, Any] | None = None,
+    l0_end_observed_at: str | None = None,
+    l0_end_replay: bool = False,
     first_class_anchor_ledger: Sequence[Mapping[str, Any]] | None = None,
     anchor_ledger: Sequence[Mapping[str, Any]] | None = None,
     ledger: Sequence[Mapping[str, Any]] | None = None,
@@ -504,19 +514,32 @@ def analyze_official_snapshot(
     if not isinstance(l0_segments, list) or not l0_segments:
         raise OfficialAnalysisError("rust_l0_returned_no_segments")
 
-    raw_bundle = build_l0_to_l4_delivery(
-        l0_segments,
-        symbol=str(symbol),
-        base_level=str(base_level).upper(),
-    )
+    try:
+        raw_bundle = build_l0_to_l4_delivery(
+            l0_segments,
+            symbol=str(symbol),
+            base_level=str(base_level).upper(),
+        )
+    except RuntimeError as exc:
+        if not str(exc).startswith("single_chain_formal_source_internal_gap:"):
+            raise
+        failure = OfficialAnalysisError(str(exc))
+        failure.failure_context = {"source_internal_gap": True,
+            "unconfirmed_source_segments": [{key: row.get(key) for key in ("idx", "t1", "t2", "p1", "p2", "is_sure")}
+                for row in l0_segments if row.get("is_sure") is False]}
+        raise failure from exc
     bundle = prepare_official_same_level_bundle(raw_bundle)
     validation = validate_l0_to_l4_sidepath_bundle(bundle)
     compact_validation = _compact_contract(validation)
     if not compact_validation["passed"]:
         errors = "; ".join(compact_validation["errors"][:5])
-        raise OfficialAnalysisError(
+        failure = OfficialAnalysisError(
             f"official_sidepath_contract_failed: {errors or 'unknown error'}"
         )
+        failure.failure_context = {"contract_validation": dict(validation),
+            "tail_windows": {row.get("level"): dict((row.get("payload") or {}).get("whole_priority_diagnostics") or {}).get("tail_window_optimization")
+                for row in (bundle.get("analysis_report") or {}).get("levels") or []}}
+        raise failure
 
     signal_bundle = build_sidepath_signal_payloads(
         bundle,
@@ -527,13 +550,16 @@ def analyze_official_snapshot(
         # explicit causal observer integration, when enabled, must provide
         # its verified outbox object through the event bundle itself.
         first_class_anchor_ledger=[],
+        # Stock uses end-labelled 5M bars and its own lifetime/state adapter
+        # below.  Do not also invoke the MT5 open-labelled market adapter.
+        _include_mt5_fractal_signals=False,
         expire_minutes=max(1, int(bsp_expire_minutes)),
     )
     event_bundle = signal_bundle.get("bsp_events")
-    if not isinstance(event_bundle, Mapping):
+    if not isinstance(event_bundle, Mapping) and not include_l0_signals:
         raise OfficialAnalysisError("official_bsp_bundle_missing")
-    event_payload = dict(event_bundle)
-    if str(event_payload.get("status") or "") != "ok":
+    event_payload = dict(event_bundle or {})
+    if str(event_payload.get("status") or "") != "ok" and not include_l0_signals:
         reason = str(event_payload.get("reason") or "unknown error")
         raise OfficialAnalysisError(f"official_bsp_unavailable: {reason}")
     # Carry the causal publication gate into the bottom-level candidate
@@ -548,7 +574,7 @@ def analyze_official_snapshot(
         if isinstance(prospective_diagnostics, Mapping)
         else {}
     )
-    if require_prospective and str(
+    if require_prospective and not include_l0_signals and str(
         prospective_map.get("status") or ""
     ) != "ok":
         reason = str(
@@ -570,6 +596,35 @@ def analyze_official_snapshot(
         "prospective_tail_diagnostics": prospective_map,
         "coverage": dict(DEFAULT_COVERAGE),
     }
+    if include_l0_signals:
+        from .l0_signals import build_l0_signal_bundle
+        from .l0_watch import build_l0_watch_bundle
+        observed_at = l0_end_observed_at or datetime.now(_SHANGHAI).isoformat(timespec="microseconds")
+        result["l0_signal_bundle"] = build_l0_signal_bundle(
+            bundle=bundle, klines=rows, symbol=symbol, base_level=base_level,
+            expire_minutes=max(1, int(bsp_expire_minutes)), screening_policy=l0_screening_policy,
+            rust_payload=rust_payload,
+            previous_signal_state=(l0_end_previous or {}).get("confirmed_signal_state") or {},
+            observed_at=observed_at, replay=l0_end_replay, rust_bin=rust_bin)
+        result["l0_watch_bundle"] = build_l0_watch_bundle(
+            bundle=bundle, klines=rows, symbol=symbol, base_level=base_level)
+        from .l0_end_observer import reconcile_l0_end_observer, observer_revision
+        from .historical_ledger import historical_rules_fingerprint
+        state, observations = reconcile_l0_end_observer(
+            l0_end_previous or {}, bundle=bundle, rust_payload=rust_payload,
+            rows=rows, symbol=symbol, base_level=base_level,
+            strategy_revision=historical_rules_fingerprint() + ":" + observer_revision(),
+            observed_at=observed_at,
+            replay=l0_end_replay, outer_watch_bundle=result["l0_watch_bundle"])
+        # The existing immutable report/state generation commits both the
+        # revocable observer and the causal confirmed-signal ledger together.
+        state["confirmed_signal_state"] = result["l0_signal_bundle"].pop("signal_state_proposal")
+        result["l0_watch_bundle"]["end_observations"] = observations
+        observations["divergence_predictions"] = [
+            {**event, "snapshot_evaluated_at": observed_at}
+            for event in result["l0_watch_bundle"].get("events") or []
+            if event.get("observation_category") == "STRUCTURE_DIVERGENCE_PREDICTION"]
+        result["l0_end_state_proposal"] = state
     # The stock scanner's historical contract intentionally remains unchanged
     # by default.  Index/report consumers can opt in to the already validated
     # official structure payload without running a second or legacy analysis
@@ -688,6 +743,45 @@ def _candidate_from_event(
             "as_of_root_l0_idx": event.get("as_of_root_l0_idx"),
         },
     }
+
+
+def l0_recommendation_candidates(payload: Mapping[str, Any], *, symbol: str, name: str) -> list[dict[str, Any]]:
+    """Project only proven formal terminal-fractal signals into recommendations."""
+    from .fractal_bsp import fractal_signal_verified
+    candidates = []
+    for event in payload.get("recommendations") or []:
+        fractal = event.get("signal_kind") == "divergence_fractal"
+        if not fractal or not fractal_signal_verified(event):
+            continue
+        row = _candidate_from_event(event, symbol=symbol, name=name, candidate_bucket="confirmed")
+        row.update(candidate_bucket_label="分型触发买卖点" if fractal else "L0结构确认", confirmation_time=event.get("confirmation_time", ""),
+                   evidence_confirmation_time=event.get("evidence_confirmation_time"),
+                   completion_evidence_time=event.get("completion_evidence_time"),
+                   confirmation_time_basis=event.get("confirmation_time_basis"),
+                   first_discovered_at=event.get("first_discovered_at"),
+                   first_observed_at=event.get("first_observed_at"),
+                   first_observed_market_time=event.get("first_observed_market_time"),
+                   first_observed_trade_date=str(event.get("first_observed_market_time") or "")[:10],
+                   discovery_time_basis=event.get("discovery_time_basis"),
+                   recommendation_basis=event.get("recommendation_basis", ""),
+                   execution_claimed=False, freshness=dict(event.get("freshness") or {}),
+                   evidence=dict(event.get("evidence") or {}),
+                   stock_screening=dict(event.get("stock_screening") or {}),
+                   internal_divergence=dict(event.get("internal_divergence") or {}),
+                   current_price=event.get("current_price"), entry_gap_pct=event.get("entry_gap_pct"),
+                   signal_kind=event.get("signal_kind"), signal_confirmed=event.get("signal_confirmed"),
+                   formal_completion=event.get("formal_completion"),
+                   movement_complete_required=event.get("movement_complete_required"),
+                   signal_time=event.get("signal_time"), signal_price=event.get("signal_price"),
+                   fractal_confirmation_time=event.get("fractal_confirmation_time"),
+                   first_trigger_fractal_evidence=dict(event.get("first_trigger_fractal_evidence") or {}),
+                   signal_evidence=dict(event.get("signal_evidence") or {}))
+        candidates.append(row)
+    # Nearer prices rank first within the same stock screening result.  A
+    # configured distance limit is enforced by the signal adapter itself.
+    candidates.sort(key=lambda row: (abs(float(row.get("entry_gap_pct") or 0)),
+                                     float((row.get("freshness") or {}).get("event_age_bars") or 0)))
+    return candidates
 
 
 def extract_daily_candidates(
@@ -809,6 +903,10 @@ def _load_rows(
     bar_time_semantics = str(config.get("bar_time_semantics") or "end").lower()
     market = str(config.get("market") or "cn_sh_sz")
     refresh = bool(config.get("refresh", True))
+    fallback_source = str(config.get("fallback_data_source") or "")
+    fallback_timeout = max(5, min(60, _as_int(config.get("fallback_timeout_seconds"), 45)))
+    # Source isolation remains mandatory even after the fallback is disabled.
+    bind_source = fetcher is None
     cache_invalid = False
     try:
         cached_source = load_cached_klines(
@@ -856,6 +954,8 @@ def _load_rows(
             refresh=True,
             fetcher=fetcher,
             min_rows_for_cache=max(0, _as_int(config.get("min_kline_count"), 800)),
+            fallback_data_source=fallback_source,
+            fallback_timeout_seconds=fallback_timeout,
         )
     if cached:
         latest_dt = parse_datetime(cached[-1].get("time"))
@@ -868,6 +968,15 @@ def _load_rows(
             start_dt,
             latest_dt - timedelta(days=overlap_days),
         )
+        provenance = dict(getattr(cached_source, "provenance", {}) or {})
+        source_replacement_required = bind_source and not (provenance.get("provider") == "tdx"
+                and provenance.get("price_adjustment") == "unadjusted"
+                and provenance.get("volume_unit") == "shares"
+                and provenance.get("bar_time_semantics") == bar_time_semantics)
+        if source_replacement_required:
+            # Legacy/unbound or alternate-source caches require a complete
+            # source replacement before the next authoritative snapshot.
+            fetch_start = start_dt
         try:
             fetched = fetch_symbol_klines(
                 symbol=symbol,
@@ -880,6 +989,10 @@ def _load_rows(
                 bar_time_semantics=bar_time_semantics,
                 market=market,
                 fetcher=fetcher,
+                fallback_data_source=fallback_source,
+                fallback_start_dt=start_dt,
+                fallback_timeout_seconds=fallback_timeout,
+                fallback_min_rows=max(800, _as_int(config.get("min_kline_count"), 800)),
             )
         except KlineValidationError:
             # A malformed provider response is deterministic and must be
@@ -891,25 +1004,22 @@ def _load_rows(
             # classifier; do not silently fall back to stale cached bars.
             raise
         except (TimeoutError, ConnectionError) as exc:
-            if bool(config.get("strict_transient_fetch")) or bool(config.get("strict_production_gate")):
+            if source_replacement_required or bool(config.get("strict_transient_fetch")) or bool(config.get("strict_production_gate")):
                 raise TransientFetchError(f"transient_fetch:{type(exc).__name__}") from exc
             return cached
         except Exception:
             # Deterministic/no-data and parser/unknown errors are not
             # transport failures.  In strict mode preserve their type so the
             # caller records deterministic or unknown instead of retrying.
-            if bool(config.get("strict_transient_fetch")) or bool(config.get("strict_production_gate")):
+            if source_replacement_required or bool(config.get("strict_transient_fetch")) or bool(config.get("strict_production_gate")):
                 raise
             return cached
         if not fetched:
-            if bool(config.get("strict_transient_fetch")) or bool(config.get("strict_production_gate")):
+            if source_replacement_required or bool(config.get("strict_transient_fetch")) or bool(config.get("strict_production_gate")):
                 raise OfficialAnalysisError("no_kline_rows_fetched")
             return cached
-        merged = trim_lookback_rows(
-            [*cached, *fetched],
-            start_dt=start_dt,
-            end_dt_exclusive=end_dt_exclusive,
-        )
+        merged = combine_kline_batches(cached, fetched, start_dt=start_dt,
+            end_dt_exclusive=end_dt_exclusive, require_source_binding=bind_source)
         write_cached_klines(
             cache_root,
             symbol,
@@ -935,6 +1045,8 @@ def _load_rows(
         min_rows_for_cache=max(
             0, _as_int(config.get("min_kline_count"), 800)
         ),
+        fallback_data_source=fallback_source,
+        fallback_timeout_seconds=fallback_timeout,
     )
 
 
@@ -1054,6 +1166,11 @@ def scan_symbol(
             raise OfficialAnalysisError(
                 f"kline_count_below_{minimum}: {len(closed_rows)}"
             )
+        end_previous = {}
+        if config.get("l0_end_state_generation"):
+            state_path = Path(str(config["l0_end_state_generation"])) / (meta.symbol.replace(".", "_") + ".json")
+            if state_path.is_file():
+                end_previous = json.loads(state_path.read_text(encoding="utf-8"))
         analysis = analyze_official_snapshot(
             symbol=meta.symbol,
             base_level=base_level,
@@ -1066,6 +1183,9 @@ def scan_symbol(
                 1, _as_int(config.get("bsp_expire_minutes"), 1_440)
             ),
             require_prospective=_as_int(config.get("watch_n"), 80) > 0,
+            include_l0_signals=str(config.get("recommendation_level", "L0")).upper() == "L0",
+            l0_screening_policy=config.get("l0_screening_policy"),
+            l0_end_previous=end_previous,
             first_class_anchor_ledger=(
                 config.get("first_class_anchor_ledger")
                 if isinstance(config.get("first_class_anchor_ledger"), Sequence)
@@ -1073,13 +1193,23 @@ def scan_symbol(
                 else None
             ),
         )
-        candidates = extract_daily_candidates(
-            event_bundle=analysis["event_bundle"],
-            symbol=meta.symbol,
-            name=meta.name,
-            market_data_date=market_data_date,
-        )
+        worker_revision = {}
+        expectation = config.get("run_revision_expectation")
+        if isinstance(expectation, Mapping):
+            from .run_revision import validate_worker_analysis_revision
+            worker_revision = validate_worker_analysis_revision(
+                analysis, expectation, symbol=meta.symbol)
+        if str(config.get("recommendation_level", "L0")).upper() == "L0":
+            candidates = l0_recommendation_candidates(
+                analysis.get("l0_signal_bundle") or {}, symbol=meta.symbol, name=meta.name)
+        else:
+            candidates = extract_daily_candidates(
+                event_bundle=analysis["event_bundle"], symbol=meta.symbol,
+                name=meta.name, market_data_date=market_data_date)
         event_bundle = analysis["event_bundle"]
+        snapshot_evaluated_at = datetime.now(_SHANGHAI).isoformat(timespec="seconds")
+        for candidate in candidates:
+            candidate["snapshot_evaluated_at"] = snapshot_evaluated_at
         return {
             "symbol": meta.symbol,
             "name": meta.name,
@@ -1092,10 +1222,13 @@ def scan_symbol(
             "latest_close": round(
                 _as_float(closed_rows[-1].get("close")), 8
             ),
+            "snapshot_evaluated_at": snapshot_evaluated_at,
+            "data_provenance": dict(getattr(rows, "provenance", {}) or {}),
             "official_engine": analysis["official_engine"],
             "bsp_rules_revision": analysis["bsp_rules_revision"],
             "level_counts": dict(analysis["level_counts"]),
             "contract_validation": dict(analysis["contract_validation"]),
+            "worker_revision": worker_revision,
             "official_event_count": _as_int(event_bundle.get("event_count")),
             "historical_morphology_event_count": _as_int(
                 event_bundle.get("historical_morphology_event_count")
@@ -1140,6 +1273,10 @@ def scan_symbol(
             "signal_status": str(analysis["signal_status"]),
             "signal_failures": dict(analysis["signal_failures"]),
             "candidate_count": len(candidates),
+            "recommendation_level": str(config.get("recommendation_level", "L0")).upper(),
+            "l0_signal_bundle": dict(analysis.get("l0_signal_bundle") or {}),
+            "l0_watch_bundle": dict(analysis.get("l0_watch_bundle") or {}),
+            "l0_end_state_proposal": dict(analysis.get("l0_end_state_proposal") or {}),
             "candidates": candidates,
             "coverage": dict(analysis["coverage"]),
             "duration_seconds": round(
@@ -1192,9 +1329,13 @@ def _candidate_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
     bucket_order = {"confirmed": 0, "watch": 1}
     side_order = {"buy": 0, "sell": 1}
     dt = parse_datetime(item.get("event_time"))
+    stock_l0 = item.get("recommendation_basis") == "authoritative_l0_movement_centers"
+    gap = item.get("entry_gap_pct")
     return (
         bucket_order.get(str(item.get("candidate_bucket")), 9),
         side_order.get(str(item.get("side")), 9),
+        abs(float(gap)) if stock_l0 and isinstance(gap, (int, float)) else math.inf if stock_l0 else 0,
+        _as_int((item.get("freshness") or {}).get("event_age_bars")) if stock_l0 else 0,
         -(int(dt.timestamp()) if dt is not None else 0),
         str(item.get("symbol") or ""),
         str(item.get("bsp_code") or ""),
@@ -1208,6 +1349,9 @@ def _select_candidates(
     confirmed_limit: int,
     watch_limit: int,
     include_sides: Sequence[str],
+    include_bsp_codes: Sequence[str] | None = None,
+    limit_per_bsp_code: bool = False,
+    deduplicate_stocks_per_bsp_code: bool = False,
 ) -> list[dict[str, Any]]:
     selected: list[dict[str, Any]] = []
     normalized_sides = [
@@ -1215,28 +1359,40 @@ def _select_candidates(
         for side in ("buy", "sell")
         if side in {str(item).lower() for item in include_sides}
     ]
+    allowed_codes = set(include_bsp_codes) if include_bsp_codes is not None else None
+    code_groups = list(include_bsp_codes or SUPPORTED_BSP_CODES) if limit_per_bsp_code else [None]
     for side in normalized_sides:
         for bucket, limit in (
             ("confirmed", confirmed_limit),
             ("watch", watch_limit),
         ):
-            group = sorted(
-                (
-                    dict(item)
-                    for item in candidates
-                    if str(item.get("side")) == side
-                    and str(item.get("candidate_bucket")) == bucket
-                ),
-                key=_candidate_sort_key,
-            )
-            selected.extend(group[: max(0, int(limit))])
+            for code in code_groups:
+                group = sorted(
+                    (
+                        dict(item)
+                        for item in candidates
+                        if str(item.get("side")) == side
+                        and str(item.get("candidate_bucket")) == bucket
+                        and (allowed_codes is None or str(item.get("bsp_code")) in allowed_codes)
+                        and (code is None or str(item.get("bsp_code")) == code)
+                    ),
+                    key=_candidate_sort_key,
+                )
+                if deduplicate_stocks_per_bsp_code:
+                    unique = {}
+                    for item in group:
+                        unique.setdefault((str(item.get("symbol")), str(item.get("bsp_code"))), item)
+                    group = list(unique.values())
+                selected.extend(group[: max(0, int(limit))])
     selected.sort(key=_candidate_sort_key)
-    rank_by_group: dict[tuple[str, str], int] = {}
+    rank_by_group: dict[tuple[str, ...], int] = {}
     for item in selected:
         group_key = (
             str(item.get("side") or ""),
             str(item.get("candidate_bucket") or ""),
         )
+        if limit_per_bsp_code:
+            group_key += (str(item.get("bsp_code") or ""),)
         rank_by_group[group_key] = rank_by_group.get(group_key, 0) + 1
         item["rank"] = rank_by_group[group_key]
     return selected
@@ -1364,6 +1520,86 @@ def _scan_one_with_retry(
     return last
 
 
+def _l0_screening_summary(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Explain the stock L0 funnel; rejection reasons may overlap."""
+    from collections import Counter
+
+    by_code: dict[str, Any] = {}
+    for code in ("1B", "3B"):
+        events = [event for row in results if row.get("ok") is True
+                  for event in (row.get("l0_signal_bundle") or {}).get("events") or []
+                  if event.get("bsp_code") == code]
+        observations = [dict(event, symbol=row.get("symbol"), name=row.get("name"),
+                             snapshot_evaluated_at=row.get("snapshot_evaluated_at"),
+                             market_as_of=row.get("market_data_time"))
+                        for row in results if row.get("ok") is True
+                        for event in (row.get("l0_watch_bundle") or {}).get("events") or []
+                        if event.get("bsp_code") == code]
+        unconfirmed = [event for row in results if row.get("ok") is True
+                       for event in (row.get("l0_signal_bundle") or {}).get("unconfirmed_events") or []
+                       if event.get("bsp_code") == code]
+        by_code[code] = {
+            "historical_morphology_count": len(events),
+            "eligible_count": sum(event.get("recommendation_status") == "eligible" for event in events),
+            "status_counts": dict(Counter(str(event.get("recommendation_status") or "unknown") for event in events)),
+            "exclusion_reason_counts": dict(Counter(reason for event in events
+                for reason in (event.get("freshness") or {}).get("reasons") or [])),
+            "forming_observation_count": len(observations),
+            "aged_out_at_completion_evidence_count": sum(
+                (event.get("freshness") or {}).get("aged_out_at_completion_evidence") is True for event in events),
+            "forming_observation_supported": code == "1B",
+            "forming_observations": observations,
+            "unconfirmed_event_count": len(unconfirmed),
+            "preconfirmation_reason_counts": dict(Counter(
+                reason for event in unconfirmed
+                for reason in (event.get("stock_screening") or {}).get("reasons") or [])),
+        }
+        stages: Counter[str] = Counter()
+        for row in results:
+            if row.get("ok") is True:
+                stages.update(((row.get("l0_signal_bundle") or {}).get("funnel_counts") or {}).get(code) or {})
+        by_code[code]["stage_counts"] = dict(stages)
+        by_code[code]["event_confirmation_verified_count"] = sum(
+            (event.get("stock_v40_event_evidence") or {}).get("verified") is True
+            for event in events)
+        if code == "1B":
+            by_code[code]["internal_divergence_status_counts"] = dict(Counter(
+                str((event.get("internal_divergence")
+                     or (event.get("stock_screening") or {}).get("internal_divergence") or {}).get("status")
+                    or "INSUFFICIENT_EVIDENCE") for event in [*events, *unconfirmed]))
+    return {"schema_version": "a_share_l0_screening_summary_v2", "by_code": by_code,
+            "rejection_reasons_overlap": True,
+            "observation_completion_required": False,
+            "event_confirmation_required": True,
+            "discovery_time_policy": "persisted_actual_processed_prefix_observation_no_historical_backfill",
+            "confirmation_expiry_clock": "closed_5M_trading_bars"}
+
+
+def _l0_end_observation_summary(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    events, ended, predictions, segment_ends, internal, ended_internal = [], [], [], [], [], []
+    for row in results:
+        if row.get("ok") is not True:
+            continue
+        observations = (row.get("l0_watch_bundle") or {}).get("end_observations") or {}
+        for key, target in (("events", events), ("ended_events", ended),
+                            ("divergence_predictions", predictions), ("segment_end_evidence", segment_ends),
+                            ("prediction_candidates", internal), ("ended_predictions", ended_internal)):
+            target.extend(dict(event, symbol=row.get("symbol"), name=row.get("name"))
+                          for event in observations.get(key) or [])
+    return {"events": events, "ended_events": ended,
+            "prediction_candidates": internal, "ended_predictions": ended_internal,
+            "internal_prediction_count": len(internal),
+            "internal_prediction_kind_counts": {kind: sum(e.get("prediction_kind") == kind for e in internal)
+                                                for kind in ("TREND_DIVERGENCE", "CONSOLIDATION_DIVERGENCE",
+                                                             "CURRENT_TERMINAL_INTERCENTER_MACD_AREA_DIVERGENCE")},
+            "divergence_predictions": predictions, "segment_end_evidence": segment_ends,
+            "structure_prediction_count": len(predictions),
+            "current_native_end_confirmed_count": sum(e.get("confirmed") is True for e in segment_ends),
+            "stage_counts": {stage: sum(e.get("stage") == stage for e in events)
+                             for stage in ("END_CANDIDATE", "BOTTOM_FRACTAL", "BREAKOUT", "RETEST_HOLDS")},
+            "active_count": len(events), "ended_count": len(ended), "formal_bsp": False}
+
+
 def run_daily_scan(
     *,
     stocks: Sequence[Any],
@@ -1373,15 +1609,10 @@ def run_daily_scan(
 ) -> dict[str, Any]:
     started_at = datetime.now()
     max_workers = max(1, _as_int(config.get("max_workers"), 4))
-    configured_attempts = _configured_attempts(config)
     executor_mode = str(config.get("executor") or "process").strip().lower()
     results: list[dict[str, Any]] = []
 
     callback = progress_callback or (config.get("progress_callback") if callable(config.get("progress_callback")) else None)
-    # A callback is process-local by design; force a thread/serial executor so
-    # progress events are not lost to pickle boundaries.
-    if callback is not None and executor_mode == "process":
-        executor_mode = "thread"
     if max_workers == 1:
         results = [
             _scan_one_with_retry(stock=stock, config=config, fetcher=fetcher, progress_callback=callback)
@@ -1391,21 +1622,30 @@ def run_daily_scan(
     else:
         executor_cls = (
             ProcessPoolExecutor
-            if executor_mode == "process" and fetcher is None and callback is None and configured_attempts <= 1
+            if executor_mode == "process" and fetcher is None and (
+                str(config.get("executor") or "").strip().lower() == "process"
+                or (callback is None and _configured_attempts(config) <= 1))
             else ThreadPoolExecutor
         )
         actual_executor = (
             "process" if executor_cls is ProcessPoolExecutor else "thread"
         )
         with executor_cls(max_workers=max_workers) as executor:
+            # Retry stays inside the worker.  A local callback is never
+            # pickled; the parent reports terminal results and their full
+            # attempt history, preserving the same coverage accounting.
+            process_mode = executor_cls is ProcessPoolExecutor
+            worker_config = dict(config)
+            if process_mode:
+                worker_config.pop("progress_callback", None)
             future_symbols: dict[Any, str] = {}
             futures = [
                 executor.submit(
                     _scan_one_with_retry,
                     stock=stock,
-                    config=dict(config),
+                    config=dict(worker_config),
                     fetcher=fetcher,
-                    progress_callback=callback,
+                    progress_callback=None if process_mode else callback,
                 )
                 for stock in stocks
             ]
@@ -1414,9 +1654,15 @@ def run_daily_scan(
                 future_symbols[future] = symbol
             for future in as_completed(futures):
                 try:
-                    results.append(dict(future.result()))
+                    result = dict(future.result())
+                    results.append(result)
                 except Exception as exc:
-                    results.append({"symbol": future_symbols.get(future, ""), "ok": False, "reason": f"worker_unknown: {type(exc).__name__}", "failure_code": "unknown", "failure_class": "unknown", "candidates": []})
+                    result = {"symbol": future_symbols.get(future, ""), "ok": False, "reason": f"worker_unknown: {type(exc).__name__}", "failure_code": "unknown", "failure_class": "unknown", "candidates": []}
+                    results.append(result)
+                if process_mode:
+                    _progress(callback, {"event": "scan_finished", "symbol": future_symbols.get(future, ""),
+                        "attempt": result.get("scan_attempts", 1), "ok": result.get("ok") is True,
+                        "failure_class": result.get("failure_class"), "result": result})
 
     results.sort(key=lambda item: str(item.get("symbol") or ""))
     all_candidates = [
@@ -1425,16 +1671,52 @@ def run_daily_scan(
         for candidate in (result.get("candidates") or [])
         if isinstance(candidate, Mapping)
     ]
+    sell_signals = [dict(candidate) for candidate in all_candidates
+                    if candidate.get("side") == "sell"
+                    and candidate.get("candidate_bucket") == "confirmed"
+                    and (candidate.get("signal_confirmed") is True or candidate.get("bsp_code") == "3S")]
+    sell_signals.sort(key=lambda item: (str(item.get("confirmation_time") or ""), str(item.get("symbol") or "")), reverse=True)
+    for rank, candidate in enumerate(sell_signals, 1): candidate["rank"] = rank
+    formal_signals = [
+        dict(candidate)
+        for candidate in all_candidates
+        if candidate.get("candidate_bucket") == "confirmed"
+        and candidate.get("signal_kind") == "divergence_fractal"
+        and candidate.get("signal_confirmed") is True
+        and candidate.get("bsp_code") in SUPPORTED_BSP_CODES
+    ]
+    formal_signals.sort(
+        key=lambda item: (
+            str(item.get("signal_time") or item.get("confirmation_time") or ""),
+            str(item.get("bsp_code") or ""),
+            str(item.get("symbol") or ""),
+        ),
+        reverse=True,
+    )
+    for rank, candidate in enumerate(formal_signals, 1):
+        candidate["rank"] = rank
     include_sides = config.get("include_sides") or ["buy", "sell"]
     if isinstance(include_sides, str):
         include_sides = [
             item.strip() for item in include_sides.split(",") if item.strip()
         ]
+    include_codes = config.get("include_bsp_codes")
+    if include_codes is not None:
+        if isinstance(include_codes, str):
+            include_codes = [value.strip() for value in include_codes.split(",") if value.strip()]
+        if not isinstance(include_codes, (list, tuple)) or not include_codes:
+            raise ValueError("include_bsp_codes must be a nonempty list of supported codes")
+        include_codes = list(dict.fromkeys(str(code).upper() for code in include_codes))
+        if any(code not in SUPPORTED_BSP_CODES for code in include_codes):
+            raise ValueError("include_bsp_codes contains unsupported BSP codes")
     selected = _select_candidates(
         all_candidates,
         confirmed_limit=max(0, _as_int(config.get("top_n"), 20)),
         watch_limit=max(0, _as_int(config.get("watch_n"), 80)),
         include_sides=list(include_sides),
+        include_bsp_codes=include_codes,
+        limit_per_bsp_code=bool(config.get("limit_per_bsp_code", False)),
+        deduplicate_stocks_per_bsp_code=bool(config.get("deduplicate_stocks_per_bsp_code", False)),
     )
     success_count = sum(1 for item in results if item.get("ok") is True)
     failure_count = len(results) - success_count
@@ -1547,6 +1829,9 @@ def run_daily_scan(
             ),
         },
         "candidate_count": len(all_candidates),
+        "recommendation_level": str(config.get("recommendation_level", "L0")).upper(),
+        "include_bsp_codes": include_codes,
+        "limit_per_bsp_code": bool(config.get("limit_per_bsp_code", False)),
         "selected_count": len(selected),
         "analysis_lane_counts": {
             "historical_morphology": sum(
@@ -1582,7 +1867,11 @@ def run_daily_scan(
         },
         "executor": actual_executor,
         "coverage": dict(DEFAULT_COVERAGE),
+        "l0_screening_summary": _l0_screening_summary(results),
+        "l0_end_observation_summary": _l0_end_observation_summary(results),
         "candidates": selected,
+        "formal_signals": formal_signals,
+        "sell_signals": sell_signals,
         "results": results,
     }
 

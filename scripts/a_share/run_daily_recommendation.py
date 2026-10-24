@@ -8,7 +8,7 @@ _SCRIPTS_DIR = _PathForBootstrap(__file__).resolve().parents[1]
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-"""Repo-level A-share daily scanner using the current official V8 rules.
+"""Repo-level A-share daily scanner using current rules and L0 recommendations.
 
 The legacy A-share module remains the data adapter for universe/TDX/cache only.
 Structure and BSP analysis are owned by ``a_share_scanner``:
@@ -58,6 +58,12 @@ from a_share_scanner.historical_ledger import (  # noqa: E402
     validate_ledger_proposal,
 )
 from a_share_scanner.production_runtime import now_shanghai, sha256_file  # noqa: E402
+from a_share_scanner.run_revision import (  # noqa: E402
+    load_run_revision_evidence,
+    validate_current_run_revision,
+    validate_scan_result_revisions,
+    worker_revision_expectation,
+)
 from chan_recursive_engine.a_share.universe import (  # noqa: E402
     dump_universe_csv,
     fetch_tdx_sh_sz_universe,
@@ -169,8 +175,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--run-id", default="", help="unique supervisor run identifier")
     parser.add_argument("--runtime-dir", type=Path, default=None, help="per-run runtime directory")
     parser.add_argument("--progress-path", type=Path, default=None, help="atomic JSON progress heartbeat path")
+    parser.add_argument("--l0-end-state-generation", type=Path, default=None,
+                        help="read-only previous successful L0 end observation generation")
     parser.add_argument("--cache-root", type=Path, default=None, help="override the kline cache root")
     parser.add_argument("--rust-bin", type=Path, default=None, help="override the Rust binary path")
+    parser.add_argument(
+        "--run-revision-evidence",
+        type=Path,
+        default=None,
+        help="immutable V40 source/config revision captured by the local daily wrapper",
+    )
     parser.add_argument("--base-level", default=None)
     parser.add_argument("--expected-stock-count", type=int, default=None)
     parser.add_argument(
@@ -241,6 +255,7 @@ def resolve_daily_config(
     resolved: dict[str, Any] = {
         "market": "cn_sh_sz",
         "base_level": "5M",
+        "recommendation_level": "L0",
         "lookback_days": 183,
         "data_source": "tdx",
         "cache_root": str(
@@ -497,6 +512,8 @@ def _merge_historical_candidates(
     proposal: Mapping[str, Any] | None,
     trade_date: str | None = None,
 ) -> list[dict[str, Any]]:
+    if str(result.get("recommendation_level") or "").upper() == "L0":
+        return [dict(row) for row in result.get("candidates") or [] if row.get("target_level") == "L0"]
     """Merge immutable baseline + current proposal without rewriting history."""
 
     effective_trade_date = str(
@@ -625,6 +642,8 @@ def _format_candidate_line(
         f"[first_observed_trade_date={html.escape(str(candidate.get('first_observed_trade_date') or ''))}]"
         f"[historical_claim_revision={html.escape(str(candidate.get('historical_claim_revision') or ''))}]"
         f"｜时间：{event_time}｜事件价：{event_price}｜失效价：{invalid_price}"
+        f"｜层级：{html.escape(str(candidate.get('target_level') or ''))}"
+        f"｜结构确认：{html.escape(str(candidate.get('confirmation_time') or '未记录'))}"
     )
 
 
@@ -849,6 +868,18 @@ def main(argv: list[str] | None = None) -> int:
             config_path=args.config,
             output_dir=args.output_dir,
         )
+        run_revision_evidence: dict[str, Any] | None = None
+        if args.run_revision_evidence is not None:
+            run_revision_evidence = load_run_revision_evidence(
+                args.run_revision_evidence
+            )
+            validate_current_run_revision(
+                run_revision_evidence,
+                config_path=args.config,
+            )
+            config["run_revision_expectation"] = worker_revision_expectation(
+                run_revision_evidence
+            )
         if args.cache_root is not None:
             config["cache_root"] = str(args.cache_root.resolve())
         if args.rust_bin is not None:
@@ -868,6 +899,8 @@ def main(argv: list[str] | None = None) -> int:
         config["end_date"] = trade_date
         config["run_id"] = str(args.run_id or "")
         config["runtime_dir"] = str(runtime_dir) if runtime_dir is not None else ""
+        if args.l0_end_state_generation is not None:
+            config["l0_end_state_generation"] = str(args.l0_end_state_generation.resolve())
         if args.historical_ledger_bootstrap:
             config["historical_ledger_bootstrap"] = True
         if (
@@ -953,6 +986,21 @@ def main(argv: list[str] | None = None) -> int:
             progress_callback=_progress if progress_path is not None else None,
         )
         scan_result = result
+        if run_revision_evidence is not None:
+            worker_revision_validation = validate_scan_result_revisions(
+                result,
+                run_revision_evidence,
+            )
+            validate_current_run_revision(
+                run_revision_evidence,
+                config_path=args.config,
+            )
+            result = dict(result)
+            result["run_revision"] = {
+                **run_revision_evidence,
+                "worker_validation": worker_revision_validation,
+            }
+            scan_result = result
         _reject_unverified_current_second_class(result)
         run_summary = {
             key: value
@@ -1080,6 +1128,9 @@ def main(argv: list[str] | None = None) -> int:
             meta={
                 "config_path": str(Path(args.config).resolve()),
                 "universe_path": str(args.universe_csv.resolve()),
+                "universe_sha256": sha256_file(args.universe_csv),
+                "universe_stock_count": len(stocks),
+                "universe_refreshed_this_run": bool(args.refresh_universe),
                 "base_level": str(config.get("base_level") or "5M"),
                 "rust_bin": str(rust_bin.resolve()),
                 "analysis_source": (
@@ -1179,6 +1230,8 @@ def main(argv: list[str] | None = None) -> int:
             "files": manifest_files,
             "telegram": {"sent": False, "reason": "no_send"},
         }
+        if run_revision_evidence is not None:
+            manifest["run_revision"] = dict(result.get("run_revision") or {})
         if validation_scope is not None:
             manifest["validation_scope"] = dict(validation_scope)
         if ledger_payload is not None:

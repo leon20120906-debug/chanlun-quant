@@ -1,6 +1,6 @@
 // 线段结构定义：集中承载正式字段，不混入构造和校验流程。
 use super::{AnalysisContext, Direction, Element, ElementProvider, KLineUnit, PhantomData, Result, SegReason};
-use crate::common::ErrCode;
+use crate::common::{ErrCode, FxType};
 use serde::{Deserialize, Serialize};
 
 /// 线段端点事实：保存构段时端点元素给出的稳定端点信息。
@@ -66,6 +66,49 @@ impl CSegEndpoint {
     }
 }
 
+/// 单个特征序列元素在正式判定当下的不可变快照。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeatureSequenceElementEvidence {
+    pub start_index: usize,
+    pub end_index: usize,
+    pub time_begin: usize,
+    pub time_end: usize,
+    pub high: f64,
+    pub low: f64,
+    pub fx: FxType,
+    pub gap: bool,
+}
+
+/// 一次实际特征序列求值的快照。反向 case2 递归证据以有序列表保存，
+/// 避免在持久化数据里递归嵌套整个处理器状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeatureSequenceNodeEvidence {
+    pub direction: Direction,
+    pub elements: [Option<FeatureSequenceElementEvidence>; 3],
+    pub stroke_indices: Vec<usize>,
+    pub last_evidence_stroke_idx: Option<usize>,
+    pub can_be_end: Option<bool>,
+    pub all_strokes_sure: bool,
+    pub third_stroke_idx: Option<usize>,
+    pub third_stroke_sure: bool,
+    pub actual_break_satisfied: bool,
+}
+
+/// 线段创建时实际使用的主特征序列及 case2 反向见证。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegmentFeatureSequenceEvidence {
+    pub direction: Direction,
+    pub elements: [Option<FeatureSequenceElementEvidence>; 3],
+    pub stroke_indices: Vec<usize>,
+    pub last_evidence_stroke_idx: Option<usize>,
+    pub can_be_end: Option<bool>,
+    pub all_strokes_sure: bool,
+    pub third_stroke_idx: Option<usize>,
+    pub third_stroke_sure: bool,
+    pub actual_break_satisfied: bool,
+    pub reversal_evidence: Vec<FeatureSequenceNodeEvidence>,
+}
+
 /// 线段数据结构：由元素 T（笔）计算得到的线段。
 /// 对应 `pychan/Seg/Seg.py` 的 `CSeg(Generic[LINE_TYPE])`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +147,9 @@ pub struct CSeg<T: Element + ElementProvider> {
     pub last_eigen_third_element_idx: Option<usize>,
     /// 生成线段时第三元素尾部是否确认（对齐 Python 引用语义）。
     pub last_eigen_third_was_sure: bool,
+    /// 生成线段时实际参与 `can_be_end` 的特征序列证据；旧状态缺失时保守为 None。
+    #[serde(default)]
+    pub feature_sequence_evidence: Option<SegmentFeatureSequenceEvidence>,
     /// 泛型占位，保持 `T` 的类型语义。
     #[serde(skip)]
     pub(super) _phantom: PhantomData<T>,

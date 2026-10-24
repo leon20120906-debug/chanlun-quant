@@ -3,6 +3,7 @@ use crate::AnalysisContext;
 use crate::Element;
 use crate::ElementProvider;
 use crate::common::{Direction, FxType, Result};
+use crate::domain::{FeatureSequenceElementEvidence, FeatureSequenceNodeEvidence};
 use crate::pipeline::KLineDirection;
 use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
@@ -28,6 +29,9 @@ pub struct CEigenFX<T: Element + ElementProvider> {
     pub last_evidence_bi: Option<usize>,
     /// 分型级别
     pub lv: usize,
+    /// 最近一次 case2 实际递归/反向求值留下的扁平有序证据路径。
+    #[serde(default)]
+    pub last_reversal_evidence: Vec<FeatureSequenceNodeEvidence>,
     /// 元素类型标记，不存储实际数据
     #[serde(skip)]
     pub _marker: PhantomData<T>,
@@ -49,6 +53,7 @@ impl<T: Element + ElementProvider> CEigenFX<T> {
             },
             last_evidence_bi: None,
             lv: lv.unwrap_or(0), // 默认对应SEG_TYPE.BI
+            last_reversal_evidence: Vec::new(),
             _marker: PhantomData,
         }
     }
@@ -59,6 +64,7 @@ impl<T: Element + ElementProvider> CEigenFX<T> {
         self.lst.clear();
         // Rust需要显式重置，Python的None赋值是隐式的
         self.last_evidence_bi = None;
+        self.last_reversal_evidence.clear();
     }
 
     /// 重置特征序列处理器，对应Python的reset方法
@@ -377,6 +383,65 @@ impl<T: Element + ElementProvider> CEigenFX<T> {
         }
     }
 
+    /// 将算法当前实际持有的特征序列复制为无泛型证据，不重新运行任何判定。
+    pub fn evidence_snapshot(
+        &self,
+        ctx: &AnalysisContext,
+        can_be_end: Option<bool>,
+    ) -> FeatureSequenceNodeEvidence {
+        let elements = std::array::from_fn(|idx| {
+            self.ele[idx]
+                .as_ref()
+                .map(|element| FeatureSequenceElementEvidence {
+                    start_index: element.start_index,
+                    end_index: element.end_index,
+                    time_begin: element.time_begin,
+                    time_end: element.time_end,
+                    high: element.high,
+                    low: element.low,
+                    fx: element.fx,
+                    gap: element.gap,
+                })
+        });
+        let all_strokes_sure = self.last_evidence_bi.is_some()
+            && self
+                .lst
+                .iter()
+                .all(|idx| T::get_element_list(ctx).get(*idx).is_some_and(|bi| bi.is_sure()))
+            && self.last_evidence_bi.is_some_and(|idx| {
+                T::get_element_list(ctx)
+                    .get(idx)
+                    .is_some_and(|bi| bi.is_sure())
+            });
+        let third_stroke_idx = self.ele[2].as_ref().map(|element| element.end_index);
+        let third_stroke_sure = third_stroke_idx.is_some_and(|idx| {
+            T::get_element_list(ctx)
+                .get(idx)
+                .is_some_and(|bi| bi.is_sure())
+        });
+        let expected_fx = if self.is_up() {
+            FxType::Top
+        } else {
+            FxType::Bottom
+        };
+        let actual_break_satisfied = self.ele.iter().all(Option::is_some)
+            && self.ele[1]
+                .as_ref()
+                .is_some_and(|element| element.fx == expected_fx);
+
+        FeatureSequenceNodeEvidence {
+            direction: self.dir,
+            elements,
+            stroke_indices: self.lst.clone(),
+            last_evidence_stroke_idx: self.last_evidence_bi,
+            can_be_end,
+            all_strokes_sure,
+            third_stroke_idx,
+            third_stroke_sure,
+            actual_break_satisfied,
+        }
+    }
+
     /// 获取峰值笔索引，对应Python的GetPeakBiIdx方法
     pub fn get_peak_bi_idx(&self, ctx: &AnalysisContext) -> Result<usize> {
         assert!(self.ele[1].is_some());
@@ -393,6 +458,8 @@ impl<T: Element + ElementProvider> CEigenFX<T> {
     /// 检查是否可以形成分型的结束，对应Python的can_be_end方法
     pub fn can_be_end(&mut self, ctx: &AnalysisContext) -> Result<Option<bool>> {
         assert!(self.ele[1].is_some());
+        // 证据只描述本次实际求值，不能把前一次 case2 见证带入当前快照。
+        self.last_reversal_evidence.clear();
 
         if self.ele[1].as_ref().unwrap().gap {
             assert!(self.ele[0].is_some());
@@ -464,6 +531,10 @@ impl<T: Element + ElementProvider> CEigenFX<T> {
 
                     // 对应Python: if _test in [True, None]:
                     if test_result == Some(true) || test_result.is_none() {
+                        let node = egien_fx.evidence_snapshot(ctx, test_result);
+                        self.last_reversal_evidence.push(node);
+                        self.last_reversal_evidence
+                            .extend(egien_fx.last_reversal_evidence.clone());
                         // 对应Python: self.last_evidence_bi = bi
                         self.last_evidence_bi = Some(element.idx() as usize);
                         // 对应Python: return _test
@@ -487,6 +558,12 @@ impl<T: Element + ElementProvider> CEigenFX<T> {
         }
 
         // 对应Python: return None
+        if !egien_fx.lst.is_empty() {
+            let node = egien_fx.evidence_snapshot(ctx, None);
+            self.last_reversal_evidence.push(node);
+            self.last_reversal_evidence
+                .extend(egien_fx.last_reversal_evidence.clone());
+        }
         Ok(None)
     }
 }

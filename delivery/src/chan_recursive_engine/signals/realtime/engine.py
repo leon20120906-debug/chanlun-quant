@@ -79,6 +79,7 @@ class RealTimeMonitor:
         self._feed = RealTimeDataFeed(symbols=cfg.symbols)
         self._seen_ids: set[str] = set()  # dedup within window
         self._seen_at: dict[str, float] = {}  # id → timestamp
+        self.analysis_status: dict[str, dict[str, Any]] = {}
 
         # notification channels (all optional)
         self._console = ConsolePusher()
@@ -149,8 +150,11 @@ class RealTimeMonitor:
     def _run_signal_engine(
         self, symbol: str, klines: list[dict[str, Any]]
     ) -> list[RealtimeSignal]:
-        """Compute level0 via Rust engine, then run the existing signal pipeline."""
+        """Build validated official layers before running the three-level signal chain."""
         from chan_recursive_engine.api import compute_level0_from_klines
+        from chan_recursive_engine.production_api import (
+            build_official_sidepath_snapshot, validate_l0_to_l4_sidepath_bundle,
+        )
 
         level0 = compute_level0_from_klines(
             symbol=symbol,
@@ -161,18 +165,33 @@ class RealTimeMonitor:
         )
 
         payload = level0.data.to_dict()
-        layers: dict[str, list[dict[str, Any]]] = {
-            "L0": list(payload.get("segments") or []),
-        }
+        bundle = build_official_sidepath_snapshot(
+            list(payload.get("segments") or []), symbol=symbol, base_level=self._cfg.base_level,
+        )
+        validation = validate_l0_to_l4_sidepath_bundle(bundle)
+        if not validation.get("passed"):
+            self.analysis_status[symbol] = {"status": "invalid_structure", "validation": validation}
+            raise ValueError("realtime_official_structure_contract_failed")
+        layers = {level: list(bundle["levels"].get(level, {}).get("segments") or [])
+                  for level in ("L0", "L1", "L2")}
+        missing = [level for level in ("L1", "L2") if not layers[level]]
+        if missing:
+            self.analysis_status[symbol] = {"status": "insufficient_structure", "missing_levels": missing}
+            _log.info("%s: waiting for official structure in %s", symbol, ", ".join(missing))
+            return []
 
         result = run_realtime_signal_engine(
             symbol=symbol,
             base_level=self._cfg.base_level,
             layers=layers,
+            zs_by_level={level: list(bundle["centers_by_level"].get(level) or []) for level in layers},
             klines=klines,
             config=self._cfg.signal_rule_config,
         )
 
+        self.analysis_status[symbol] = {"status": "analyzed",
+                                        "context_counts": result.get("context_counts", {}),
+                                        "decision_chain": result.get("decision_chain", {})}
         raw_signals = list(result.get("signals") or [])
         return [
             RealtimeSignal.from_mapping(s, fallback_idx=idx).normalized(idx=idx)

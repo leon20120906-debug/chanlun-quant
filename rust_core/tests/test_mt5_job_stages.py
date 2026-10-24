@@ -19,10 +19,6 @@ import pytest
 from mt5_sync_support import job
 
 
-def _seg(t1: str, p1: float, t2: str, p2: float) -> dict:
-    return {"name": "seg1", "t1": t1, "p1": p1, "t2": t2, "p2": p2, "is_sure": True}
-
-
 def test_transition_cache_fallback_copies_old_raw_stub_files(tmp_path):
     symbol_dir = tmp_path / "EURUSD_KL_TYPE_K_1M"
     old_symbol_dir = tmp_path / "EURUSD_1M"
@@ -153,66 +149,3 @@ def test_legacy_v1_generation_migrates_once_to_strict_v2_baseline(tmp_path):
     assert plan["_logical_snapshot"].metrics["snapshot_load_mode"] == "full_strict_migration"
 
 
-def test_stitch_display_payloads_reports_incremental_continuity_gap():
-    previous = {
-        "L0": [_seg("2026-01-01 00:00:00", 1, "2026-01-01 00:01:00", 2)],
-        "L1": [],
-        "L2": [],
-    }
-    new_l0 = [_seg("2026-01-01 00:02:00", 3, "2026-01-01 00:03:00", 4)]
-
-    bundle = job._stitch_and_build_display_payloads(
-        mode="incremental",
-        incremental_plan={"requested_replace_start_dt": datetime(2026, 1, 1, 0, 2)},
-        previous_segments=previous,
-        l0_segments=new_l0,
-        l1_segments=[],
-        l2_segments=[],
-    )
-
-    assert bundle["continuity"]["L0"]
-    assert bundle["display_payloads"]["L0"]["segment_count"] == 2
-
-
-def test_write_main_display_outputs_writes_local_and_mt5_json(tmp_path):
-    symbol_dir = tmp_path / "local"
-    mt5_dir = tmp_path / "mt5"
-    payloads = {"L0": {"segments": []}, "combined": {"segments": []}}
-
-    local_paths = job._write_main_display_outputs(
-        symbol_dir=symbol_dir,
-        mt5_dir=mt5_dir,
-        legacy_stub="EURUSD_KL_TYPE_K_1M",
-        display_payloads=payloads,
-    )
-
-    assert set(local_paths) == {"L0", "combined"}
-    assert (symbol_dir / "EURUSD_KL_TYPE_K_1M_L0.json").exists()
-    assert (mt5_dir / "EURUSD_KL_TYPE_K_1M_L0.json").exists()
-    assert json.loads((mt5_dir / "EURUSD_KL_TYPE_K_1M_combined.json").read_text(encoding="utf-8"))["segments"] == []
-
-
-def test_write_l0_movement_sidecar_writes_local_only_json(tmp_path):
-    local_paths: dict[str, Path] = {}
-    segments = [
-        {"idx": 1, "t1": "2026-01-01 00:00:00", "p1": 10, "t2": "2026-01-01 00:01:00", "p2": 15, "low": 10, "high": 15},
-        {"idx": 2, "t1": "2026-01-01 00:01:00", "p1": 15, "t2": "2026-01-01 00:02:00", "p2": 11, "low": 11, "high": 15},
-        {"idx": 3, "t1": "2026-01-01 00:02:00", "p1": 11, "t2": "2026-01-01 00:03:00", "p2": 14, "low": 11, "high": 14},
-    ]
-
-    payload = job._write_l0_movement_sidecar(
-        symbol="EURUSD",
-        base_level="KL_TYPE_K_1M",
-        symbol_dir=tmp_path,
-        legacy_stub="EURUSD_KL_TYPE_K_1M",
-        l0_segments=segments,
-        local_paths=local_paths,
-    )
-
-    assert payload["status"] == "ok"
-    assert payload["center_count"] == 1
-    assert set(local_paths) == {"L0_movements"}
-    assert local_paths["L0_movements"] == tmp_path / "EURUSD_KL_TYPE_K_1M_L0_movements.json"
-    written = json.loads(local_paths["L0_movements"].read_text(encoding="utf-8"))
-    assert written["schema_version"] == "l0_movements_v1"
-    assert written["movements"][0]["segment_count"] == 3

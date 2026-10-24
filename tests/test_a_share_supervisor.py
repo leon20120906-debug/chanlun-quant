@@ -27,6 +27,7 @@ from a_share_scanner.historical_ledger import (  # noqa: E402
 from a_share_scanner.report import _build_html  # noqa: E402
 from a_share_scanner.report import write_daily_reports  # noqa: E402
 from a_share_scanner.production_runtime import RunManifestStore  # noqa: E402
+from a_share_scanner.run_revision import load_run_revision_evidence  # noqa: E402
 from a_share_scanner.telegram_delivery import (
     DeliveryState,
     TelegramDelivery,
@@ -41,6 +42,69 @@ from chan_bsp.events import BSP_RULES_REVISION, bsp_event_revision  # noqa: E402
 TEST_CHAT_ID = "test-chat"
 TEST_CHAT_HASH = hashlib.sha256(TEST_CHAT_ID.encode("utf-8")).hexdigest()
 TEST_HMAC_KEY = derive_receipt_hmac_key("test-token")
+
+
+def _write_isolated_production_overlay(
+    tmp_path: Path,
+    *,
+    telegram_enabled: bool = True,
+) -> Path:
+    isolated = tmp_path / "production"
+    payload = {
+        "schema_version": "a_share_production_config_v1",
+        "timezone": "Asia/Shanghai",
+        "calendar_path": str(isolated / "calendar.json"),
+        "cache_root": str(isolated / "cache"),
+        "cache_base_level": "5M",
+        "expected_cache_inventory": str(isolated / "cache" / "inventory.json"),
+        "expected_stock_count": 5018,
+        "test_mode": False,
+        "universe_path": str(isolated / "universe.csv"),
+        "rust_bin": str(isolated / "seg_runner.exe"),
+        "state_root": str(isolated / "state"),
+        "runtime_root": str(isolated / "runtime"),
+        "output_root": str(isolated / "output"),
+        "telegram": {
+            "enabled": telegram_enabled,
+            "config_path": str(isolated / "telegram.json"),
+            "delivery_state": str(isolated / "state" / "telegram_delivery.json"),
+        },
+        "historical_ledger": {
+            "enabled": False,
+            "path": str(isolated / "state" / "historical_ledger.sqlite"),
+        },
+        "child_entrypoint": str(supervisor.DEFAULT_CHILD),
+        "timeout_seconds": 14400,
+        "no_auto_trading": True,
+        "causal_observer": {
+            "enabled": False,
+            "status": "disabled_until_verified_online_prefix_ledger",
+        },
+    }
+    path = isolated / "production.local.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def _child_run_revision(argv: list[object]) -> dict[str, object]:
+    evidence_path = Path(
+        str(argv[argv.index("--run-revision-evidence") + 1])
+    )
+    evidence = load_run_revision_evidence(evidence_path)
+    return {
+        **evidence,
+        "worker_validation": {
+            "schema_version": "a_share_worker_revision_validation_v1",
+            "passed": True,
+            "checked_successful_workers": 1,
+            "mismatch_count": 0,
+            "rule_version": evidence["rule_version"],
+            "algorithm_revision": evidence["algorithm_revision"],
+            "l0_signal_revision": evidence["l0_signal_revision"],
+            "run_revision_id": evidence["run_revision_id"],
+        },
+    }
 
 
 def _telegram_ack(text: str, message_id: int = 1) -> dict[str, object]:
@@ -187,36 +251,69 @@ def test_scoped_startup_skips_pending_latest_success_promotion(
     assert not (runtime_root / "latest_success.json").exists()
 
 
-def test_non_scoped_production_local_rejects_small_pool() -> None:
-    local_path = ROOT / "rust_core/config/a_share_production.local.json"
+def test_non_scoped_production_local_rejects_small_pool(tmp_path: Path) -> None:
+    local_path = _write_isolated_production_overlay(tmp_path)
     args = _parse_args(
-        ["--production-local", str(local_path), "--limit", "100"]
+        [
+            "--config", str(tmp_path / "scanner.json"),
+            "--production-local", str(local_path),
+            "--limit", "1",
+        ]
     )
     with pytest.raises(RuntimeError, match="scoped-delivery-validation"):
         supervisor._apply_local_overlay(args)
 
 
-def test_scoped_overlay_keeps_full_preflight_count_and_disables_ledger() -> None:
-    local_path = ROOT / "rust_core/config/a_share_production.local.json"
+def test_scoped_no_send_keeps_full_preflight_count_and_disables_ledger(
+    tmp_path: Path,
+) -> None:
+    local_path = _write_isolated_production_overlay(tmp_path)
     args = _parse_args(
         [
+            "--config", str(tmp_path / "scanner.json"),
             "--production-local", str(local_path),
             "--scoped-delivery-validation",
-            "--limit", "100",
+            "--no-send",
+            "--limit", "1",
             "--offset", "0",
         ]
     )
     supervisor._apply_local_overlay(args)
     assert args.expected_stock_count == 5018
-    assert args.scan_expected_stock_count == 100
+    assert args.scan_expected_stock_count == 1
     assert args.historical_ledger_enabled is False
-    assert args.validation_scope["limit"] == 100
+    assert args.telegram_enabled is True
+    assert args.no_send is True
+    assert args.validation_scope["limit"] == 1
+    assert args.validation_scope["scan_expected_stock_count"] == 1
     assert args.validation_scope["production_expected_stock_count"] == 5018
 
+    disabled_path = _write_isolated_production_overlay(
+        tmp_path / "telegram-disabled",
+        telegram_enabled=False,
+    )
+    disabled_args = _parse_args(
+        [
+            "--config", str(tmp_path / "scanner.json"),
+            "--production-local", str(disabled_path),
+            "--scoped-delivery-validation",
+            "--no-send",
+            "--limit", "1",
+        ]
+    )
+    with pytest.raises(RuntimeError, match="telegram.enabled=true"):
+        supervisor._apply_local_overlay(disabled_args)
 
+
+@pytest.mark.parametrize(
+    "emit_heartbeat",
+    [False, True],
+    ids=["started-only", "heartbeat"],
+)
 def test_scoped_success_uses_supervisor_delivery_without_latest_success(
     tmp_path: Path,
     monkeypatch,
+    emit_heartbeat: bool,
 ) -> None:
     date_root = tmp_path / "runtime" / "2026-07-31"
     output_root = tmp_path / "output"
@@ -256,6 +353,7 @@ def test_scoped_success_uses_supervisor_delivery_without_latest_success(
                         "causal_online_outbox_count": 0,
                     },
                     "validation_scope": dict(validation_scope),
+                    "run_revision": _child_run_revision(argv),
                     "files": {},
                 },
                 ensure_ascii=False,
@@ -263,6 +361,8 @@ def test_scoped_success_uses_supervisor_delivery_without_latest_success(
             encoding="utf-8",
         )
         kwargs["on_started"](os.getpid())
+        if emit_heartbeat:
+            kwargs["heartbeat"]()
         return 0, False
 
     def fake_delivery(**kwargs):
@@ -353,6 +453,7 @@ def test_scoped_success_uses_supervisor_delivery_without_latest_success(
         )
     )
     assert manifest["status"] == "SUCCEEDED"
+    assert manifest["worker_revision_validation"]["passed"] is True
     assert manifest["validation_scope"]["limit"] == 100
     assert manifest["delivery"]["sent"] is True
 
@@ -632,6 +733,7 @@ def test_supervisor_rejects_current_2b_in_sha_validated_candidate_report(tmp_pat
                     # Deliberately empty: the supervisor must read the
                     # authoritative SHA-validated daily_candidates.json.
                     "candidates": [],
+                    "run_revision": _child_run_revision(argv),
                     "files": {key: str(path) for key, path in reports.items()},
                 }
             ),
@@ -2294,6 +2396,22 @@ def test_empty_html_requires_writer_table_header_and_empty_row() -> None:
     )
     assert supervisor._html_matches_canonical_candidates(rendered, [])
 
+    sell_start = rendered.index("<table>")
+    sell_end = rendered.index("</table>", sell_start) + len("</table>")
+    sell_table = rendered[sell_start:sell_end]
+    assert not supervisor._html_matches_canonical_candidates(sell_table, [])
+    assert not supervisor._html_matches_canonical_candidates(rendered + sell_table, [])
+
+    empty_sell_row = '<tr><td colspan="10">本次没有符合条件的卖点。</td></tr>'
+    forged_sell_row = "<tr><td>伪造卖点</td>" + "<td></td>" * 9 + "</tr>"
+    forged = rendered.replace(
+        empty_sell_row,
+        empty_sell_row + forged_sell_row,
+        1,
+    )
+    assert forged != rendered
+    assert not supervisor._html_matches_canonical_candidates(forged, [])
+
 
 def test_current_lane_under_historical_parent_cannot_be_suppressed() -> None:
     findings = supervisor._contains_disabled_causal_claim(
@@ -2304,3 +2422,181 @@ def test_current_lane_under_historical_parent_cannot_be_suppressed() -> None:
         }
     )
     assert findings
+
+
+def _saved_sell_signal(
+    *,
+    symbol: str = "sh.688093",
+    bsp_code: str = "3S",
+    analysis_lane: str = "current",
+) -> dict[str, object]:
+    return {
+        "symbol": symbol,
+        "name": "福昕软件",
+        "side": "sell",
+        "side_label": "卖出",
+        "bsp_code": bsp_code,
+        "bsp_label": "三卖" if bsp_code == "3S" else "二卖",
+        "analysis_lane": analysis_lane,
+        "analysis_state": "CONFIRMED",
+        "signal_time": "2026-10-21 10:05:00",
+        "confirmation_time": "2026-10-21 10:10:00",
+        "signal_price": 20.22,
+        "fractal_confirmation_time": "2026-10-21 10:10:00",
+        "event_time": "2026-10-21 09:55:00",
+        "event_price": 20.31,
+        "current_price": 20.18,
+        "invalidation": {"price": 20.45, "rule": "saved-sample"},
+    }
+
+
+def _write_sell_report_fixture(
+    tmp_path: Path,
+    sell_signals: list[dict[str, object]],
+) -> tuple[dict[str, object], Path, dict[str, str]]:
+    trade_date = "2026-10-21"
+    files = write_daily_reports(
+        scan={
+            "publishable": True,
+            "candidates": [],
+            "sell_signals": sell_signals,
+            "results": [],
+            "counts": {},
+            "analysis_lane_counts": {},
+            "coverage": {
+                "causal_observer_capability": "disabled",
+                "causal_observer_ready": False,
+                "current_second_class_publishable": False,
+                "causal_online_outbox_count": 0,
+            },
+        },
+        output_dir=tmp_path / "output",
+        trade_date=trade_date,
+    )
+    output_dir = Path(files["json"]).parent
+    child: dict[str, object] = {
+        "run_id": "saved-sell-run",
+        "trade_date": trade_date,
+        "files": {
+            key: files[key]
+            for key in supervisor.REQUIRED_REPORT_KEYS
+        },
+    }
+    return child, output_dir, files
+
+
+def test_nonempty_sell_summary_passes_both_parent_report_gates(tmp_path: Path) -> None:
+    sell = _saved_sell_signal()
+    child, output_dir, _files = _write_sell_report_fixture(tmp_path, [sell])
+
+    artifacts = supervisor._validate_reports(
+        child,
+        run_dir=tmp_path / "runtime",
+        trade_date="2026-10-21",
+        run_id="saved-sell-run",
+        output_dir=output_dir,
+    )
+    parsed = supervisor._validate_disabled_causal_reports(
+        artifacts=artifacts,
+        coverage={
+            "causal_observer_capability": "disabled",
+            "causal_observer_ready": False,
+            "current_second_class_publishable": False,
+            "causal_online_outbox_count": 0,
+        },
+    )
+
+    assert parsed["json"]["sell_signals"] == [sell]
+
+
+@pytest.mark.parametrize("invalid_sell_signals", [None, "not-a-list", ["not-an-object"]])
+def test_sell_summary_json_shape_fails_closed_in_both_parent_gates(
+    tmp_path: Path,
+    invalid_sell_signals: object,
+) -> None:
+    child, output_dir, files = _write_sell_report_fixture(tmp_path, [])
+    report_path = Path(files["json"])
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["sell_signals"] = invalid_sell_signals
+    report_path.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+
+    with pytest.raises(Exception, match="sell_signals must be a list|sell_signals must contain objects"):
+        supervisor._validate_reports(
+            child,
+            run_dir=tmp_path / "runtime",
+            trade_date="2026-10-21",
+            run_id="saved-sell-run",
+            output_dir=output_dir,
+        )
+    artifacts = {
+        key: {"path": files[key]}
+        for key in supervisor.REQUIRED_REPORT_KEYS
+    }
+    with pytest.raises(Exception, match="sell_signals must be a list|sell_signals must contain objects"):
+        supervisor._validate_disabled_causal_reports(
+            artifacts=artifacts,
+            coverage={},
+        )
+
+
+def test_nonempty_sell_html_rejects_tamper_missing_extra_and_reorder(tmp_path: Path) -> None:
+    first = _saved_sell_signal()
+    second = _saved_sell_signal(symbol="sh.600118")
+    second.update({"name": "中国卫星", "signal_price": 58.55, "event_price": 59.01})
+    _child, _output_dir, files = _write_sell_report_fixture(tmp_path, [first, second])
+    rendered = Path(files["html"]).read_text(encoding="utf-8")
+    assert supervisor._html_matches_canonical_candidates(
+        rendered,
+        [],
+        sell_signals=[first, second],
+    )
+
+    first_body_start = rendered.index("<tbody>") + len("<tbody>")
+    first_body_end = rendered.index("</tbody>", first_body_start)
+    rows = rendered[first_body_start:first_body_end]
+    first_row_end = rows.index("</tr>") + len("</tr>")
+    first_row, second_row = rows[:first_row_end], rows[first_row_end:]
+    variants = [
+        rendered.replace("20.31", "999.0", 1),
+        rendered[:first_body_start] + second_row + rendered[first_body_end:],
+        rendered[:first_body_start] + first_row + first_row + second_row + rendered[first_body_end:],
+        rendered[:first_body_start] + second_row + first_row + rendered[first_body_end:],
+    ]
+    assert all(
+        not supervisor._html_matches_canonical_candidates(
+            variant,
+            [],
+            sell_signals=[first, second],
+        )
+        for variant in variants
+    )
+
+
+def test_sell_2s_keeps_existing_historical_lane_gate(tmp_path: Path) -> None:
+    current = _saved_sell_signal(bsp_code="2S", analysis_lane="current")
+    child, output_dir, _files = _write_sell_report_fixture(tmp_path / "current", [current])
+    with pytest.raises(Exception, match="approved historical_morphology lane"):
+        supervisor._validate_reports(
+            child,
+            run_dir=tmp_path / "runtime-current",
+            trade_date="2026-10-21",
+            run_id="saved-sell-run",
+            output_dir=output_dir,
+        )
+
+    historical = _saved_sell_signal(
+        bsp_code="2S",
+        analysis_lane="historical_morphology",
+    )
+    child, output_dir, _files = _write_sell_report_fixture(tmp_path / "historical", [historical])
+    artifacts = supervisor._validate_reports(
+        child,
+        run_dir=tmp_path / "runtime-historical",
+        trade_date="2026-10-21",
+        run_id="saved-sell-run",
+        output_dir=output_dir,
+    )
+    supervisor._validate_disabled_causal_reports(
+        artifacts=artifacts,
+        coverage={},
+    )

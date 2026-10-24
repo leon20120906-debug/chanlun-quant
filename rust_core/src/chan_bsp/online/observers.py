@@ -26,6 +26,8 @@ def _formal_publish_contract_satisfied(event: Mapping[str, Any]) -> bool:
 def observe_event_state(event: Mapping[str, Any]) -> str:
     locator = dict(event.get("locator_confirmation") or {})
     analysis_state = str(event.get("analysis_state") or event.get("state") or "")
+    if analysis_state == "INVALIDATED":
+        return "CANCELLED"
     if (
         analysis_state == "TRIGGERED"
         and _formal_publish_contract_satisfied(event)

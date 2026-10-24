@@ -15,6 +15,12 @@ from .same_level_sidepath_contracts import (
     _manifest_revision,
     validate_l0_to_l4_sidepath_bundle,
 )
+from .publication_transaction import (
+    SidepathPublicationTransaction,
+    cleanup_transaction_group,
+    commit_transaction_group,
+    create_transaction_group,
+)
 
 
 OFFICIAL_ENGINE = "sidepath_same_level"
@@ -170,6 +176,16 @@ def _replace_staged_file(source: Path, destination: Path) -> None:
     os.replace(source, destination)
 
 
+def _transaction_api() -> tuple[Any, Any, Any, Any]:
+    """Return the delivery-owned canonical WAL API for compatibility helpers."""
+    return (
+        SidepathPublicationTransaction,
+        create_transaction_group,
+        commit_transaction_group,
+        cleanup_transaction_group,
+    )
+
+
 def _begin_publish_transaction(
     root: Path,
     *,
@@ -177,13 +193,15 @@ def _begin_publish_transaction(
     label: str,
     payloads: Mapping[str, tuple[str, Any]],
     order: tuple[str, ...],
+    transaction_group: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     root = Path(root)
-    stage_dir = root / f".{stub}.{label}.stage.{os.getpid()}"
-    rollback_dir = root / f".{stub}.{label}.rollback.{os.getpid()}"
-    _cleanup_dir(stage_dir)
-    _cleanup_dir(rollback_dir)
-    stage_dir.mkdir(parents=True, exist_ok=True)
+    transaction_class, _create_group, _commit_group, _cleanup_group = _transaction_api()
+    canonical = transaction_class(root, stub=stub, label=label)
+    if transaction_group is not None:
+        canonical.bind_transaction_group(transaction_group)
+    stage_dir = canonical.stage_dir
+    rollback_dir = canonical.rollback_dir
     staged_file_hashes: dict[str, dict[str, Any]] = {}
     for key in order:
         filename, value = payloads[key]
@@ -207,22 +225,24 @@ def _begin_publish_transaction(
         "staged_file_hashes": staged_file_hashes,
         "committed": [],
         "published_paths": {},
+        "canonical_transaction": canonical,
     }
 
 
 def _rollback_publish_transaction(transaction: Mapping[str, Any]) -> None:
-    for entry in reversed(list(transaction.get("committed") or [])):
-        destination = Path(entry["destination"])
-        backup = Path(entry["backup"])
-        if bool(entry["existed"]) and backup.exists():
-            os.replace(backup, destination)
-        elif destination.exists():
-            destination.unlink()
+    canonical = transaction.get("canonical_transaction")
+    if canonical is not None:
+        canonical.abort()
+        return
     _cleanup_dir(Path(transaction["stage_dir"]))
     _cleanup_dir(Path(transaction["rollback_dir"]))
 
 
 def _finalize_publish_transaction(transaction: Mapping[str, Any]) -> None:
+    canonical = transaction.get("canonical_transaction")
+    if canonical is not None:
+        canonical.finalize()
+        return
     _cleanup_dir(Path(transaction["stage_dir"]))
     _cleanup_dir(Path(transaction["rollback_dir"]))
 
@@ -245,9 +265,16 @@ def _finalize_publication_journal(journal: Mapping[str, Any] | None) -> None:
     """Discard same-volume rollback names after the outer commit succeeds."""
     if not isinstance(journal, Mapping):
         return
+    transaction_group = journal.get("transaction_group")
+    if isinstance(transaction_group, Mapping):
+        _transaction_class, _create_group, commit_group, _cleanup_group = _transaction_api()
+        commit_group(transaction_group)
     for transaction in list(journal.get("transactions") or []):
         if isinstance(transaction, Mapping):
             _finalize_publish_transaction(transaction)
+    if isinstance(transaction_group, Mapping):
+        _transaction_class, _create_group, _commit_group, cleanup_group = _transaction_api()
+        cleanup_group(transaction_group)
     journal_dir = str(journal.get("journal_dir") or "").strip()
     if journal_dir:
         _cleanup_dir(Path(journal_dir))
@@ -256,31 +283,19 @@ def _finalize_publication_journal(journal: Mapping[str, Any] | None) -> None:
 def _commit_publish_transaction(transaction: dict[str, Any]) -> dict[str, str]:
     published_paths: dict[str, str] = {}
     try:
+        pairs: list[tuple[Path, Path]] = []
         for key in transaction["order"]:
             filename, _value = transaction["payloads"][key]
             source = Path(transaction["stage_dir"]) / filename
             destination = Path(transaction["root"]) / filename
-            backup = Path(transaction["rollback_dir"]) / filename
-            existed = destination.exists()
-            if existed:
-                backup.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(destination, backup)
-            try:
-                _replace_staged_file(source, destination)
-            except Exception:
-                if existed and backup.exists():
-                    os.replace(backup, destination)
-                raise
-            transaction["committed"].append(
-                {
-                    "destination": str(destination),
-                    "backup": str(backup),
-                    "existed": existed,
-                }
-            )
+            pairs.append((source, destination))
             published_paths[key] = str(destination)
+        canonical = transaction.get("canonical_transaction")
+        if canonical is None:
+            raise RuntimeError("official publication is missing canonical WAL transaction")
+        canonical.commit(pairs, replace_staged_file=_replace_staged_file)
+        transaction["committed"] = [dict(entry) for entry in canonical.entries]
         transaction["published_paths"] = dict(published_paths)
-        _cleanup_dir(Path(transaction["stage_dir"]))
         return dict(published_paths)
     except Exception:
         _rollback_publish_transaction(transaction)
@@ -297,6 +312,7 @@ def publish_official_same_level_bundle(
     defer_cleanup: bool = False,
     signal_payloads: Mapping[str, Any] | None = None,
     contract_proof: ValidatedSidepathContractProof | None = None,
+    transaction_group: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Publish a validated sidepath bundle under the canonical official filenames.
 
@@ -357,6 +373,12 @@ def publish_official_same_level_bundle(
         signal_payloads=resolved_signals,
     )
     same_root = mt5_path is not None and output_dir.resolve() == mt5_path.resolve()
+    _transaction_class, create_group, commit_group, cleanup_group = _transaction_api()
+    resolved_group = (
+        dict(transaction_group)
+        if isinstance(transaction_group, Mapping)
+        else create_group(output_dir, stub=stub)
+    )
 
     local_tx = _begin_publish_transaction(
         output_dir,
@@ -364,6 +386,7 @@ def publish_official_same_level_bundle(
         label="official_same_level_output",
         payloads=local_payloads,
         order=local_order,
+        transaction_group=resolved_group,
     )
     mt5_tx = None
     if mt5_path is not None and not same_root:
@@ -373,6 +396,7 @@ def publish_official_same_level_bundle(
             label="official_same_level_mt5",
             payloads=mt5_payloads,
             order=mt5_order,
+            transaction_group=resolved_group,
         )
 
     committed: list[dict[str, Any]] = []
@@ -390,6 +414,7 @@ def publish_official_same_level_bundle(
         publication_journal = {
             "transactions": tuple(committed),
             "journal_dir": "",
+            "transaction_group": resolved_group,
         }
         if not defer_cleanup:
             _finalize_publication_journal(publication_journal)

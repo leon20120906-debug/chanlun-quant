@@ -1,4 +1,4 @@
-"""Stable production boundary for the V8 authoritative side-path.
+"""Stable production boundary for the V9 authoritative side-path.
 
 The recursive implementation intentionally remains under ``pipeline``.  This
 module is the only production-facing import surface for callers in
@@ -6,8 +6,7 @@ module is the only production-facing import surface for callers in
 the pipeline can be reorganised without making MT5/A-share callers understand
 its private module layout.
 
-The legacy L1/L2 API is *not* routed through this module; it remains available
-from :mod:`chan_recursive_engine.api` with its historical behaviour.
+All production movement analysis uses the authoritative L0-to-L4 chain.
 """
 from __future__ import annotations
 
@@ -70,7 +69,10 @@ def build_authoritative_sidepath_outcome(
     base_level: str = "1M",
     previous_state: Mapping[str, Any] | None = None,
     force_full: bool = False,
+    tail_scope_baseline: Mapping[str, Any] | None = None,
     builder: Any | None = None,
+    incremental_window_start: str | None = None,
+    frozen_baseline_proof: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the complete authoritative L0-to-L4 outcome."""
 
@@ -80,7 +82,10 @@ def build_authoritative_sidepath_outcome(
         base_level=base_level,
         previous_state=previous_state,
         force_full=force_full,
+        tail_scope_baseline=tail_scope_baseline,
         builder=builder,
+        incremental_window_start=incremental_window_start,
+        frozen_baseline_proof=frozen_baseline_proof,
     )
 
 
@@ -89,18 +94,23 @@ def build_official_sidepath_snapshot(
     *,
     symbol: str = "",
     base_level: str = "1M",
+    report: Mapping[str, Any] | None = None,
+    formal_report_override: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build one stateless official L0-to-L4 snapshot.
 
     This is deliberately distinct from the incremental outcome API: callers
     that do not own persisted recursive state cannot accidentally claim an
-    append-only update.
+    append-only update.  An authoritative caller may supply its already
+    computed report so delivery does not repeat the recursive classification.
     """
 
     return build_l0_to_l4_delivery(
         l0_segments,
         symbol=symbol,
         base_level=base_level,
+        report=report,
+        formal_report_override=formal_report_override,
     )
 
 
@@ -170,24 +180,13 @@ def build_l0_movement_payload(*args: Any, **kwargs: Any) -> Any:
     return classify_l0_movements(*args, **kwargs)
 
 
-def run_legacy_l1_l2_flow(*args: Any, **kwargs: Any) -> Any:
-    """Keep the historical alternating L1/L2 flow behind one name."""
-
-    from .pipeline.alternating_group_flow import (
-        run_alternating_group_flow_from_l0_segments,
-    )
-
-    return run_alternating_group_flow_from_l0_segments(*args, **kwargs)
-
-
 def expected_mt5_output_files(
     profile: str = "sidepath", *, stub: str = "{stub}"
 ) -> tuple[str, ...]:
     """Return the single source of truth for MT5 JSON output contracts.
 
-    ``sidepath`` is the authoritative V8 profile (five levels, five center
-    payloads, display and generation = 12 files).  ``legacy`` and ``shadow``
-    intentionally retain their historical five-file compatibility contract.
+    ``sidepath`` is the authoritative profile: five levels, five center
+    payloads, display and generation, twelve files in one transaction.
     """
 
     normalized = str(profile or "sidepath").strip().lower()
@@ -197,15 +196,7 @@ def expected_mt5_output_files(
             files.extend((f"{stub}_{level}.json", f"{stub}_{level}_centers.json"))
         files.extend((f"{stub}_mt5_display.json", f"{stub}_generation.json"))
         return tuple(files)
-    if normalized in {"legacy", "shadow"}:
-        return (
-            f"{stub}_L0.json",
-            f"{stub}_L1.json",
-            f"{stub}_L2.json",
-            f"{stub}_L1_centers.json",
-            f"{stub}_L2_centers.json",
-        )
-    raise ValueError("profile must be one of sidepath, legacy, shadow")
+    raise ValueError("only the authoritative sidepath profile is supported")
 
 
 _SIDE_PATH_LEVELS = ("L0", "L1", "L2", "L3", "L4")
@@ -306,6 +297,47 @@ def _validate_sidepath_center_payload(
         segment_count = row.get("segment_count")
         if type(segment_count) is not int or segment_count < 0:
             errors.append(f"{row_label}.segment_count must be non-negative integer")
+    preview_present = (
+        "preview_centers" in payload or "preview_center_count" in payload
+    )
+    if preview_present:
+        preview_rows = payload.get("preview_centers")
+        if not isinstance(preview_rows, list):
+            errors.append(f"{label}: preview_centers must be array")
+            preview_rows = []
+        preview_count = payload.get("preview_center_count")
+        if type(preview_count) is not int or preview_count < 0:
+            errors.append(
+                f"{label}: preview_center_count must be non-negative integer"
+            )
+        elif preview_count != len(preview_rows):
+            errors.append(
+                f"{label}: preview_center_count != len(preview_centers)"
+            )
+        for index, row in enumerate(preview_rows):
+            row_label = f"{label}: preview_centers[{index}]"
+            if not isinstance(row, Mapping):
+                errors.append(f"{row_label} must be object")
+                continue
+            if row.get("level") != level:
+                errors.append(f"{row_label}.level != {level}")
+            for key in ("start_time", "end_time"):
+                if not isinstance(row.get(key), str) or not str(row.get(key)).strip():
+                    errors.append(f"{row_label}.{key} must be non-empty string")
+            for key in ("zd", "zg"):
+                if not _is_number(row.get(key)):
+                    errors.append(f"{row_label}.{key} must be finite number")
+            if row.get("is_sure") is not False:
+                errors.append(f"{row_label}.is_sure must be false")
+            if row.get("watch_only") is not True:
+                errors.append(f"{row_label}.watch_only must be true")
+            if row.get("coordinate_lane") not in {"formal", "watch"}:
+                errors.append(
+                    f"{row_label}.coordinate_lane must be formal or watch"
+                )
+            segment_count = row.get("segment_count")
+            if type(segment_count) is not int or segment_count < 3:
+                errors.append(f"{row_label}.segment_count must be integer >= 3")
     return revision
 
 
@@ -331,6 +363,14 @@ def _validate_sidepath_display_payload(
             for level in _SIDE_PATH_LEVELS:
                 if not isinstance(watch_centers.get(level), list):
                     errors.append(f"{label}: watch_centers.{level} must be array")
+    preview_centers = payload.get("preview_centers")
+    if preview_centers is not None:
+        if not isinstance(preview_centers, Mapping):
+            errors.append(f"{label}: preview_centers must be object")
+        else:
+            for level in _SIDE_PATH_LEVELS:
+                if not isinstance(preview_centers.get(level), list):
+                    errors.append(f"{label}: preview_centers.{level} must be array")
     return revision
 
 
@@ -338,6 +378,8 @@ def _validate_sidepath_mt5_files(
     root: Path, stub: str, required: Sequence[str], info: dict[str, Any], errors: list[str]
 ) -> None:
     start_errors = len(errors)
+    statuses = {name: "not_validated" for name in required}
+    info["statuses"] = statuses
     segment_payloads: dict[str, Mapping[str, Any]] = {}
     center_payloads: dict[str, Mapping[str, Any]] = {}
     segment_revisions: dict[str, str] = {}
@@ -347,6 +389,7 @@ def _validate_sidepath_mt5_files(
         center_name = f"{stub}_{level}_centers.json"
         segment_path = root / segment_name
         center_path = root / center_name
+        before = len(errors)
         segment_payload = _load_json_object(segment_path, segment_name, errors)
         if segment_payload is not None:
             segment_payloads[level] = segment_payload
@@ -355,6 +398,8 @@ def _validate_sidepath_mt5_files(
             )
             if revision is not None:
                 segment_revisions[level] = revision
+        statuses[segment_name] = "ok" if len(errors) == before else "invalid"
+        before = len(errors)
         center_payload = _load_json_object(center_path, center_name, errors)
         if center_payload is not None:
             center_payloads[level] = center_payload
@@ -363,7 +408,9 @@ def _validate_sidepath_mt5_files(
             )
             if revision is not None:
                 center_revisions[level] = revision
+        statuses[center_name] = "ok" if len(errors) == before else "invalid"
     generation_name = f"{stub}_generation.json"
+    generation_start = len(errors)
     generation = _load_json_object(root / generation_name, generation_name, errors)
     expected_segment_revisions: Mapping[str, Any] = {}
     expected_center_revisions: Mapping[str, Any] = {}
@@ -396,7 +443,9 @@ def _validate_sidepath_mt5_files(
         expected_display_revision = generation.get("combined_display_revision")
         if not _is_revision(expected_display_revision):
             errors.append(f"{generation_name}: combined_display_revision invalid")
+    statuses[generation_name] = "ok" if len(errors) == generation_start else "invalid"
     display_name = f"{stub}_mt5_display.json"
+    display_start = len(errors)
     display = _load_json_object(root / display_name, display_name, errors)
     display_revision: str | None = None
     if display is not None:
@@ -407,18 +456,25 @@ def _validate_sidepath_mt5_files(
             and display_revision != expected_display_revision
         ):
             errors.append(f"{generation_name}: combined_display_revision != display revision")
+            statuses[generation_name] = "invalid"
+    statuses[display_name] = "ok" if len(errors) == display_start else "invalid"
     for level in _SIDE_PATH_LEVELS:
         if level in segment_payloads and level in expected_segment_revisions:
             actual = segment_payloads[level].get("revision")
             if actual != expected_segment_revisions[level]:
                 errors.append(f"{stub}_{level}.json: revision != generation segment revision")
+                statuses[f"{stub}_{level}.json"] = "invalid"
+                statuses[generation_name] = "invalid"
         if level in center_payloads and level in expected_center_revisions:
             actual = center_payloads[level].get("revision")
             if actual != expected_center_revisions[level]:
                 errors.append(f"{stub}_{level}_centers.json: revision != generation center revision")
-    info["statuses"] = {name: "ok" for name in required}
+                statuses[f"{stub}_{level}_centers.json"] = "invalid"
+                statuses[generation_name] = "invalid"
     if len(errors) > start_errors:
-        info["statuses"]["contract"] = "invalid"
+        statuses["contract"] = "invalid"
+    else:
+        statuses["contract"] = "ok"
 
 
 def validate_mt5_output_contract(
@@ -432,8 +488,7 @@ def validate_mt5_output_contract(
     The authoritative ``sidepath`` profile is a twelve-file transaction.  Its
     segment, center, generation, and combined-display payloads are validated
     together so MT5 cannot consume a structurally valid but mixed-generation
-    publication.  Legacy/shadow profiles retain their historical shallow
-    compatibility checks.
+    publication.
     """
 
     root = Path(files_dir)
@@ -452,37 +507,18 @@ def validate_mt5_output_contract(
         info: dict[str, Any] = {"missing": missing, "statuses": {}}
         if missing:
             errors.extend(f"{stub}: missing {name}" for name in missing)
+            info["statuses"] = {
+                name: "missing" if name in missing else "not_validated"
+                for name in required
+            }
+            info["statuses"]["contract"] = "invalid"
             summary["stubs"][stub] = info
             continue
         summary["complete_count"] += 1
-        if normalized == "sidepath":
-            before = len(errors)
-            _validate_sidepath_mt5_files(root, str(stub), required, info, errors)
-            if len(errors) == before:
-                info["statuses"] = {name: "ok" for name in required}
-            summary["stubs"][stub] = info
-            continue
-        for name in required:
-            path = root / name
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError, TypeError) as exc:
-                errors.append(f"{name}: invalid JSON ({type(exc).__name__})")
-                continue
-            if not isinstance(payload, Mapping):
-                errors.append(f"{name}: top-level payload must be object")
-                continue
-            stem = name[len(stub) + 1 : -5]
-            if stem in {"L0", "L1", "L2", "L3", "L4"} and not isinstance(
-                payload.get("segments"), list
-            ):
-                errors.append(f"{name}: missing top-level segments[]")
-            if stem.endswith("_centers"):
-                if not isinstance(payload.get("centers"), list):
-                    errors.append(f"{name}: missing top-level centers[]")
-                expected_level = stem.split("_", 1)[0]
-                if payload.get("level") not in {None, expected_level}:
-                    errors.append(f"{name}: level != {expected_level}")
+        before = len(errors)
+        _validate_sidepath_mt5_files(root, str(stub), required, info, errors)
+        if len(errors) == before:
+            info["statuses"] = {name: "ok" for name in required}
         summary["stubs"][stub] = info
     return errors, summary
 
@@ -496,7 +532,44 @@ def finalize_publication_journal(journal: Mapping[str, Any] | None) -> None:
     _finalize_publication_journal(journal)
 
 
+def analyze_nested_bsp(
+    bundle: Mapping[str, Any],
+    *,
+    klines: Sequence[Mapping[str, Any]] = (),
+    observed_at: str | None = None,
+    direction_policy: str = "with_trend",
+    macd_periods: tuple[int, int, int] = (24, 52, 18),
+) -> dict[str, Any]:
+    """Analyze a formal snapshot without publishing or sending orders.
+
+    Observation time is distinct from a retrospectively selected endpoint.
+    """
+    from .signals.nested_bsp import analyze_nested_bsp as analyze
+
+    return analyze(
+        bundle, klines=klines, observed_at=observed_at,
+        direction_policy=direction_policy, macd_periods=macd_periods,
+    )
+
+
+def analyze_nested_live(
+    bundle: Mapping[str, Any], *, klines: Sequence[Mapping[str, Any]] = (),
+    observed_at: str | None = None, market_time: str | None = None,
+    current_price: float | None = None, direction_policy: str = "with_trend",
+    mode: str = "live_observation", source_revision: str | None = None,
+    terminal_source: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate evolving, retractable BSP hypotheses without executing orders."""
+    from .signals.nested_live import analyze_nested_live as analyze
+    return analyze(bundle, klines=klines, observed_at=observed_at,
+                   market_time=market_time, current_price=current_price,
+                   direction_policy=direction_policy, mode=mode,
+                   source_revision=source_revision, terminal_source=terminal_source)
+
+
 __all__ = [
+    "analyze_nested_live",
+    "analyze_nested_bsp",
     "OFFICIAL_ENGINE",
     "ValidatedSidepathContractProof",
     "audit_lifecycle_metadata",
@@ -513,7 +586,6 @@ __all__ = [
     "prepare_validated_official_sidepath_bundle",
     "publish_official_sidepath_bundle",
     "rollback_publication_journal",
-    "run_legacy_l1_l2_flow",
     "run_sidepath_job",
     "sidepath_algorithm_revision",
     "validate_l0_to_l4_sidepath_bundle",

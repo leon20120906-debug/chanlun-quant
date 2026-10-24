@@ -77,7 +77,7 @@ def _copy_indicator(indicator_dir: Path) -> list[Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Install V8 sidepath indicators; authoritative setup is delegated to the repository root.")
+    parser = argparse.ArgumentParser(description="Install V51 sidepath indicators; authoritative setup is delegated to the repository root.")
     parser.add_argument("--config", type=Path, default=ROOT / "rust_core" / "config" / "mt5_sync.defaults.json")
     parser.add_argument("--local-config", type=Path, default=ROOT / "rust_core" / "config" / "mt5_sync.local.json")
     parser.add_argument("--mt5-files-dir", type=str, default="")
@@ -118,8 +118,8 @@ def main(argv: list[str] | None = None) -> int:
     if indicator_dir is not None:
         print(f"indicator_dir={indicator_dir}")
         print(f"copied_indicator_count={len(copied)}")
-    print("next_cmd_once=rust_core\\run_once.cmd --symbols XAUUSD")
-    print("next_cmd_daemon=rust_core\\run_half_hourly.cmd")
+    print("next_cmd_once=run_mt5_sync_18_once.cmd")
+    print("next_cmd_daemon=run_mt5_sync_18_half_hourly.cmd")
     return 0
 
 

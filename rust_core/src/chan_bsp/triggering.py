@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import math
 from typing import Any, Mapping, Sequence
 
 from .events import bsp_event_revision
@@ -27,6 +28,148 @@ def _roots(row: Mapping[str, Any]) -> list[int]:
 def _direction(row: Mapping[str, Any]) -> str:
     value = str(row.get("direction") or row.get("dir") or "").strip().lower()
     return value if value in {"up", "down"} else ""
+
+
+def _finite_number(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _invalidate_broken_second_class(
+    result: dict[str, Any],
+    *,
+    reason: str,
+) -> dict[str, Any]:
+    result["analysis_state"] = result["state"] = "INVALIDATED"
+    result["formal_bsp"] = False
+    result["execution_allowed"] = False
+    result["execution_authorization"] = {
+        "status": "BLOCKED",
+        "local_audit_allowed": True,
+        "ea_export_allowed": False,
+        "reasons": [reason],
+    }
+    result["actionability"] = {"status": "BLOCKED", "reason": reason}
+    result["trigger"] = {"status": "BLOCKED", "reason": reason}
+    result["delivery"] = {
+        "status": "BLOCKED",
+        "reason": reason,
+        "ea_export_allowed": False,
+    }
+    result["invalidation"] = {
+        **dict(result.get("invalidation") or {}),
+        "status": "INVALIDATED",
+        "reason": reason,
+    }
+    result["event_revision"] = bsp_event_revision(result)
+    return result
+
+
+def _second_class_trigger_gate(
+    event: Mapping[str, Any],
+    levels: Mapping[str, Any],
+) -> tuple[bool, str]:
+    """Recompute 2B/2S anchor validity; never trust a legacy quality flag."""
+    side = str(event.get("side") or "").lower()
+    structural = dict(event.get("structural_candidate") or {})
+    anchor = dict(event.get("anchor_first_event") or {})
+    first_structural = _finite_number(structural.get("first_extreme"))
+    first_anchor = _finite_number(anchor.get("first_extreme"))
+    returned = _finite_number(structural.get("return_extreme"))
+    event_price = _finite_number(event.get("event_price"))
+    if (
+        side not in {"buy", "sell"}
+        or first_structural is None
+        or first_anchor is None
+        or returned is None
+        or event_price is None
+        or first_structural != first_anchor
+        or returned != event_price
+    ):
+        return False, "second_class_anchor_extreme_evidence_missing_or_inconsistent"
+
+    raw_critical_roots = (
+        dict(event.get("critical_leg") or {}).get("root_l0_segment_indices")
+        or []
+    )
+    raw_departure_roots = (
+        dict(event.get("departure_leg") or {}).get("root_l0_segment_indices")
+        or []
+    )
+    try:
+        normalized_critical_roots = [int(root) for root in raw_critical_roots]
+        normalized_departure_roots = [int(root) for root in raw_departure_roots]
+    except (TypeError, ValueError):
+        return False, "second_class_return_leg_geometry_missing_or_ambiguous"
+    critical_roots = set(normalized_critical_roots)
+    departure_roots = set(normalized_departure_roots)
+    target_rows = sorted(
+        _rows(levels.get(str(event.get("target_level") or "").upper())),
+        key=lambda row: min(_roots(row), default=10**18),
+    )
+    matches = [
+        (position, row)
+        for position, row in enumerate(target_rows)
+        if set(_roots(row)) == critical_roots
+    ]
+    departure_matches = [
+        (position, row)
+        for position, row in enumerate(target_rows)
+        if set(_roots(row)) == departure_roots
+    ]
+    if (
+        not critical_roots
+        or len(critical_roots) != len(normalized_critical_roots)
+        or not departure_roots
+        or len(departure_roots) != len(normalized_departure_roots)
+        or len(matches) != 1
+        or len(departure_matches) != 1
+    ):
+        return False, "second_class_return_leg_geometry_missing_or_ambiguous"
+    return_pos, row = matches[0]
+    departure_pos, _ = departure_matches[0]
+    if departure_pos < 1 or return_pos != departure_pos + 1:
+        return False, "second_class_anchor_departure_return_sequence_inconsistent"
+    anchor_row = target_rows[departure_pos - 1]
+
+    return_values = [
+        _finite_number(row.get("p1")),
+        _finite_number(row.get("p2")),
+        _finite_number(row.get("low" if side == "buy" else "high")),
+    ]
+    anchor_values = [
+        _finite_number(anchor_row.get("p1")),
+        _finite_number(anchor_row.get("p2")),
+        _finite_number(anchor_row.get("low" if side == "buy" else "high")),
+    ]
+    if any(value is None for value in [*return_values, *anchor_values]):
+        return False, "second_class_return_leg_geometry_missing_or_non_finite"
+    actual_return = (
+        min(float(value) for value in return_values if value is not None)
+        if side == "buy"
+        else max(float(value) for value in return_values if value is not None)
+    )
+    actual_first = (
+        min(float(value) for value in anchor_values if value is not None)
+        if side == "buy"
+        else max(float(value) for value in anchor_values if value is not None)
+    )
+    if round(actual_return, 8) != round(returned, 8):
+        return False, "second_class_return_extreme_mismatches_authoritative_geometry"
+    if round(actual_first, 8) != round(first_structural, 8):
+        return False, "second_class_first_extreme_mismatches_authoritative_geometry"
+
+    from .second_class import _second_class_extreme_gate
+
+    gate = _second_class_extreme_gate(
+        side=side,
+        first_extreme=actual_first,
+        return_extreme=actual_return,
+    )
+    return bool(gate["passed"]), str(gate["reason"] or "")
 
 
 def _level_number(level: str) -> int:
@@ -70,6 +213,13 @@ def trigger_confirmed_bsp_event(
     family = str(result.get("bsp_family") or "").lower()
     if side not in {"buy", "sell"} or family not in {"first", "second", "third"}:
         return result
+    if family == "second":
+        valid_second, invalid_reason = _second_class_trigger_gate(result, levels)
+        if not valid_second:
+            return _invalidate_broken_second_class(
+                result,
+                reason=invalid_reason or "second_class_first_extreme_strictly_broken",
+            )
     critical_roots = {int(root) for root in (dict(result.get("critical_leg") or {}).get("root_l0_segment_indices") or [])}
     target_no = _level_number(str(result.get("target_level") or ""))
     max_no = min(_level_number(max_context_level), 4)
@@ -114,11 +264,7 @@ def trigger_confirmed_bsp_event(
         if item.get("level") in {"L3", "L4"}
     )
     higher_level_adjustment = strategic_adjustment + l2_trend_adjustment + l2_phase_adjustment
-    setup_quality_adjustment = (
-        -10
-        if family == "second" and dict(result.get("quality") or {}).get("holds_first_extreme") is False
-        else 0
-    )
+    setup_quality_adjustment = 0
     score = base_score + higher_level_adjustment + setup_quality_adjustment
     score = max(0, min(100, score))
     if score >= 80:

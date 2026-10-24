@@ -142,7 +142,7 @@ def _center_oscillation_event_for_profile(
         segment_name=str(event_segment.get("name") or ""),
         endpoint=endpoint,
         event_time=str((event_segment.get("t1") if endpoint == "p1" else event_segment.get("t2")) or ""),
-        event_price=float(event_price),
+        event_price=float(event_segment.get(endpoint) or 0.0),
         reference_center_idx=reference_center.center_idx,
         center_core_low=reference_center.core_low,
         center_core_high=reference_center.core_high,

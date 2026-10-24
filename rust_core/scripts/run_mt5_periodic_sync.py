@@ -1,5 +1,5 @@
 """V8 periodic MT5 sync runner; legacy display helpers remain compatibility-only."""
-import sys, json, time, argparse
+import sys, json, time, argparse, os, threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -12,16 +12,206 @@ for _path in (SRC, DELIVERY_SRC):
 
 from mt5_sync_engine import build_symbol_level_stub, load_config, run_cycle, resolve_mt5_files_dir
 from mt5_sync_support.runtime_lock import Mt5RuntimeLock
+from mt5_sync_support.runtime_diagnostics import ConsoleProgressFallback
+try:
+    from mt5_sync_support.console_progress import ConsoleProgress
+except Exception:
+    ConsoleProgress = ConsoleProgressFallback
 from validate_mt5_json_contracts import validate as validate_mt5_json_contracts
 from chan_recursive_engine.mt5_sync.signal_push import apply_signal_push_to_cycle_manifest
 
-HIGHER_LEVEL_ENGINE_CHOICES = ("legacy", "shadow", "sidepath")
+HIGHER_LEVEL_ENGINE_CHOICES = ("sidepath",)
 AUTHORITATIVE_HIGHER_LEVEL_ENGINE_BY_MODE = {
-    "legacy": "legacy",
-    "shadow": "legacy",
     "sidepath": "sidepath_same_level",
 }
 DEFAULT_REST_BETWEEN_CYCLES_SECONDS = 30 * 60
+
+
+class CycleJobFailure(RuntimeError):
+    """A persisted authoritative-sidepath cycle failed at the job level."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cycle_index: int,
+        manifest_path: Path,
+        failed_count: int,
+        failure_class: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.cycle_index = int(cycle_index)
+        self.manifest_path = Path(manifest_path)
+        self.failed_count = int(failed_count)
+        self.failure_class = str(failure_class)
+
+
+class _TeeLogState:
+    """Shared log sink that disables itself after the first log I/O failure."""
+
+    def __init__(self, log_stream, error_stream) -> None:
+        self.log_stream = log_stream
+        self.error_stream = error_stream
+        self.lock = threading.RLock()
+        self.warning_emitted = False
+
+    def _disable(self, exc: OSError) -> None:
+        failed_stream = self.log_stream
+        self.log_stream = None
+        if failed_stream is not None:
+            try:
+                failed_stream.close()
+            except OSError:
+                pass
+        if not self.warning_emitted:
+            self.warning_emitted = True
+            self.error_stream.write(
+                f"MT5 sync log mirror disabled after log I/O failure: {exc}\n"
+            )
+            self.error_stream.flush()
+
+    def write(self, text: str) -> None:
+        if self.log_stream is None:
+            return
+        try:
+            self.log_stream.write(text)
+            self.log_stream.flush()
+        except OSError as exc:
+            self._disable(exc)
+
+    def flush(self) -> None:
+        if self.log_stream is None:
+            return
+        try:
+            self.log_stream.flush()
+        except OSError as exc:
+            self._disable(exc)
+
+
+class _TeeTextIO:
+    """Write text to the original console stream and an UTF-8 log stream."""
+
+    def __init__(self, console, log_state: _TeeLogState) -> None:
+        self._console = console
+        self._log_state = log_state
+
+    def write(self, text: str) -> int:
+        with self._log_state.lock:
+            written = self._console.write(text)
+            self._log_state.write(text)
+            return written
+
+    def flush(self) -> None:
+        with self._log_state.lock:
+            self._console.flush()
+            self._log_state.flush()
+
+    def __getattr__(self, name: str):
+        return getattr(self._console, name)
+
+
+def _install_optional_log_tee() -> None:
+    """Mirror stdout/stderr to MT5_SYNC_LOG_FILE for this process lifetime."""
+    raw_path = str(os.environ.get("MT5_SYNC_LOG_FILE") or "").strip()
+    if not raw_path:
+        return
+    log_path = Path(raw_path)
+    original_stderr = sys.stderr
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_stream = open(log_path, "a", encoding="utf-8", buffering=1)
+    except OSError as exc:
+        original_stderr.write(
+            f"MT5 sync log mirror unavailable; continuing without file log: {exc}\n"
+        )
+        original_stderr.flush()
+        return
+    log_state = _TeeLogState(log_stream, original_stderr)
+    sys.stdout = _TeeTextIO(sys.stdout, log_state)
+    sys.stderr = _TeeTextIO(original_stderr, log_state)
+
+
+def _prepare_cycle_manifest_paths(manifest: dict, output_dir: Path, cycle_index: int) -> tuple[Path, Path]:
+    """Assign the compatible latest path and one unique per-cycle snapshot path."""
+    manifest_path = output_dir / "manifest.json"
+    cycles_dir = output_dir / "logs" / "cycles"
+    cycles_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    cycle_path = cycles_dir / f"manifest_{stamp}_cycle{int(cycle_index):04d}.json"
+    suffix = 1
+    while cycle_path.exists():
+        cycle_path = cycles_dir / (
+            f"manifest_{stamp}_cycle{int(cycle_index):04d}_{suffix:02d}.json"
+        )
+        suffix += 1
+    manifest["manifest_path"] = str(manifest_path)
+    manifest["latest_manifest_path"] = str(manifest_path)
+    manifest["cycle_manifest_path"] = str(cycle_path)
+    manifest["periodic_cycle_index"] = int(cycle_index)
+    result_path = os.environ.get("MT5_SYNC_CYCLE_RESULT_FILE")
+    if result_path:
+        manifest["scheduler_result_path"] = result_path
+        manifest["scheduler_launch_token"] = os.environ.get("MT5_SYNC_LAUNCH_TOKEN", "")
+        manifest["scheduler_cycle_index"] = int(os.environ["MT5_SYNC_SCHEDULER_CYCLE"])
+        manifest["runner_pid"] = os.getpid()
+    return manifest_path, cycle_path
+
+
+def _persist_cycle_manifest(manifest: dict) -> None:
+    """Persist both the latest compatible manifest and its cycle snapshot."""
+    text = json.dumps(manifest, indent=2, ensure_ascii=False)
+    # Preserve the immutable cycle evidence first; ``manifest.json`` becomes
+    # the latest pointer only after that snapshot is durable.
+    keys = ["cycle_manifest_path", "manifest_path"]
+    if manifest.get("scheduler_result_path"):
+        keys.append("scheduler_result_path")
+    for key in keys:
+        path = Path(str(manifest[key]))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(
+            f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp"
+        )
+        try:
+            with temporary.open("x", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _cycle_failure_class(manifest: dict) -> str:
+    if manifest.get("mt5_json_contract_errors"):
+        return "deterministic_contract"
+    rows = list(manifest.get("results") or []) + list(manifest.get("failed_jobs") or [])
+    if any(row.get("failure_class") == "deterministic_contract" for row in rows):
+        return "deterministic_contract"
+    return ""
+
+
+def _broker_fatal_messages(manifest: dict) -> list[str]:
+    """Return de-duplicated broker fatal errors from the engine manifest."""
+    messages: list[str] = []
+
+    def add(value: object) -> None:
+        message = str(value or "").strip()
+        if message and message not in messages:
+            messages.append(message)
+
+    add(manifest.get("broker_fatal_error"))
+    for value in manifest.get("broker_fatal_errors") or []:
+        add(value)
+    for row in manifest.get("failed_jobs") or []:
+        if row.get("broker_fatal") or row.get("broker_fatal_error"):
+            add(row.get("broker_fatal_error") or row.get("error"))
+    return messages
+
+
+def _raise_if_broker_fatal(manifest: dict) -> None:
+    messages = _broker_fatal_messages(manifest)
+    if messages:
+        raise RuntimeError(f"MT5 broker fatal error: {'; '.join(messages)}")
 
 
 def _normalize_rest_between_cycles_seconds(value: object) -> int:
@@ -68,14 +258,16 @@ def _normalize_higher_level_engine(value: object, *, field_name: str) -> str:
 
 
 def _resolve_higher_level_engine(cfg: dict, args: argparse.Namespace) -> str:
+    if bool(getattr(args, "enable_l0_l4_sidepath", False)):
+        raise ValueError("CLI --enable-l0-l4-sidepath has been removed; sidepath is always authoritative")
+    if "sidepath_l0_to_l4_enabled" in cfg:
+        raise ValueError("config sidepath_l0_to_l4_enabled has been removed; sidepath is always authoritative")
     cli_override = getattr(args, "higher_level_engine", None)
     if cli_override:
         return _normalize_higher_level_engine(cli_override, field_name="CLI --higher-level-engine")
     if "higher_level_engine" in cfg:
         return _normalize_higher_level_engine(cfg.get("higher_level_engine"), field_name="config higher_level_engine")
-    if bool(getattr(args, "enable_l0_l4_sidepath", False)) or bool(cfg.get("sidepath_l0_to_l4_enabled", False)):
-        return "sidepath"
-    return "legacy"
+    return "sidepath"
 
 
 def _authoritative_higher_level_engine(higher_level_engine: str) -> str:
@@ -99,7 +291,22 @@ def _run_periodically(
     cycle = int(start_cycle)
     completed = 0
     while max_cycles is None or completed < int(max_cycles):
-        run_once(cycle)
+        try:
+            run_once(cycle)
+        except CycleJobFailure as exc:
+            if exc.failure_class == "deterministic_contract":
+                print(f"确定性契约失败，停止自动重跑；manifest={exc.manifest_path}", flush=True)
+                raise
+            print(
+                f"第 {cycle} 轮失败 | authoritative sidepath 失败任务 {exc.failed_count} 个 | "
+                f"manifest={exc.manifest_path}",
+                flush=True,
+            )
+            print(
+                "本轮失败已记录；本进程将在原定休眠后开始下一轮，"
+                "后续运行按现有事务恢复流程处理。",
+                flush=True,
+            )
         completed += 1
         if max_cycles is not None and completed >= int(max_cycles):
             break
@@ -124,8 +331,7 @@ def main():
     parser.add_argument("--symbols", nargs="+", help="Override config symbols for a one-off/smoke run")
     parser.add_argument("--base-levels", nargs="+", help="Override config base_levels for a one-off/smoke run")
     parser.add_argument("--skip-contract-validation", action="store_true", help="Skip MQ5 JSON contract validation after each cycle")
-    parser.add_argument("--enable-l0-l4-sidepath", action="store_true", help="Legacy compat: enable L0→L4 side-path when config higher_level_engine is absent")
-    parser.add_argument("--higher-level-engine", choices=HIGHER_LEVEL_ENGINE_CHOICES, help="Override higher-level engine: legacy|shadow|sidepath")
+    parser.add_argument("--higher-level-engine", choices=HIGHER_LEVEL_ENGINE_CHOICES, help="Override higher-level engine (sidepath only)")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -148,9 +354,21 @@ def main():
         msg = f"mt5_files_dir: {mt5_dir}"
     print(msg, flush=True)
 
+    broker_mt5_dir = mt5_dir
+    broker_dir_raw = str(cfg.get("mt5_broker_files_dir") or "").strip()
+    if broker_dir_raw:
+        broker_mt5_dir = Path(broker_dir_raw)
+        if not broker_mt5_dir.is_absolute():
+            broker_mt5_dir = ROOT / broker_mt5_dir
+        broker_mt5_dir = broker_mt5_dir.resolve()
+        if not broker_mt5_dir.is_dir():
+            raise RuntimeError(f"MT5 broker terminal Files directory does not exist: {broker_mt5_dir}")
+        print(f"MT5 broker terminal Files: {broker_mt5_dir}", flush=True)
+
     max_workers = min(3, max(1, int(cfg.get("max_workers", 3) or 3)))
     rest_seconds = _normalize_rest_between_cycles_seconds(
-        cfg.get("rest_between_cycles_seconds", DEFAULT_REST_BETWEEN_CYCLES_SECONDS)
+        os.environ.get("MT5_REST_BETWEEN_CYCLES_SECONDS")
+        or cfg.get("rest_between_cycles_seconds", DEFAULT_REST_BETWEEN_CYCLES_SECONDS)
     )
     rust_timeout_seconds = cfg.get("rust_timeout_seconds", 300)
     job_timeout_seconds = cfg.get("job_timeout_seconds", 0)
@@ -199,8 +417,8 @@ def main():
             flush=True,
         )
         print(
-            f"模式: 增量尾部重算（最后 DEFAULT_INCREMENTAL_TAIL_L2 条 L2 + 向前"
-            f" DEFAULT_INCREMENTAL_WARMUP_DAYS 天 warm-up）",
+            f"政策: 同规则只更新生成中，共用最近 {os.environ.get('CHAN_PENDING_WINDOW_L2_COUNT', '2')} 条L2窗口；"
+            f"规则变化须核验后全历史重算，实际模式以各品种计划为准。",
             flush=True,
         )
         print(f"品种: {symbol_preview}", flush=True)
@@ -282,7 +500,7 @@ def main():
                 e = str(item.get("error", "?") or "?")
                 print(f"  - {s}/{b}: {e}", flush=True)
 
-    def _run(cycle_index: int) -> dict:
+    def _run_with_panel(cycle_index: int, panel: ConsoleProgress) -> dict:
         _print_header(cycle_index)
         t0 = time.monotonic()
         manifest = run_cycle(
@@ -306,9 +524,12 @@ def main():
             mt5_display_bsp_recent_count=mt5_display_bsp_recent_count,
             higher_level_engine=higher_level_engine,
             broker_enabled=broker_enabled,
+            broker_mt5_files_dir=broker_mt5_dir,
             stage_read_timeout_seconds=stage_read_timeout,
             final_job_wall_timeout_seconds=final_job_wall_timeout,
+            progress_callback=panel.event,
         )
+        panel.phase("各品种处理已结束，正在核验整轮结果")
         elapsed = time.monotonic() - t0
         manifest["wall_clock_seconds"] = round(elapsed, 1)
         manifest["periodic_runner_version"] = "ver7"  # compatibility protocol field; do not rename
@@ -317,19 +538,16 @@ def main():
 
         engine_rows = [
             row for row in manifest.get("results", [])
-            if row.get("higher_level_engine") in {"shadow", "sidepath"}
+            if row.get("higher_level_engine") == "sidepath"
         ]
         manifest["l0_to_l4_sidepath"] = {
-            "enabled": higher_level_engine != "legacy",
+            "enabled": True,
             "execution": "inside_each_symbol_job",
             "higher_level_engine": higher_level_engine,
             "authoritative_higher_level_engine": authoritative_higher_level_engine,
             "job_count": len(engine_rows),
-            "status": (
-                "disabled" if higher_level_engine == "legacy"
-                else ("healthy" if len(engine_rows) == len(symbols) * len(base_levels) and not manifest.get("failed") else "error")
-            ),
-            "alert_required": bool(higher_level_engine == "sidepath" and manifest.get("failed")),
+            "status": "healthy" if len(engine_rows) == len(symbols) * len(base_levels) and not manifest.get("failed") else "error",
+            "alert_required": bool(manifest.get("failed")),
         }
 
         # Process results through the legacy-compatible display lane
@@ -337,10 +555,15 @@ def main():
         for idx, result in enumerate(results):
             _print_job_progress(result, idx + 1, len(results))
 
-        manifest_path = output_dir / "manifest.json"
-        manifest["manifest_path"] = str(manifest_path)
-        manifest["latest_manifest_path"] = str(manifest_path)
+        _manifest_path, cycle_manifest_path = _prepare_cycle_manifest_paths(
+            manifest,
+            output_dir,
+            cycle_index,
+        )
+        manifest["cycle_failure_class"] = _cycle_failure_class(manifest)
+        _persist_cycle_manifest(manifest)
         if validate_contracts_enabled:
+            panel.phase("正在核验 MT5 发布文件，尚未确认整轮成功")
             ok_results = [r for r in manifest.get("results", []) if r.get("status") == "ok"]
             stubs = [
                 build_symbol_level_stub(str(r.get("symbol")), str(r.get("base_level")))
@@ -349,32 +572,31 @@ def main():
             validation_errors, validation_summary = validate_mt5_json_contracts(
                 mt5_dir,
                 stubs,
-                profile=(
-                    "sidepath"
-                    if higher_level_engine == "sidepath"
-                    else higher_level_engine
-                ),
+                profile="sidepath",
             )
             manifest["mt5_json_contract_validation"] = validation_summary
             if validation_errors:
                 manifest["mt5_json_contract_errors"] = validation_errors
-                with open(manifest_path, "w", encoding="utf-8") as f:
-                    json.dump(manifest, f, indent=2, ensure_ascii=False)
+                manifest["cycle_failure_class"] = "deterministic_contract"
+                _persist_cycle_manifest(manifest)
                 print("MT5 JSON CONTRACT_ERRORS:", flush=True)
                 for error in validation_errors:
                     print(f"  - {error}", flush=True)
                 raise RuntimeError("MT5 JSON contract validation failed")
             print(f"MT5 JSON CONTRACT_OK: {validation_summary.get('complete_count', 0)}/{validation_summary.get('stub_count', 0)} stubs", flush=True)
 
+        panel.phase("正在完成运行记录与收尾")
         apply_signal_push_to_cycle_manifest(
             manifest=manifest,
             enabled=signal_push_enabled,
             config_path=signal_push_config_path,
         )
 
-        with open(manifest_path, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2, ensure_ascii=False)
+        _persist_cycle_manifest(manifest)
 
+        elapsed = time.monotonic() - t0
+        manifest["wall_clock_seconds"] = round(elapsed, 1)
+        _persist_cycle_manifest(manifest)
         _print_summary(manifest, elapsed, cycle_index)
         configuration_failure_count = int(manifest.get("configuration_failure_count") or 0)
         if configuration_failure_count > 0:
@@ -385,19 +607,71 @@ def main():
             raise RuntimeError(
                 f"cycle configuration validation failed for {configuration_failure_count} job(s)"
             )
-        if higher_level_engine == "sidepath" and int(manifest.get("failed") or 0) > 0:
-            raise RuntimeError("authoritative sidepath failed for one or more symbol jobs; legacy fallback is forbidden")
+        _raise_if_broker_fatal(manifest)
+        if int(manifest.get("failed") or 0) > 0:
+            raise CycleJobFailure(
+                "authoritative sidepath failed for one or more symbol jobs; legacy fallback is forbidden",
+                cycle_index=cycle_index,
+                manifest_path=cycle_manifest_path,
+                failed_count=int(manifest.get("failed") or 0),
+                failure_class=str(manifest.get("cycle_failure_class") or ""),
+            )
 
+        panel.finish(manifest)
         print(f"{'=' * 88}\n", flush=True)
         return manifest
 
+    def _run(cycle_index: int) -> dict:
+        from chan_recursive_engine.pipeline.l0_whole_priority import RULE_VERSION
+        from chan_recursive_engine.production_api import sidepath_algorithm_revision
+        try:
+            panel = ConsoleProgress(
+                symbols, base_levels, output_dir=output_dir, cycle_index=cycle_index,
+                max_workers=max_workers, rule_revision=sidepath_algorithm_revision(),
+                rule_version=RULE_VERSION, log_path=os.environ.get("MT5_SYNC_LOG_FILE", ""),
+                analysis_timeout=float(job_timeout_seconds or 600),
+                window_l2_count=int(os.environ.get("CHAN_PENDING_WINDOW_L2_COUNT", "2")),
+            )
+        except Exception:
+            panel = ConsoleProgressFallback()
+        try:
+            with panel.capture():
+                panel.start()
+                try:
+                    return _run_with_panel(cycle_index, panel)
+                except KeyboardInterrupt:
+                    panel.phase("本轮已中断，尚未确认整轮成功")
+                    raise
+                except Exception as exc:
+                    if isinstance(exc, CycleJobFailure):
+                        message = f"本轮未全部成功：{exc.failed_count}个品种失败，详见下方异常"
+                    elif str(exc) == "MT5 JSON contract validation failed":
+                        message = "最终发布文件校验失败，不能确认本轮成功；详情已写入日志"
+                    else:
+                        message = "本轮失败：" + str(exc).split("\n", 1)[0][:100]
+                    panel.phase(message)
+                    raise
+        finally:
+            panel.close()
+
     runtime_lock = Mt5RuntimeLock(mt5_dir)
     if not runtime_lock.acquire():
-        print(f"MT5 runtime lock unavailable: {mt5_dir}", flush=True)
-        return
+        print(f"MT5 runtime already running or locked: {mt5_dir}", flush=True)
+        # Distinguish duplicate launch from a completed successful cycle.
+        raise SystemExit(10)
     try:
+        # The replacement launcher accepts only this child's proof of lock ownership.
+        ready_file = os.environ.get("MT5_SYNC_READY_FILE")
+        launch_token = os.environ.get("MT5_SYNC_LAUNCH_TOKEN")
+        if ready_file:
+            if not launch_token:
+                raise RuntimeError("replacement launch token is missing")
+            ready_path = Path(ready_file)
+            ready_temp = ready_path.with_name(ready_path.name + ".tmp")
+            ready_temp.write_text(json.dumps({"runner_pid": os.getpid(), "launch_token": launch_token}), encoding="utf-8")
+            os.replace(ready_temp, ready_path)
         if args.run_once:
-            _run(1)
+            _run(int(os.environ.get("MT5_SYNC_SCHEDULER_CYCLE", "1")))
             return
 
         _run_periodically(
@@ -410,4 +684,14 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    _install_optional_log_tee()
+    try:
+        main()
+    except Exception:
+        import traceback
+        log_state = getattr(sys.stderr, "_log_state", None)
+        if log_state is None or log_state.log_stream is None:
+            raise
+        log_state.write(traceback.format_exc())
+        print("本轮未全部成功。完整错误已写入日志：" + os.environ.get("MT5_SYNC_LOG_FILE", ""), flush=True)
+        raise SystemExit(1)

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
 from .chan_core.Chan import CChan
@@ -140,7 +141,58 @@ def _klines_to_json_for_rust(
 
 def _ms_timestamp_to_iso(ts_ms: int | float) -> str:
     """Convert Unix milliseconds timestamp to ISO-format time string."""
-    return datetime.fromtimestamp(float(ts_ms) / 1000.0).strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.fromtimestamp(float(ts_ms) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _rust_config_json(config: Mapping[str, Any] | None) -> str | None:
+    """Translate the Python Bi/Seg config subset whose Rust schema is equivalent.
+
+    Other Python options deliberately use the Python engine instead of being
+    silently ignored or guessed at the bridge boundary.
+    """
+    if not config:
+        return None
+
+    supported = {
+        "bi_algo",
+        "bi_strict",
+        "bi_fx_check",
+        "gap_as_kl",
+        "bi_end_is_peak",
+        "bi_allow_sub_peak",
+        "seg_algo",
+        "left_seg_method",
+    }
+    unsupported = sorted(set(config) - supported)
+    if unsupported:
+        raise ValueError(f"Rust level0 does not support Python config keys: {', '.join(unsupported)}")
+
+    bi_fx_check = str(config.get("bi_fx_check", "loss")).strip().lower()
+    rust_fx_check = {
+        "strict": "Strict",
+        "loss": "Loose",
+        "loose": "Loose",
+        "half": "Half",
+        "totally": "Totally",
+    }.get(bi_fx_check)
+    if rust_fx_check is None:
+        raise ValueError(f"unsupported bi_fx_check for Rust level0: {bi_fx_check!r}")
+
+    payload = {
+        "bi_config": {
+            "bi_algo": config.get("bi_algo", "normal"),
+            "is_strict": config.get("bi_strict", True),
+            "bi_fx_check": rust_fx_check,
+            "gap_as_kl": config.get("gap_as_kl", True),
+            "bi_end_is_peak": config.get("bi_end_is_peak", False),
+            "bi_allow_sub_peak": config.get("bi_allow_sub_peak", False),
+        },
+        "seg_config": {
+            "seg_algo": config.get("seg_algo", "chan"),
+            "left_seg_method": config.get("left_seg_method", "peak"),
+        },
+    }
+    return json.dumps(payload)
 
 
 def _build_segment_records_from_rust(
@@ -155,87 +207,67 @@ def _build_segment_records_from_rust(
       segs: [{id, start_element_id, end_element_id, is_sure, dir, element_list}, ...]
     """
     klus: list[dict[str, Any]] = rust_output.get("klus", [])
-    klcs: list[dict[str, Any]] = rust_output.get("klcs", [])
-    bis_data: list[dict[str, Any]] = rust_output.get("bis", [])
     segs: list[dict[str, Any]] = rust_output.get("segs", [])
 
     if not klus or not segs:
         return []
 
-    # Lookup helpers
-    bi_by_idx: dict[int, dict[str, Any]] = {int(bi["idx"]): bi for bi in bis_data}
-    klc_by_idx: dict[int, dict[str, Any]] = {int(klc["idx"]): klc for klc in klcs}
+    klu_by_idx: dict[int, dict[str, Any]] = {}
+    for klu in klus:
+        if not isinstance(klu, Mapping) or isinstance(klu.get("idx"), bool):
+            raise ValueError("Rust level0 returned an invalid KLU record")
+        idx = int(klu["idx"])
+        if idx in klu_by_idx:
+            raise ValueError(f"Rust level0 returned duplicate KLU idx {idx}")
+        klu_by_idx[idx] = klu
 
-    def _klu_start_from_klc(klc_idx: int) -> int:
-        """Return the first KLU index covered by a KLC, or fall back to klc_idx itself."""
-        klc = klc_by_idx.get(klc_idx)
-        if klc is not None:
-            bki = klc.get("klu_start_idx")
-            if bki is not None:
-                return int(bki)
-        return klc_idx
-
-    def _klu_end_from_klc(klc_idx: int) -> int:
-        """Return the last KLU index covered by a KLC, or fall back to klc_idx itself."""
-        klc = klc_by_idx.get(klc_idx)
-        if klc is not None:
-            eki = klc.get("klu_end_idx")
-            if eki is not None:
-                return int(eki)
-        return klc_idx
-
-    def _klu_safe(idx: int) -> dict[str, Any]:
-        if 0 <= idx < len(klus):
-            return klus[idx]
-        return klus[0] if klus else {}
+    def _endpoint(seg: Mapping[str, Any], key: str) -> tuple[int, float]:
+        endpoint = seg.get(key)
+        if not isinstance(endpoint, Mapping):
+            raise ValueError(f"Rust segment {seg.get('id')} is missing {key}")
+        idx_key = "begin_klu_idx" if key == "start_endpoint" else "end_klu_idx"
+        val_key = "begin_val" if key == "start_endpoint" else "end_val"
+        raw_idx = endpoint.get(idx_key)
+        raw_value = endpoint.get(val_key)
+        if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+            raise ValueError(f"Rust segment {seg.get('id')} has invalid {key}.{idx_key}")
+        if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+            raise ValueError(f"Rust segment {seg.get('id')} has invalid {key}.{val_key}")
+        value = float(raw_value)
+        if raw_idx not in klu_by_idx or not math.isfinite(value):
+            raise ValueError(f"Rust segment {seg.get('id')} has unusable {key}")
+        return raw_idx, value
 
     dir_map: dict[str, str] = {"Up": "UP", "Down": "DOWN"}
 
     segment_records: list[SegmentRecord] = []
     for seg in segs:
-        element_list: list[int] = [int(e) for e in seg.get("element_list", [])]
-        if not element_list:
-            continue
+        if not isinstance(seg, Mapping):
+            raise ValueError("Rust level0 returned an invalid segment record")
+        begin_klu_idx, p1 = _endpoint(seg, "start_endpoint")
+        end_klu_idx, p2 = _endpoint(seg, "end_endpoint")
+        if begin_klu_idx > end_klu_idx:
+            raise ValueError(f"Rust segment {seg.get('id')} has reversed stable endpoints")
 
-        first_bi = bi_by_idx.get(element_list[0])
-        last_bi = bi_by_idx.get(element_list[-1])
-        if first_bi is None or last_bi is None:
-            continue
-
-        first_klc_idx = int(first_bi["begin_klc_idx"])
-        last_klc_idx = int(last_bi["end_klc_idx"])
-
-        begin_klu_idx = _klu_start_from_klc(first_klc_idx)
-        end_klu_idx = _klu_end_from_klc(last_klc_idx)
-
-        begin_klu = _klu_safe(begin_klu_idx)
-        end_klu = _klu_safe(end_klu_idx)
+        begin_klu = klu_by_idx[begin_klu_idx]
+        end_klu = klu_by_idx[end_klu_idx]
 
         t1 = _ms_timestamp_to_iso(begin_klu.get("time", 0))
         t2 = _ms_timestamp_to_iso(end_klu.get("time", 0))
 
-        seg_dir = dir_map.get(str(seg.get("dir", "")), "UP")
-
-        # p1: begin value of first bi (Up→low, Down→high)
-        first_bi_dir = str(first_bi.get("direction", "Up"))
-        p1 = float(begin_klu["low"]) if first_bi_dir == "Up" else float(begin_klu["high"])
-
-        # p2: end value of last bi (Up→high, Down→low)
-        last_bi_dir = str(last_bi.get("direction", "Up"))
-        p2 = float(end_klu["high"]) if last_bi_dir == "Up" else float(end_klu["low"])
+        raw_dir = str(seg.get("dir", ""))
+        if raw_dir not in dir_map:
+            raise ValueError(f"Rust segment {seg.get('id')} has invalid direction {raw_dir!r}")
+        seg_dir = dir_map[raw_dir]
 
         # high/low across all KLUs covered by the segment
-        seg_high = -float("inf")
-        seg_low = float("inf")
-        for klu_idx in range(begin_klu_idx, min(end_klu_idx + 1, len(klus))):
-            klu = klus[klu_idx]
-            seg_high = max(seg_high, float(klu.get("high", 0)))
-            seg_low = min(seg_low, float(klu.get("low", 0)))
-
-        if seg_high == -float("inf"):
-            seg_high = max(float(p1), float(p2))
-        if seg_low == float("inf"):
-            seg_low = min(float(p1), float(p2))
+        covered_klus = [klu_by_idx[idx] for idx in range(begin_klu_idx, end_klu_idx + 1) if idx in klu_by_idx]
+        if len(covered_klus) != end_klu_idx - begin_klu_idx + 1:
+            raise ValueError(f"Rust segment {seg.get('id')} spans missing KLU records")
+        seg_high = max(float(klu["high"]) for klu in covered_klus)
+        seg_low = min(float(klu["low"]) for klu in covered_klus)
+        if not math.isfinite(seg_high) or not math.isfinite(seg_low):
+            raise ValueError(f"Rust segment {seg.get('id')} has non-finite price range")
 
         segment_records.append(
             SegmentRecord(
@@ -266,21 +298,33 @@ def compute_level0_from_klines_rust(
 
     Falls back to compute_level0_from_klines if chan_py is unavailable or raises.
     """
+    materialized_klines = klines if isinstance(klines, list) else list(klines)
     if not _CHAN_PY_AVAILABLE:
         _log.info("chan_py not available – falling back to Python level0")
         return compute_level0_from_klines(
-            symbol=symbol, base_level=base_level, klines=klines, config=config, use_rust=False
+            symbol=symbol, base_level=base_level, klines=materialized_klines, config=config, use_rust=False
         )
 
     base_level_text, _kl_type = parse_base_level(base_level)
 
     try:
-        klines_json = _klines_to_json_for_rust(klines)
-        rust_raw = chan_py.compute_level0(klines_json)  # type: ignore[union-attr]
+        rust_config_json = _rust_config_json(config)
+    except ValueError as exc:
+        _log.info("Rust level0 config is unsupported; using Python level0: %s", exc)
+        return compute_level0_from_klines(
+            symbol=symbol, base_level=base_level, klines=materialized_klines, config=config, use_rust=False
+        )
+
+    try:
+        klines_json = _klines_to_json_for_rust(materialized_klines)
+        if rust_config_json is None:
+            rust_raw = chan_py.compute_level0(klines_json)  # type: ignore[union-attr]
+        else:
+            rust_raw = chan_py.compute_level0(klines_json, rust_config_json)  # type: ignore[union-attr]
     except Exception:
         _log.warning("chan_py.compute_level0 failed – falling back to Python level0", exc_info=True)
         return compute_level0_from_klines(
-            symbol=symbol, base_level=base_level, klines=klines, config=config, use_rust=False
+            symbol=symbol, base_level=base_level, klines=materialized_klines, config=config, use_rust=False
         )
 
     rust_data: dict[str, Any] = json.loads(rust_raw) if isinstance(rust_raw, str) else rust_raw
@@ -336,10 +380,11 @@ def compute_level0_from_klines(
     only runs ZS / structure annotation in Python.  This flag is silently ignored
     when ``chan_py`` is not installed.
     """
+    materialized_klines = klines if isinstance(klines, list) else list(klines)
     if use_rust and _CHAN_PY_AVAILABLE:
         try:
             return compute_level0_from_klines_rust(
-                symbol=symbol, base_level=base_level, klines=klines, config=config
+                symbol=symbol, base_level=base_level, klines=materialized_klines, config=config
             )
         except Exception:
             _log.debug("Rust level0 path raised – falling back to Python", exc_info=True)
@@ -352,7 +397,7 @@ def compute_level0_from_klines(
     if config:
         conf.update(dict(config))
     chan = CChan(code=symbol, lv_list=[kl_type], config=CChanConfig(conf), auto_load=False)
-    chan.trigger_load({kl_type: klines_to_klu(klines)})
+    chan.trigger_load({kl_type: klines_to_klu(materialized_klines)})
     return extract_level0(chan, kl_type, base_level_text, symbol)
 
 
