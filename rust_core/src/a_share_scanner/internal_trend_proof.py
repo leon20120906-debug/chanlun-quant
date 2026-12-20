@@ -12,6 +12,7 @@ from chan_bsp.outer_intervals import (
     interval_span,
     role_centers,
 )
+from chan_recursive_engine._release import EXPECTED_RULE_VERSION
 from chan_recursive_engine.a_share.kline_cache import parse_datetime
 from chan_recursive_engine.pipeline.l0_third_bsp import L0ThirdBspContext
 from chan_recursive_engine.pipeline.l0_whole_priority import (
@@ -129,11 +130,11 @@ def _front_interval_verified(
         return False
 
 
-def internal_front_proof_verified(
-    proof: Mapping[str, Any], *, expected_direction: str | None = None,
-    allow_single_center: bool = False,
+def _internal_front_structure_verified(
+    proof: Mapping[str, Any], *, expected_direction: str | None,
+    allow_single_center: bool, pending_fractal: bool,
 ) -> bool:
-    """Recheck the stored hard proof and its canonical immutable summary."""
+    """Recheck every structural field shared by confirmed and pending fronts."""
     try:
         direction = str(proof.get("direction") or "").lower()
         if expected_direction is not None and direction != expected_direction:
@@ -201,7 +202,11 @@ def internal_front_proof_verified(
                     or any(roles[idx - 1].get("role") not in {"center_member", "center_extension"}
                            for idx in member_ids)):
                 return False
-        if (proof.get("reasons")
+        reasons_invalid = (
+            proof.get("reasons") != ["internal_front_terminal_fractal_missing"]
+            if pending_fractal else bool(proof.get("reasons"))
+        )
+        if (reasons_invalid
                 or proof.get("center_range_violations")
                 or proof.get("hard_structure_violations")
                 or proof.get("protected_structure_violations")
@@ -220,21 +225,67 @@ def internal_front_proof_verified(
             return False
         fractal = proof.get("endpoint_fractal") or {}
         expected_fractal = "bottom" if direction == "down" else "top"
-        if (fractal.get("confirmed") is not True
-                or fractal.get("type") != expected_fractal
-                or int(fractal["formed_at_bar_idx"]) != int(
-                    fractal["right_raw_end_bar_idx"])
-                or parse_datetime(fractal.get("evidence_time")) is None):
+        if pending_fractal:
+            if (fractal.get("confirmed") is not False
+                    or fractal.get("type") != expected_fractal
+                    or fractal.get("fractal_idx") is not None
+                    or fractal.get("formed_at_bar_idx") is not None
+                    or fractal.get("right_raw_end_bar_idx") is not None
+                    or fractal.get("formed_at_time") is not None
+                    or fractal.get("evidence_time") is not None
+                    or int(fractal["middle_raw_end_bar_idx"])
+                       != int(proof["native_parent_end_bar_idx"])):
+                return False
+        elif (fractal.get("confirmed") is not True
+              or fractal.get("type") != expected_fractal
+              or int(fractal["formed_at_bar_idx"]) != int(
+                  fractal["right_raw_end_bar_idx"])
+              or parse_datetime(fractal.get("evidence_time")) is None):
             return False
         return (
             proof.get("schema_version") == FRONT_PROOF_SCHEMA
             and proof.get("rule") == FRONT_PROOF_RULE
-            and proof.get("verified") is True
-            and proof.get("qualified") is True
             and proof.get("proof_revision") == internal_front_proof_revision(proof)
         )
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
+
+
+def internal_front_proof_verified(
+    proof: Mapping[str, Any], *, expected_direction: str | None = None,
+    allow_single_center: bool = False,
+) -> bool:
+    """Recheck a formal-ready front with its confirmed endpoint fractal."""
+    return (
+        proof.get("verified") is True
+        and proof.get("qualified") is True
+        and proof.get("preconfirmation_verified") is not True
+        and _internal_front_structure_verified(
+            proof,
+            expected_direction=expected_direction,
+            allow_single_center=allow_single_center,
+            pending_fractal=False,
+        )
+    )
+
+
+def internal_front_preconfirmation_verified(
+    proof: Mapping[str, Any], *, expected_direction: str | None = None,
+    allow_single_center: bool = False,
+) -> bool:
+    """Verify a watch-only front whose sole missing fact is its endpoint fractal."""
+    return (
+        proof.get("verified") is False
+        and proof.get("qualified") is False
+        and proof.get("preconfirmation_verified") is True
+        and proof.get("status") == "PENDING_ENDPOINT_FRACTAL"
+        and _internal_front_structure_verified(
+            proof,
+            expected_direction=expected_direction,
+            allow_single_center=allow_single_center,
+            pending_fractal=True,
+        )
+    )
 
 
 def _without_local_root_aliases(value: Any) -> Any:
@@ -310,7 +361,7 @@ def verify_parent_bound_internal_trend(
         report = _report_payload(authoritative_bundle)
         if (
             report.get("rule_version") != RULE_VERSION
-            or RULE_VERSION != "ver9_legal_whole_priority_v51_cold_recursive_legal_refinement"
+            or RULE_VERSION != EXPECTED_RULE_VERSION
         ):
             return _reject(proof, "internal_authoritative_bundle_rule_mismatch")
         if not klines or parse_datetime(terminal.get("as_of_bar_time")) != parse_datetime(klines[-1].get("time")):
@@ -574,6 +625,7 @@ def verify_parent_bound_internal_front(
     rust_payload: Mapping[str, Any],
     klines: Sequence[Mapping[str, Any]],
     allow_single_center: bool = False,
+    allow_pending_fractal: bool = False,
 ) -> dict[str, Any]:
     """Prove a complete internal trend at the current closed-bar frontier.
 
@@ -695,16 +747,21 @@ def verify_parent_bound_internal_front(
             and str(row.get("type") or "").lower() == expected_fractal_type
             and row.get("confirmed") is True
         ]
-        if len(fractals) != 1:
+        pending_fractal = len(fractals) == 0
+        if len(fractals) != 1 and not (pending_fractal and allow_pending_fractal):
             return reject("internal_front_terminal_fractal_missing")
-        fractal = fractals[0]
-        formed_idx = int(fractal["formed_at_bar_idx"])
-        right_idx = int((fractal.get("right") or {})["raw_end_bar_idx"])
-        middle = fractal.get("middle") or {}
-        if (not int(chain[-1]["end_bar_idx"]) < formed_idx < len(klines)
-                or formed_idx != right_idx
-                or not _same_price(middle.get(endpoint_key), chain[-1]["p2"])):
-            return reject("internal_front_terminal_fractal_bar_binding_invalid")
+        fractal: Mapping[str, Any] | None = None
+        formed_idx: int | None = None
+        right_idx: int | None = None
+        if not pending_fractal:
+            fractal = fractals[0]
+            formed_idx = int(fractal["formed_at_bar_idx"])
+            right_idx = int((fractal.get("right") or {})["raw_end_bar_idx"])
+            middle = fractal.get("middle") or {}
+            if (not int(chain[-1]["end_bar_idx"]) < formed_idx < len(klines)
+                    or formed_idx != right_idx
+                    or not _same_price(middle.get(endpoint_key), chain[-1]["p2"])):
+                return reject("internal_front_terminal_fractal_bar_binding_invalid")
         same_direction_endpoints = [
             float(row["p2"]) for row in chain[:-1]
             if _direction(row) == normalized_direction
@@ -831,11 +888,12 @@ def verify_parent_bound_internal_front(
             return reject("internal_front_complete_A_C_not_divergent", divergent=True)
 
         proof.update(
-            verified=True,
-            qualified=True,
-            status="VERIFIED_INTERNAL_TREND_FRONT_DIVERGENCE",
+            verified=not pending_fractal,
+            qualified=not pending_fractal,
+            status=("PENDING_ENDPOINT_FRACTAL" if pending_fractal
+                    else "VERIFIED_INTERNAL_TREND_FRONT_DIVERGENCE"),
             comparison_mode=("single_center_consolidation" if single_center else "multi_center_trend"),
-            reasons=[],
+            reasons=(["internal_front_terminal_fractal_missing"] if pending_fractal else []),
             native_parent_segment_idx=int(native["idx"]),
             native_origin={
                 "begin_bar_idx": int(native["begin_bar_idx"]),
@@ -858,17 +916,39 @@ def verify_parent_bound_internal_front(
             role_evidence=_without_local_root_aliases(role_payload),
             full_front_candidate=_without_local_root_aliases(full[0]),
             endpoint={"time": str(native["t2"]), "price": float(native["p2"])},
-            endpoint_fractal={
-                "type": expected_fractal_type,
-                "confirmed": True,
-                "fractal_idx": fractal.get("idx"),
-                "middle_raw_end_bar_idx": int(chain[-1]["end_bar_idx"]),
-                "formed_at_bar_idx": formed_idx,
-                "right_raw_end_bar_idx": right_idx,
-                "formed_at_time": str(klines[formed_idx].get("closed_at") or klines[formed_idx]["time"]),
-                "evidence_time": str(klines[formed_idx].get("closed_at") or klines[formed_idx]["time"]),
-            },
+            endpoint_fractal=(
+                {
+                    "type": expected_fractal_type,
+                    "confirmed": False,
+                    "fractal_idx": None,
+                    "middle_raw_end_bar_idx": int(chain[-1]["end_bar_idx"]),
+                    "formed_at_bar_idx": None,
+                    "right_raw_end_bar_idx": None,
+                    "formed_at_time": None,
+                    "evidence_time": None,
+                }
+                if pending_fractal else
+                {
+                    "type": expected_fractal_type,
+                    "confirmed": True,
+                    "fractal_idx": fractal.get("idx"),
+                    "middle_raw_end_bar_idx": int(chain[-1]["end_bar_idx"]),
+                    "formed_at_bar_idx": formed_idx,
+                    "right_raw_end_bar_idx": right_idx,
+                    "formed_at_time": str(
+                        klines[formed_idx].get("closed_at") or klines[formed_idx]["time"]
+                    ),
+                    "evidence_time": str(
+                        klines[formed_idx].get("closed_at") or klines[formed_idx]["time"]
+                    ),
+                }
+            ),
         )
+        if pending_fractal:
+            proof.update(
+                preconfirmation_verified=True,
+                native_parent_end_bar_idx=int(native["end_bar_idx"]),
+            )
         proof["proof_revision"] = internal_front_proof_revision(proof)
         return proof
     except (KeyError, TypeError, ValueError, IndexError, OverflowError):
@@ -883,6 +963,7 @@ __all__ = [
     "internal_front_stable_proof_payload",
     "internal_front_proof_revision",
     "internal_front_proof_verified",
+    "internal_front_preconfirmation_verified",
     "verify_parent_bound_internal_trend",
     "verify_parent_bound_internal_front",
 ]

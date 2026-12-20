@@ -143,6 +143,98 @@ def _nested_divergence_chain(
     return {"confirmed": bool(evidence), "failure_level": "", "reason": "", "evidence": evidence, "terminal_leg": terminal_leg}
 
 
+def _build_stroke_interval_nesting(
+    *,
+    terminal_leg: Mapping[str, Any],
+    terminal_source: Mapping[str, Any],
+    side: str,
+) -> dict[str, Any]:
+    """Inspect constituent strokes (笔) and endpoint fractals inside the terminal L0 leg."""
+    t1 = str(terminal_leg.get("t1") or "")
+    t2 = str(terminal_leg.get("t2") or "")
+    expected_dir = "down" if side == "buy" else "up"
+    try:
+        p1 = float(terminal_leg.get("p1"))
+        p2 = float(terminal_leg.get("p2"))
+    except (TypeError, ValueError):
+        return {"available": False, "reason": "terminal_leg_price_non_numeric"}
+    native_segs = [
+        dict(row)
+        for row in (terminal_source.get("segments") or [])
+        if isinstance(row, Mapping)
+    ]
+    matched_seg = next(
+        (
+            row
+            for row in native_segs
+            if str(row.get("t1") or "") == t1
+            and str(row.get("t2") or "") == t2
+            and abs(float(row.get("p1") or 0.0) - p1) <= 1e-8
+            and abs(float(row.get("p2") or 0.0) - p2) <= 1e-8
+        ),
+        None,
+    )
+    strokes_by_idx = {
+        int(row["idx"]): dict(row)
+        for row in (terminal_source.get("strokes") or [])
+        if isinstance(row, Mapping) and "idx" in row
+    }
+    if matched_seg is None:
+        constituent = [
+            row
+            for row in strokes_by_idx.values()
+            if str(row.get("t1") or "") >= t1 and str(row.get("t2") or "") <= t2
+        ]
+        constituent.sort(key=lambda r: int(r.get("idx", 0)))
+    else:
+        ids = [int(x) for x in (matched_seg.get("constituent_stroke_indices") or []) if int(x) in strokes_by_idx]
+        constituent = [strokes_by_idx[i] for i in ids]
+    fractals = [
+        dict(row)
+        for row in (terminal_source.get("fractals") or [])
+        if isinstance(row, Mapping)
+    ]
+    endpoint_fractal = next(
+        (
+            row
+            for row in fractals
+            if str(row.get("time") or row.get("t") or row.get("extreme_time") or "") == t2
+        ),
+        None,
+    )
+    if not constituent:
+        return {
+            "available": False,
+            "reason": "constituent_strokes_not_found",
+            "endpoint_fractal_present": endpoint_fractal is not None,
+        }
+    last_stroke = constituent[-1]
+    stroke_extreme_break = None
+    if len(constituent) >= 3:
+        prev_stroke = constituent[-3]
+        try:
+            stroke_extreme_break = (
+                float(last_stroke.get("p2")) < float(prev_stroke.get("p2"))
+                if expected_dir == "down"
+                else float(last_stroke.get("p2")) > float(prev_stroke.get("p2"))
+            )
+        except (TypeError, ValueError):
+            stroke_extreme_break = None
+    return {
+        "available": True,
+        "nesting_chain": "L1->L0->stroke",
+        "stroke_count": len(constituent),
+        "terminal_stroke_idx": int(last_stroke.get("idx", -1)),
+        "terminal_stroke_direction": _direction(last_stroke),
+        "terminal_stroke_matches_expected": _direction(last_stroke) == expected_dir,
+        "terminal_stroke_t2": str(last_stroke.get("t2") or ""),
+        "terminal_stroke_extreme_break": stroke_extreme_break,
+        "endpoint_fractal_confirmed": bool(
+            endpoint_fractal is not None and endpoint_fractal.get("is_sure", True) is not False
+        ),
+    }
+
+
 def promote_with_locator_confirmation(
     *,
     event: Mapping[str, Any],
@@ -151,6 +243,8 @@ def promote_with_locator_confirmation(
     as_of_root_l0_idx: int,
     input_snapshot_mode: str,
     locator_revision: str,
+    terminal_source: Mapping[str, Any] | None = None,
+    confirmation_known_at: str | None = None,
 ) -> dict[str, Any]:
     """Return a revised event; never convert nesting readiness directly to a trigger.
 
@@ -255,6 +349,10 @@ def promote_with_locator_confirmation(
         return result
     evidence_complete_root = max(terminal_roots)
     is_current_snapshot_tail = evidence_complete_root == int(as_of_root_l0_idx)
+    is_current_observation = bool(
+        str(confirmation_known_at or "").strip()
+        and not is_current_snapshot_tail
+    )
     terminal_fp = _fingerprint(terminal_leg, l0_by_root)
     confirmation_identity = {
         "event_id": str(result.get("event_id") or ""),
@@ -269,9 +367,15 @@ def promote_with_locator_confirmation(
     }
     digest = hashlib.sha256(json.dumps(confirmation_identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     result["analysis_state"] = result["state"] = "NESTING_CONFIRMED"
-    detected_at = str(terminal_leg.get("t2") or "")
-    observed_at = str(l0_by_root.get(int(as_of_root_l0_idx), {}).get("t2") or detected_at)
+    structural_detected_at = str(terminal_leg.get("t2") or "")
+    observed_at = str(
+        l0_by_root.get(int(as_of_root_l0_idx), {}).get("t2")
+        or structural_detected_at
+    )
+    detected_at = str(confirmation_known_at or structural_detected_at)
     result["detected_at"] = detected_at
+    result["structural_detected_at"] = structural_detected_at
+    result["confirmation_known_at"] = detected_at
     result["observed_at"] = observed_at
     result["evidence_complete_at_root_l0_idx"] = evidence_complete_root
     result["locator_confirmation"] = {
@@ -286,13 +390,26 @@ def promote_with_locator_confirmation(
         "divergence": divergence,
         "nested_divergence_evidence": nested_evidence,
         "confirmed_at": detected_at,
+        "structural_endpoint_at": structural_detected_at,
         "evidence_complete_at_root_l0_idx": evidence_complete_root,
         "is_current_snapshot_tail": is_current_snapshot_tail,
+        "is_current_observation": is_current_observation,
+        **(
+            {
+                "stroke_interval_nesting": _build_stroke_interval_nesting(
+                    terminal_leg=terminal_leg,
+                    terminal_source=terminal_source,
+                    side=side,
+                )
+            }
+            if isinstance(terminal_source, Mapping)
+            else {}
+        ),
     }
     result["readiness"] = {"status": "NESTING_CONFIRMED", "blocker": ""}
     result["actionability"] = (
         {"status": "ANALYSIS_ONLY", "reason": "execution_policy_not_applied"}
-        if is_current_snapshot_tail
+        if is_current_snapshot_tail or is_current_observation
         else {"status": "HISTORICAL_ANCHOR_ONLY", "reason": "locator_confirmation_precedes_current_snapshot_tail"}
     )
     result["trigger"] = {"status": "PENDING", "level": "L0", "evidence": {"locator_confirmation_id": result["locator_confirmation"]["confirmation_id"]}}

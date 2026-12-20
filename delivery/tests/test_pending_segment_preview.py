@@ -8,7 +8,8 @@ import pytest
 
 from chan_recursive_engine.pipeline.pending_segment_preview import pending_segment_preview
 from chan_recursive_engine.pipeline.same_level_delivery import (
-    _display_revision, _revision, build_l0_to_l4_delivery, write_l0_to_l4_delivery,
+    _display_revision, _manifest_revision, _revision, build_l0_to_l4_delivery,
+    write_l0_to_l4_delivery,
 )
 from chan_recursive_engine.pipeline.same_level_sidepath_contracts import (
     _expected_pending_preview, validate_l0_to_l4_sidepath_bundle,
@@ -87,6 +88,142 @@ def test_delivery_preview_contract_cache_and_extreme_forgery(tmp_path):
     rejected = validate_l0_to_l4_sidepath_bundle(damaged)
     assert not rejected["passed"]
     assert any("preview disagrees with pending source" in error for error in rejected["errors"])
+
+
+def test_delivery_publishes_only_the_connected_unconfirmed_l0_suffix_as_preview():
+    fixture = Path(__file__).parent / "fixtures" / "ver9_xauusd_l0.json"
+    source = json.loads(fixture.read_text(encoding="utf-8"))["segments"]
+    rows = [
+        {
+            **row,
+            "t1": str(row["t1"]).replace(".", "-").replace(" ", "T"),
+            "t2": str(row["t2"]).replace(".", "-").replace(" ", "T"),
+        }
+        for row in source[-20:]
+    ]
+    bundle = build_l0_to_l4_delivery(rows, symbol="XAUUSD", base_level="1M")
+
+    expected = [
+        {
+            "name": f"pending_L0_{source_idx}",
+            "t1": str(row["t1"]).replace("T", " ").replace("-", "."),
+            "p1": round(float(row["p1"]), 8),
+            "t2": str(row["t2"]).replace("T", " ").replace("-", "."),
+            "p2": round(float(row["p2"]), 8),
+            "color": "red",
+            "is_sure": False,
+            "display_only": True,
+            "line_style": "dash",
+            "direction": "up" if float(row["p2"]) > float(row["p1"]) else "down",
+            "source_level": "L0",
+            "source_lane": "watch",
+            "source_start_segment_idx": source_idx,
+            "endpoint_basis": "canonical_root_l0_unconfirmed_suffix",
+        }
+        for row, source_idx in zip(rows[-2:], (len(rows) - 1, len(rows)))
+    ]
+    assert bundle["mt5_segments_by_level"]["L0"]["preview_segments"] == expected
+    assert bundle["mt5_combined_display"]["preview_segments"]["L0"] == expected
+    assert bundle["mt5_combined_display"]["counts"]["L0_preview_segments"] == 2
+    assert bundle["manifest"]["mt5_l0_preview_contract"] == "root_l0_unconfirmed_suffix_v1"
+    assert all("T" not in row["t1"] + row["t2"] for row in expected)
+    assert all("T" in row["t1"] + row["t2"] for row in bundle["mt5_segments_by_level"]["L0"]["segments"])
+    validation = validate_l0_to_l4_sidepath_bundle(bundle)
+    assert validation["passed"], validation["errors"]
+
+    head_and_tail = [dict(row, is_sure=2 < position <= len(rows) - 2)
+                     for position, row in enumerate(rows, start=1)]
+    guarded = build_l0_to_l4_delivery(head_and_tail, symbol="XAUUSD", base_level="1M")
+    preview = guarded["mt5_segments_by_level"]["L0"]["preview_segments"]
+    assert [row["source_start_segment_idx"] for row in preview] == [
+        len(rows) - 1, len(rows)
+    ]
+
+    no_anchor = build_l0_to_l4_delivery(
+        [dict(row, is_sure=False) for row in rows], symbol="XAUUSD", base_level="1M",
+    )
+    assert no_anchor["mt5_segments_by_level"]["L0"]["preview_segments"] == []
+
+    historical = copy.deepcopy(bundle)
+    historical_manifest = historical["manifest"]
+    historical_manifest.pop("mt5_l0_preview_contract")
+    historical_manifest["algorithm_revision"] = "sha256:historical-l0-display-contract"
+    historical_l0 = historical["mt5_segments_by_level"]["L0"]
+    historical_l0["preview_segments"] = []
+    historical_l0["preview_segment_count"] = 0
+    historical_l0["revision"] = _revision({
+        "segments": historical_l0["segments"], "preview_segments": [],
+    })
+    historical_combined = historical["mt5_combined_display"]
+    historical_combined["preview_segments"]["L0"] = []
+    historical_combined["counts"]["L0_preview_segments"] = 0
+    historical_combined["revision"] = _display_revision({
+        key: value for key, value in historical_combined.items() if key != "revision"
+    })
+    historical_manifest["mt5_level_revisions"]["L0"] = historical_l0["revision"]
+    historical_manifest["revision"] = _manifest_revision({
+        key: value for key, value in historical_manifest.items()
+        if key != "revision"
+    })
+    historical_generation = historical["mt5_generation"]
+    historical_generation["manifest_revision"] = historical_manifest["revision"]
+    historical_generation["segment_level_revisions"]["L0"] = historical_l0["revision"]
+    historical_generation["combined_display_revision"] = historical_combined["revision"]
+    historical_generation["revision"] = _revision({
+        key: value for key, value in historical_generation.items() if key != "revision"
+    })
+    assert validate_l0_to_l4_sidepath_bundle(historical)["passed"]
+
+    missing_marker = copy.deepcopy(bundle)
+    marker_manifest = missing_marker["manifest"]
+    marker_manifest.pop("mt5_l0_preview_contract")
+    marker_manifest["revision"] = _manifest_revision({
+        key: value for key, value in marker_manifest.items()
+        if key != "revision"
+    })
+    marker_generation = missing_marker["mt5_generation"]
+    marker_generation["manifest_revision"] = marker_manifest["revision"]
+    marker_generation["revision"] = _revision({
+        key: value for key, value in marker_generation.items() if key != "revision"
+    })
+    marker_validation = validate_l0_to_l4_sidepath_bundle(missing_marker)
+    assert "L0 MT5: current preview contract marker is missing" in marker_validation["errors"]
+
+    damaged = copy.deepcopy(bundle)
+    damaged_l0 = damaged["mt5_segments_by_level"]["L0"]
+    damaged_l0["preview_segments"] = []
+    damaged_l0["preview_segment_count"] = 0
+    damaged_l0["revision"] = _revision({
+        "segments": damaged_l0["segments"], "preview_segments": [],
+    })
+    damaged_combined = damaged["mt5_combined_display"]
+    damaged_combined["preview_segments"]["L0"] = []
+    damaged_combined["counts"]["L0_preview_segments"] = 0
+    damaged_combined["revision"] = _display_revision({
+        key: value for key, value in damaged_combined.items() if key != "revision"
+    })
+    damaged_generation = damaged["mt5_generation"]
+    damaged_generation["segment_level_revisions"]["L0"] = damaged_l0["revision"]
+    damaged_generation["combined_display_revision"] = damaged_combined["revision"]
+    damaged_generation["revision"] = _revision({
+        key: value for key, value in damaged_generation.items() if key != "revision"
+    })
+    damaged_validation = validate_l0_to_l4_sidepath_bundle(damaged)
+    assert "L0 MT5: preview disagrees with pending source and current extreme" in damaged_validation["errors"]
+
+    missing_fields = copy.deepcopy(bundle)
+    missing_l0 = missing_fields["mt5_segments_by_level"]["L0"]
+    missing_l0.pop("preview_segments")
+    missing_l0.pop("preview_segment_count")
+    missing_l0["revision"] = _revision(missing_l0["segments"])
+    missing_generation = missing_fields["mt5_generation"]
+    missing_generation["segment_level_revisions"]["L0"] = missing_l0["revision"]
+    missing_generation["revision"] = _revision({
+        key: value for key, value in missing_generation.items() if key != "revision"
+    })
+    missing_validation = validate_l0_to_l4_sidepath_bundle(missing_fields)
+    assert "L0 MT5: current preview_segments field is missing" in missing_validation["errors"]
+    assert "L0 MT5: current preview_segment_count field is missing" in missing_validation["errors"]
 
 
 def test_countermove_uses_only_points_after_current_extreme_and_resets_on_new_high():

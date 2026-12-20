@@ -1,6 +1,9 @@
 """Compatibility entry point for the current official A-share scanner."""
 from __future__ import annotations
 
+if __name__ == "__main__":
+    raise SystemExit("A股分析与推送已停用。")
+
 import importlib.util
 from pathlib import Path
 
@@ -13,7 +16,3 @@ def main(argv: list[str] | None = None) -> int:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.main(argv)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

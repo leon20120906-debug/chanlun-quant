@@ -73,7 +73,10 @@ def test_1300_batch_rotation_preserves_raw_response_and_failed_cache(monkeypatch
     bad[0].update(year=2026, month=7, day=30, hour=13, minute=0)
     bad.insert(1, dict(bad[0]))
     bad[-1].update(open=90, high=92, low=89, close=91)
-    batches = [bad, _valid_bars()] if recover else [bad, bad, bad]
+    # The fixture cache below has no provider binding. A replacement batch
+    # must cover its earlier close as well as the new trading day.
+    replacement = [dict(_valid_bars()[0], datetime="2026-07-29 15:00", close=10.0), *_valid_bars()]
+    batches = [bad, replacement] if recover else [bad, bad, bad]
     apis = [_FakeApi([batch]) for batch in batches]
     endpoints = [(f"host-{i}", 7709) for i in range(len(apis))]
     for api, endpoint in zip(apis, endpoints):
@@ -103,6 +106,7 @@ def test_1300_batch_rotation_preserves_raw_response_and_failed_cache(monkeypatch
 
     if recover:
         rows = fetch()
+        assert rows[0]["time"] == "2026-07-29 15:00:00"
         assert rows[-1]["close"] == 10.2
         assert all("13:00" not in row["time"] and row["close"] < 90 for row in rows)
     else:

@@ -1,9 +1,6 @@
 # generated runtime
 artifacts/*
 !artifacts/.gitkeep
-!artifacts/l0_trend_visualization/
-artifacts/l0_trend_visualization/*
-!artifacts/l0_trend_visualization/*.json
 output/
 **/output/
 **/target/
@@ -59,3 +56,45 @@ archive/local_config_backup/
 .eggs/
 dist/
 build/
+
+# Windows / native extensions and generated indicators
+**/target_pyo3/
+*.exe
+*.ex5
+*.dll
+*.pyd
+*.so
+*.dylib
+*.obj
+*.pdb
+*.whl
+*.zip
+*.7z
+*.tar.gz
+.ruff_cache/
+.mypy_cache/
+# Local inputs, snapshots, settings and personal ledgers
+/.agents/
+/.codex/
+/.learnings/
+/performance_patch_backups/
+/data/
+/review/*
+!/review/*/
+/review/*/**
+!/review/*/*.py
+/rust_core/test_data/*
+!/rust_core/test_data/*.py
+/config/a_share_positions.json
+/config/*positions*.local.*
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.local.toml
+*.local.ini
+*.local.csv
+*.local.yml
+*.local.yaml
+*.local.env

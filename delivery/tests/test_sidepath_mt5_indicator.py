@@ -50,10 +50,11 @@ def test_ea_smoke_writer_imports_formal_boundary_and_exposes_help() -> None:
     assert "Write a manual mt5_ea_signal_v1" in result.stdout
 
 
-def test_sidepath_indicator_does_not_enable_formal_bsp_by_default() -> None:
+def test_sidepath_indicator_has_no_old_bsp_reader() -> None:
     source = INDICATOR.read_text(encoding="utf-8-sig")
-    assert "input bool   ShowBspSignals" not in source
-    assert "const bool   ShowBspSignals        = false;" in source
+    assert "ShowBspSignals" not in source
+    assert "_bsp_flow.json" not in source
+    assert "DrawBspEventObjectsFromArray" not in source
 
 
 def test_sidepath_center_indicator_supports_all_levels_and_generation_gate() -> None:
@@ -64,39 +65,39 @@ def test_sidepath_center_indicator_supports_all_levels_and_generation_gate() -> 
     assert 'GenerationFile = "{SYMBOL}_KL_TYPE_K_1M_generation.json"' in source
     assert "center_level_revisions" in source
     assert "RequireGenerationConsistency = true" in source
-    assert "PrepareCenterGeneration" in source
-    assert "ChanReadFilePrefix(fileName, 512, json)" in source
+    assert "CenterReadFilePrefix(fileName, 512, json)" in source
+    assert "FileReadArray(handle, bytes, 0, requested)" in source
     probe_start = source.index("string ProbeCenterRevision")
     assert source.index('if(revision != "")', probe_start) < source.index(
-        'if(!ChanReadFileText(fileName, json))', probe_start
+        'if(!CenterReadFileText(fileName, json))', probe_start
     )
     assert source.index('return ChanGetJsonValue(json, "revision");', probe_start) > source.index(
-        'if(!ChanReadFileText(fileName, json))', probe_start
+        'if(!CenterReadFileText(fileName, json))', probe_start
     )
-    assert "g_lastValidatedGenerationRevision" in source
-    assert "generationRevision == g_lastValidatedGenerationRevision" in source
-    assert "RequireGenerationConsistency && expectedRevision != \"\"" in source
-    assert "revision != expectedRevision" in source
-    draw_start = source.index("bool DrawCenterLevel")
-    assert source.index("RequireGenerationConsistency && expectedRevision != \"\"", draw_start) < source.index(
-        'if(!ChanReadFileText(fileName, json))', draw_start
-    )
+    cycle = source.split("bool CenterWorkUnit()", 1)[1].split("int OnInit()", 1)[0]
+    assert cycle.index("CenterReadGenerationMarker()") < cycle.index("CenterManifestMatchesCandidate()")
+    assert cycle.index("CenterStartReadLevel(level)") < cycle.index("CenterGenerationStillMatches()")
+    assert cycle.index("CenterGenerationStillMatches()") < cycle.index("g_centerState = CENTER_STATE_COMMIT;")
+    data = source.split("void CenterStartReadLevel(", 1)[1].split("bool CenterWriteSlotMeta(", 1)[0]
+    assert data.index("revision != expectedRevision") < data.index('ChanExtractJsonArrayByKey(g_centerParseJson, "centers")')
+    assert 'ChanExtractJsonArrayByKey(g_centerParseJson, "preview_centers")' in data
     assert "DeleteCenterLevelObjects" in source
-    assert 'ChanBuildMetaObjectName("DrawChanSidepathCenters", prefix, level)' in source
-    assert "ObjectDelete(0, metaName)" in source
     assert "[SIDE_PATH_CENTER_RUNTIME] INIT" in source
     assert "if(DeleteObjectsOnRemove)" in source
-    assert "reason != REASON_CHARTCHANGE" not in source
+    assert "reason == REASON_CHARTCHANGE" in source
 
 
 def test_sidepath_center_indicator_reconciles_sparse_stale_objects_and_labels() -> None:
     source = CENTER_INDICATOR.read_text(encoding="utf-8-sig")
-    assert "ObjectsTotal(0, 0, -1)" in source
-    assert "DeleteStaleCenterObjects(prefix, rendered, ShowCenterLabels)" in source
+    assert "ObjectsTotal(0, 0, -1)" not in source
+    assert "CenterCleanupExactBatch()" in source
+    assert "CenterCleanupFilteredBatch()" in source
+    for object_type in ("OBJ_RECTANGLE", "OBJ_TEXT", "OBJ_LABEL"):
+        assert f"return {object_type};" in source
+    assert "IsOwnedCenterBankObject(name," in source
+    assert "IsOwnedCenterLegacyObject(name)" in source
     assert 'ChanGetJsonValue(obj, "lifecycle_state")' in source
     assert "LIVE_TAIL_OPEN" in source
-    for level in range(5):
-        assert f"g_disabledCleanupL{level}" in source
 
 
 def test_combined_indicator_clears_centers_when_snapshot_level_becomes_empty() -> None:

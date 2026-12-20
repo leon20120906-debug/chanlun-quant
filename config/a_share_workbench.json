@@ -1,8 +1,9 @@
 {
   "schema_version": "a_share_workbench_config_v1",
+  "analysis_enabled": false,
   "market": "cn_sh_sz",
   "base_level": "5M",
-  "recommendation_level": "L0",
+  "recommendation_level": "L1",
   "rules_version": "current",
   "expected_algorithm_revision": "current",
   "data_source": "tdx",
@@ -10,6 +11,7 @@
   "cache_root": "var/a_share/cache",
   "output_root": "var/output/a_share_workbench",
   "state_root": "var/a_share/state/workbench",
+  "position_ledger_path": null,
   "universe_path": "delivery/config/a_share_full_universe.csv",
   "calendar_path": "rust_core/config/a_share_trading_calendar_2026.json",
   "rust_bin": "rust_core/target/release/seg_runner.exe",
@@ -24,6 +26,12 @@
   "rust_timeout_seconds": 300,
   "interval_seconds": 30,
   "max_workers": 2,
+  "local_notifications": {
+    "enabled": false,
+    "channel": "windows_toast",
+    "max_attempts": 3,
+    "retry_window_minutes": 10
+  },
   "bsp_expire_minutes": 30,
   "l0_screening_policy": {"max_event_age_bars": 48, "max_entry_gap_pct": null},
   "telegram": {"enabled": false},

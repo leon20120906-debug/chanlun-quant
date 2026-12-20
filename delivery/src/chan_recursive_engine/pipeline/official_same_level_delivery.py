@@ -210,12 +210,16 @@ def _begin_publish_transaction(
         # Serialize once.  The same bytes are atomically published below and
         # can therefore provide the receipt digest without rereading a large
         # staged JSON file after commit.
-        encoded = _json_bytes(value)
-        staged.write_bytes(encoded)
-        staged_file_hashes[str(filename)] = {
-            "sha256": "sha256:" + hashlib.sha256(encoded).hexdigest(),
-            "size": len(encoded),
-        }
+        if isinstance(value, Mapping) and value.get("schema_version") == "same_level_l0_to_l4_sidepath_bundle_v1":
+            from .streamed_receipt_json import write_pretty_bytes
+            staged_file_hashes[str(filename)] = write_pretty_bytes(staged, value)
+        else:
+            encoded = _json_bytes(value)
+            staged.write_bytes(encoded)
+            staged_file_hashes[str(filename)] = {
+                "sha256": "sha256:" + hashlib.sha256(encoded).hexdigest(),
+                "size": len(encoded),
+            }
     return {
         "root": root,
         "stage_dir": stage_dir,

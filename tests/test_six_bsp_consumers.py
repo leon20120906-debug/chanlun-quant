@@ -29,7 +29,7 @@ def _signal(code: str, *, rank: int) -> dict:
         "event_id": f"six-{code}",
         "symbol": f"sh.60000{rank}",
         "name": f"样本{code}",
-        "target_level": "L0",
+        "target_level": "L1",
         "side": side,
         "side_label": "买入" if side == "buy" else "卖出",
         "bsp_code": code,
@@ -43,6 +43,8 @@ def _signal(code: str, *, rank: int) -> dict:
         "signal_time": "2026-10-20 10:10:00",
         "signal_price": 10.1 + rank,
         "fractal_confirmation_time": "2026-10-20 10:10:00",
+        "evidence_confirmation_time": "2026-10-20 10:10:00",
+        "confirmation_time": "2026-10-20 10:10:00",
         "event_time": "2026-10-20 10:05:00",
         "event_price": 10.0 + rank,
         "state": "TRIGGERED",
@@ -107,3 +109,18 @@ def test_mql_display_contains_all_six_labels_and_side_driven_arrows() -> None:
         assert f'code == "{code}"' in source
         assert label in source
     assert "bool isBuy" in source
+    assert 'GetJsonValue(json, "analysis_path") != "v70_right_edge_live_bsp"' in source
+    assert 'GetJsonValue(row, "target_level")' in source
+
+
+def test_standalone_mql_binds_signal_to_generation_and_legacy_filename() -> None:
+    source = (REPO_ROOT / "delivery" / "mql" / "DrawChanBspChart.mq5").read_text(
+        encoding="utf-8"
+    )
+    assert '"sidepath_mt5_generation_v1"' in source
+    assert 'StringReplace(filename, "_bsp_chart.json", "_fractal_bsp.json")' in source
+    assert 'StringReplace(generationFile, "_fractal_bsp.json", "_generation.json")' in source
+    assert 'source_generation_revision") != generationRevision' in source
+    assert "generationBefore != generationAfterRead" in source
+    assert "generationAfterDraw != generationBefore" in source
+    assert 'ChanGetJsonValue(jsonAfterDraw, "revision")' in source

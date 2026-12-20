@@ -4,7 +4,7 @@ import html
 import json
 import re
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -394,99 +394,6 @@ def _setup_label(setup_type: str) -> str:
     }.get(str(setup_type or "").strip(), str(setup_type or ""))
 
 
-def _signal_id_from_event(*, symbol: str, base_level: str, event: Mapping[str, Any]) -> str:
-    parts = [
-        symbol,
-        base_level,
-        str(event.get("event_side") or ""),
-        str(event.get("event_type") or ""),
-        str(event.get("anchor_l0_segment_idx") or event.get("internal_probe_l0_segment_idx") or ""),
-        str(event.get("anchor_time") or event.get("confirmation_time") or event.get("event_time") or ""),
-    ]
-    return "_".join(part.replace(" ", "_").replace(":", "").replace(".", "").replace("-", "") for part in parts)
-
-
-def _item_from_ea_signal(ea_signal: Mapping[str, Any]) -> MT5SignalPushItem | None:
-    if str(ea_signal.get("status") or "") != "ok":
-        return None
-    signal = dict(ea_signal.get("signal") or {})
-    if str(signal.get("action") or "").strip().lower() != "enter":
-        return None
-    source_event = dict(signal.get("source_event") or {})
-    return MT5SignalPushItem(
-        symbol=str(signal.get("symbol") or ea_signal.get("symbol") or ""),
-        base_level=str(signal.get("base_level") or ea_signal.get("base_level") or ""),
-        side=str(signal.get("side") or "").strip().lower(),
-        action="enter",
-        setup_type=str(signal.get("setup_type") or source_event.get("event_type") or ""),
-        signal_id=str(signal.get("signal_id") or signal.get("id") or ""),
-        time=str(signal.get("anchor_time") or source_event.get("event_time") or ""),
-        price=_as_float(signal.get("anchor_price") or signal.get("entry_price") or source_event.get("event_price")),
-        l2_idx=0,
-        l1_segment_idx=0,
-        l0_segment_idx=_as_int(signal.get("anchor_l0_segment_idx")),
-        confirmation_source="ea_signal",
-        target_1=_as_float(signal.get("target_1") or signal.get("take_profit_1")),
-        target_2=_as_float(signal.get("target_2") or signal.get("take_profit_2")),
-        target_3=_as_float(signal.get("target_3")),
-        stop_loss=_as_float(signal.get("stop_loss")),
-    )
-
-
-def _items_from_bsp_flow(bsp_flow: Mapping[str, Any], *, symbol: str, base_level: str) -> list[MT5SignalPushItem]:
-    items: list[MT5SignalPushItem] = []
-    containers = [dict(item) for item in bsp_flow.get("recent_cases") or []]
-    selected_case = dict(bsp_flow.get("selected_case") or {})
-    if selected_case:
-        containers.append(selected_case)
-    seen: set[str] = set()
-    for case in containers:
-        parent_l2 = dict(case.get("parent_l2") or {})
-        l2_idx = _as_int(parent_l2.get("idx"))
-        for raw_event in case.get("l0_event_analysis") or []:
-            event = dict(raw_event or {})
-            action = str(event.get("entry_action") or "").strip().lower()
-            if action not in {"enter", "prepare"}:
-                continue
-            if event.get("realtime_tradeable") is False:
-                continue
-            signal_id = _signal_id_from_event(symbol=symbol, base_level=base_level, event=event)
-            if signal_id in seen:
-                continue
-            seen.add(signal_id)
-            items.append(
-                MT5SignalPushItem(
-                    symbol=str(symbol),
-                    base_level=str(base_level),
-                    side=str(event.get("event_side") or "").strip().lower(),
-                    action=action,
-                    setup_type=str(event.get("event_type") or ""),
-                    signal_id=signal_id,
-                    time=str(event.get("anchor_time") or event.get("confirmation_time") or event.get("event_time") or ""),
-                    price=_as_float(event.get("anchor_price") or event.get("confirmation_price") or event.get("event_price")),
-                    l2_idx=l2_idx,
-                    l1_segment_idx=_as_int(event.get("l1_segment_idx")),
-                    l0_segment_idx=_as_int(
-                        event.get("anchor_l0_segment_idx")
-                        or event.get("internal_end_l0_segment_idx")
-                        or event.get("internal_probe_l0_segment_idx")
-                    ),
-                    confirmation_source=(
-                        "internal_end"
-                        if bool(event.get("internal_end_ready"))
-                        else "internal_probe"
-                        if bool(event.get("internal_probe_ready"))
-                        else "l0_path"
-                    ),
-                    target_1=_as_float(event.get("target_1")),
-                    target_2=_as_float(event.get("target_2")),
-                    target_3=_as_float(event.get("target_3")),
-                    stop_loss=_as_float(event.get("stop_loss")),
-                )
-            )
-    return items
-
-
 def _signal_age_minutes(*, signal_time: str, latest_market_time: datetime | None) -> float | None:
     if latest_market_time is None:
         return None
@@ -545,6 +452,53 @@ def _signal_age_limit_by_action(config: Mapping[str, Any] | None = None) -> dict
     }
 
 
+def _item_from_live_bsp_snapshot(
+    payload: Mapping[str, Any] | None,
+    *,
+    symbol: str,
+    base_level: str,
+) -> MT5SignalPushItem | None:
+    if not isinstance(payload, Mapping):
+        return None
+    if payload.get("schema_version") != "chan_live_bsp_snapshot_v1":
+        return None
+    reconciled = payload.get("journal_reconciliation") or {}
+    if not isinstance(reconciled, Mapping) or reconciled.get("emit_alert") is not True:
+        return None
+    primary = (payload.get("dimension_2_bsp_expectation") or {}).get("primary") or {}
+    stage = str(primary.get("stage") or "")
+    if stage not in {"TRIGGERED", "DIVERGENCE_WARNING"}:
+        return None
+    side = str(primary.get("side") or "").lower()
+    if side not in {"buy", "sell"}:
+        return None
+    bsp_type = str(primary.get("bsp_type") or "")
+    formal = stage == "TRIGGERED" and primary.get("formal_trend_bsp") is True and bsp_type in {
+        "1B", "1S", "2B", "2S", "3B", "3S", "2B+3B", "2S+3S",
+    }
+    action = "enter" if formal else "prepare"
+    as_of_time = str(payload.get("as_of_time") or "")
+    price = _as_float(payload.get("as_of_price"), 0.0)
+    if not bsp_type or not as_of_time or price <= 0.0:
+        return None
+    inv_price = _as_float(primary.get("invalidation_price"), 0.0)
+    return MT5SignalPushItem(
+        symbol=str(payload.get("symbol") or symbol),
+        base_level=str(payload.get("base_level") or base_level),
+        side=side,
+        action=action,
+        setup_type=bsp_type,
+        signal_id=str(reconciled.get("alert_token") or reconciled.get("setup_key") or ""),
+        time=_normalize_signal_time(as_of_time),
+        price=price,
+        l2_idx=0,
+        l1_segment_idx=0,
+        l0_segment_idx=0,
+        confirmation_source="ea_signal",
+        stop_loss=inv_price,
+    )
+
+
 def collect_mt5_signal_items_from_manifest(
     manifest: Mapping[str, Any],
     *,
@@ -568,27 +522,28 @@ def collect_mt5_signal_items_from_manifest(
         symbol = str(job_manifest.get("symbol") or result.get("symbol") or "")
         base_level = str(job_manifest.get("base_level") or result.get("base_level") or "")
         latest_market_time = _parse_datetime(dict(job_manifest.get("actual_range") or {}).get("end"))
+        # The manifest clock stores bar open; V70 signals store bar close.
+        if latest_market_time is not None:
+            minutes = {"1M": 1, "5M": 5, "15M": 15, "30M": 30, "60M": 60, "1H": 60, "4H": 240, "1D": 1440}
+            latest_market_time += timedelta(minutes=minutes.get(base_level.upper().removeprefix("KL_TYPE_K_"), 0))
         market_gap = _market_clock_gap_minutes(manifest_clock_time=manifest_clock_time, latest_market_time=latest_market_time)
         if market_gap_limit is not None and (market_gap is None or market_gap < 0 or market_gap > market_gap_limit):
             continue
-        ea_path = str(files.get("local_ea_signal_json") or "")
-        bsp_path = str(files.get("local_bsp_flow_json") or "")
-        ea_item = _item_from_ea_signal(_load_json(ea_path)) if ea_path else None
-        if ea_item is not None and ea_item.action in allowed_actions:
-            age_minutes = _signal_age_minutes(signal_time=ea_item.time, latest_market_time=latest_market_time)
-            age_limit = age_limits.get(ea_item.action)
-            if age_limit is not None and (age_minutes is None or age_minutes < 0 or age_minutes > age_limit):
-                ea_item = None
-        if ea_item is not None:
-            collected.append(_annotate_item_clock(ea_item, manifest_clock_time=manifest_clock_time, latest_market_time=latest_market_time))
-        if bsp_path:
-            for item in _items_from_bsp_flow(_load_json(bsp_path), symbol=symbol, base_level=base_level):
-                if item.action in allowed_actions:
-                    age_minutes = _signal_age_minutes(signal_time=item.time, latest_market_time=latest_market_time)
-                    age_limit = age_limits.get(item.action)
-                    if age_limit is not None and (age_minutes is None or age_minutes < 0 or age_minutes > age_limit):
-                        continue
-                    collected.append(_annotate_item_clock(item, manifest_clock_time=manifest_clock_time, latest_market_time=latest_market_time))
+        # Read only the path returned by the committed V70 publication.
+        # Cache hits and legacy manifests have no such path.
+        live_bsp_path = str(files.get("local_live_bsp_json") or "")
+        if live_bsp_path:
+            live_payload = _load_json(live_bsp_path)
+            if not isinstance(live_payload, Mapping) or live_payload.get("analysis_path") != "v70_right_edge_live_bsp":
+                continue
+            if live_payload.get("symbol") != symbol or live_payload.get("base_level") != base_level:
+                continue
+            live_item = _item_from_live_bsp_snapshot(live_payload, symbol=symbol, base_level=base_level)
+            if live_item is not None and live_item.action in allowed_actions:
+                age_minutes = _signal_age_minutes(signal_time=live_item.time, latest_market_time=latest_market_time)
+                age_limit = age_limits.get(live_item.action)
+                if age_limit is None or (age_minutes is not None and 0 <= age_minutes <= age_limit):
+                    collected.append(_annotate_item_clock(live_item, manifest_clock_time=manifest_clock_time, latest_market_time=latest_market_time))
     dedup: dict[str, MT5SignalPushItem] = {}
     rank = {"enter": 0, "prepare": 1}
     source_rank = {"internal_end": 0, "ea_signal": 1, "internal_probe": 2, "l0_path": 3}
@@ -620,7 +575,7 @@ def render_mt5_signal_message(items: Sequence[MT5SignalPushItem]) -> str:
         "<b>MT5买卖点信号</b>",
         f"进：{len(enter)}｜备：{len(prepare)}",
     ]
-    for title, rows in (("【进】当前可执行", enter), ("【备】观察信号", prepare)):
+    for title, rows in (("【进】当下已触发（仅提示）", enter), ("【备】观察信号", prepare)):
         lines.extend(["", f"<b>{title}</b>"])
         if rows:
             for idx, item in enumerate(rows, start=1):

@@ -1,6 +1,6 @@
-# 自动化工具使用边界（V51）
+# 自动化工具使用边界（V71 R4F）
 
-权威入口是 `chan_recursive_engine.production_api`；当前正式规则必须精确等于 `ver9_legal_whole_priority_v51_cold_recursive_legal_refinement`。不要从 `rust_core` 直接导入 `chan_recursive_engine.pipeline`。
+权威入口是 `chan_recursive_engine.production_api`；固定 18 品种入口必须使用 `ver9_v71_r4f_guarded_chronological`，普通调用保留 V70.0.1。不要从 `rust_core` 直接导入 `chan_recursive_engine.pipeline`。
 
 源包包含 Python/Rust/MQL5 核心、配置模板、固定 18 品种配置、安装器和自检。它不包含行情、运行状态、生产回执、个人 MT5 路径、凭据、缓存或离线依赖 wheelhouse。
 

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 from .hierarchy import segment_net_direction
-from .l1_profile import L1Center, detect_l1_centers
+from .l1_centers import L1Center, detect_l1_centers
 from .macd_divergence import aggregate_leg_macd_metrics, compare_leg_macd_divergence, leg_macd_value_evidence
 
 
@@ -325,92 +325,6 @@ class L0PathProfile:
         return payload
 
 
-@dataclass
-class L0BSPScanStep:
-    step_idx: int
-    upto_segment_idx: int
-    upto_segment_name: str
-    profile: L0PathProfile
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "step_idx": int(self.step_idx),
-            "upto_segment_idx": int(self.upto_segment_idx),
-            "upto_segment_name": str(self.upto_segment_name),
-            "profile": self.profile.to_dict(),
-        }
-
-
-@dataclass
-class L0BSPEvent:
-    event_idx: int
-    parent_l1_segment_idx: int | None
-    parent_l1_name: str
-    l1_dir: str
-    side: str
-    bsp_type: str
-    phase: str
-    segment_idx: int
-    segment_name: str
-    endpoint: str
-    event_time: str
-    event_price: float
-    reference_center_idx: int | None = None
-    center_core_low: float | None = None
-    center_core_high: float | None = None
-    center_edge_position: str = ""
-    divergence_evidence: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "event_idx": int(self.event_idx),
-            "parent_l1_segment_idx": self.parent_l1_segment_idx,
-            "parent_l1_name": str(self.parent_l1_name),
-            "l1_dir": str(self.l1_dir),
-            "side": str(self.side),
-            "bsp_type": str(self.bsp_type),
-            "phase": str(self.phase),
-            "segment_idx": int(self.segment_idx),
-            "segment_name": str(self.segment_name),
-            "endpoint": str(self.endpoint),
-            "event_time": str(self.event_time),
-            "event_price": round(float(self.event_price), 8),
-            "center_edge_position": str(self.center_edge_position),
-        }
-        if self.reference_center_idx is not None:
-            payload["reference_center_idx"] = int(self.reference_center_idx)
-        if self.center_core_low is not None and self.center_core_high is not None:
-            payload["reference_center_core_range"] = {
-                "zd": round(float(self.center_core_low), 8),
-                "zg": round(float(self.center_core_high), 8),
-            }
-        if self.divergence_evidence:
-            payload["divergence_evidence"] = dict(self.divergence_evidence)
-        return payload
-
-
-@dataclass
-class L0BSPHistory:
-    parent_l1_segment_idx: int | None
-    parent_l1_name: str
-    l1_dir: str
-    child_l0_segment_count: int
-    steps: list[L0BSPScanStep] = field(default_factory=list)
-    events: list[L0BSPEvent] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "parent_l1_segment_idx": self.parent_l1_segment_idx,
-            "parent_l1_name": str(self.parent_l1_name),
-            "l1_dir": str(self.l1_dir),
-            "child_l0_segment_count": int(self.child_l0_segment_count),
-            "step_count": int(len(self.steps)),
-            "event_count": int(len(self.events)),
-            "steps": [item.to_dict() for item in self.steps],
-            "events": [item.to_dict() for item in self.events],
-        }
-
-
 def build_l0_path_profile_from_parent(
     *,
     parent_segment: Mapping[str, Any],
@@ -503,90 +417,4 @@ def build_l0_path_profile_from_parent(
         event_time=event_time,
         event_price=event_price,
         macd_evidence=dict((compare_payload or {}).get("evidence") or {}),
-    )
-
-
-def scan_l0_bsp_history_for_parent(
-    *,
-    parent_segment: Mapping[str, Any],
-    child_segments: Sequence[Mapping[str, Any]],
-    macd_metrics_by_segment_idx: Mapping[int, Mapping[str, Any]] | None = None,
-    config: Mapping[str, Any] | None = None,
-) -> L0BSPHistory:
-    rows = [dict(item) for item in child_segments]
-    parent_idx = _segment_idx(parent_segment)
-    parent_name = str(parent_segment.get("name") or "")
-    parent_dir = segment_net_direction(parent_segment)
-    steps: list[L0BSPScanStep] = []
-    events: list[L0BSPEvent] = []
-    first_class_seen: set[str] = set()
-
-    for end_pos in range(len(rows)):
-        partial = rows[: end_pos + 1]
-        partial_metric_idx = {
-            int(key): value
-            for key, value in (macd_metrics_by_segment_idx or {}).items()
-            if int(key) in {_segment_idx(item, fallback=pos) for pos, item in enumerate(partial)}
-        }
-        profile = build_l0_path_profile_from_parent(
-            parent_segment=parent_segment,
-            child_segments=partial,
-            reason="",
-            macd_metrics_by_segment_idx=partial_metric_idx if partial_metric_idx else None,
-            config=config,
-        )
-        latest_segment = partial[-1]
-        latest_idx = _segment_idx(latest_segment, fallback=end_pos)
-        steps.append(
-            L0BSPScanStep(
-                step_idx=int(end_pos + 1),
-                upto_segment_idx=int(latest_idx),
-                upto_segment_name=str(latest_segment.get("name") or ""),
-                profile=profile,
-            )
-        )
-
-        if not profile.confirmed or profile.event_segment_idx is None:
-            continue
-        bsp_key = f"{profile.expected_side}:{profile.expected_bsp_type}"
-        if bsp_key in first_class_seen:
-            continue
-        first_class_seen.add(bsp_key)
-        reference_center = next(
-            (
-                center
-                for center in profile.centers
-                if int(center.center_idx) == int(profile.reference_center_idx or -1)
-            ),
-            profile.centers[-1] if profile.centers else None,
-        )
-        events.append(
-            L0BSPEvent(
-                event_idx=int(len(events) + 1),
-                parent_l1_segment_idx=parent_idx,
-                parent_l1_name=parent_name,
-                l1_dir=parent_dir,
-                side=str(profile.expected_side),
-                bsp_type=str(profile.expected_bsp_type),
-                phase="first_class_divergence",
-                segment_idx=int(profile.event_segment_idx),
-                segment_name=str(profile.event_segment_name),
-                endpoint=str(profile.event_endpoint or "p2"),
-                event_time=str(profile.event_time),
-                event_price=float(profile.event_price),
-                reference_center_idx=reference_center.center_idx if reference_center is not None else None,
-                center_core_low=reference_center.core_low if reference_center is not None else None,
-                center_core_high=reference_center.core_high if reference_center is not None else None,
-                center_edge_position=str(profile.center_edge_position),
-                divergence_evidence=dict(profile.macd_evidence),
-            )
-        )
-
-    return L0BSPHistory(
-        parent_l1_segment_idx=parent_idx,
-        parent_l1_name=parent_name,
-        l1_dir=str(parent_dir),
-        child_l0_segment_count=int(len(rows)),
-        steps=steps,
-        events=events,
     )

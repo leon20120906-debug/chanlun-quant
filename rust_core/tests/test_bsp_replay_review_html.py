@@ -5,7 +5,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT.parents[1] / "scripts" / "replay_bsp_online_prefixes.py"
+SCRIPT = ROOT.parent / "scripts" / "replay_bsp_online_prefixes.py"
 
 
 def _module():
@@ -180,6 +180,63 @@ def test_review_html_contains_actual_prefix_l0_l1_center_and_bsp_chart() -> None
     assert '"event_id": "formal-final"' in rendered
     assert "2026-01-01 09:05:00" in rendered
     assert "2026-01-01 09:06:00" in rendered
+
+
+def test_review_keeps_both_structure_events_and_draws_one_merged_opportunity() -> None:
+    replay = _module()
+    clock = {"as_of_bar_close_time": "2026-01-01 09:08:00"}
+    event = {
+        "side": "buy",
+        "event_price": 101.5,
+        "event_time": "2026-01-01 09:05:00",
+        "analysis_state": "NESTING_CONFIRMED",
+        "critical_leg": {"root_l0_segment_indices": [1]},
+    }
+    second = {**event, "event_id": "event-two", "bsp_code": "2B"}
+    third = {**event, "event_id": "event-three", "bsp_code": "3B"}
+    source_events = [
+        {"event_id": "event-two", "bsp_code": "2B", "event": second,
+         "first_seen_time": "2026-01-01 09:06:00", "confirmed_at": "2026-01-01 09:07:00"},
+        {"event_id": "event-three", "bsp_code": "3B", "event": third,
+         "first_seen_time": "2026-01-01 09:08:00", "confirmed_at": "2026-01-01 09:08:00"},
+    ]
+    signal = {
+        "event_id": "event-two", "signal_id": "signal-one", "opportunity_id": "opportunity-one",
+        "bsp_code": "2B", "bsp_codes": ["2B", "3B"], "merged_bsp_code": "2B+3B",
+        "first_seen_time": "2026-01-01 09:06:00", "evidence_complete_time": "2026-01-01 09:07:00",
+        "signal_time": "2026-01-01 09:07:00", "source_events": source_events,
+        "second_third_merge": {"center_id": "center-one"},
+    }
+    state = {
+        "outbox": [signal], "current_signals": [],
+    }
+    snapshot = replay.build_review_snapshot(
+        clock=clock,
+        official={"levels": {"L0": {"segments": [{
+            "idx": 1, "direction": "up", "p1": 100, "p2": 103,
+            "source_root_l0_segment_indices": [1],
+        }]}}},
+        bsp={"events": [second], "opportunity_evidence_updates": [third]},
+        state=state,
+    )
+
+    assert {row["bsp_code"] for row in snapshot["events"]} == {"2B", "3B"}
+    assert snapshot["current_signals"] == []
+    assert snapshot["opportunity_evidence_updates"] == [third]
+    for row, source in zip(snapshot["events"], source_events):
+        assert row["online_opportunity_id"] == "opportunity-one"
+        assert row["online_bsp_codes"] == ["2B", "3B"]
+        assert row["online_first_seen_time"] == source["first_seen_time"]
+        assert row["online_evidence_complete_time"] == source["confirmed_at"]
+        assert row["online_signal_time"] == "2026-01-01 09:07:00"
+        assert row["online_source_events"] == source_events
+    html = replay.render_online_review_html(state, {}, title="合一", review_snapshots=[snapshot])
+    assert html.count("class='formal-marker realtime-marker'") == 1
+    assert "2B+3B（结构 2B）" in html and "2B+3B（结构 3B）" in html
+    assert '"event_id": "event-three"' in html
+    assert "structure=2026-01-01 09:05:00" in html
+    assert "signal=2026-01-01 09:07:00" in html
+    assert "3B@2026-01-01 09:08:00" in html
 
 
 def test_causal_audit_checks_nested_center_and_confirmation_roots() -> None:

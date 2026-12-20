@@ -636,6 +636,7 @@ def _load_current_sidepath_bundle(output_dir: Path, stub: str) -> dict[str, Any]
                 "schema_version": evidence.get("report_schema_version"),
                 "symbol": evidence.get("report_symbol"),
                 "requested_max_level": evidence.get("requested_max_level"),
+                **({"output_scope": evidence["output_scope"]} if "output_scope" in evidence else {}),
                 "rules": evidence.get("report_rules"),
                 "highest_materialized_level": evidence.get(
                     "highest_materialized_level"

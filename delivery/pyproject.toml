@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chan-recursive-engine"
-version = "0.51.0"
+dynamic = ["version"]
 description = "Independent recursive Chan structure engine"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -33,6 +33,9 @@ chan-recursive-mt5-sync = "chan_recursive_engine.cli.mt5_periodic_sync:main"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
+
+[tool.setuptools.dynamic]
+version = {attr = "chan_recursive_engine._release.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

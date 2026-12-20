@@ -6,6 +6,7 @@ forward; a strict price break removes them.
 """
 from __future__ import annotations
 
+import math
 from copy import deepcopy
 from typing import Any, Mapping, Sequence
 
@@ -16,6 +17,36 @@ from chan_recursive_engine.production_api import canonical_revision
 def _revision(record: Mapping[str, Any]) -> str:
     return canonical_revision({key: value for key, value in record.items()
                                if key != "anchor_revision"})
+
+
+def first_class_geometry_key(
+    symbol: Any, base_level: Any, code: Any, leg: Mapping[str, Any],
+) -> str | None:
+    """Stable observation lookup only. Current anchor proof also binds the roots."""
+    try:
+        start = parse_datetime(leg.get("t1"))
+        end = parse_datetime(leg.get("t2"))
+        p1, p2 = float(leg["p1"]), float(leg["p2"])
+        if (code not in {"1B", "1S"} or not symbol or not base_level
+                or start is None or end is None or start >= end
+                or not math.isfinite(p1) or not math.isfinite(p2)):
+            return None
+        return canonical_revision([
+            str(symbol).strip().upper(), str(base_level).strip().upper(), code,
+            start.isoformat(), p1, end.isoformat(), p2,
+        ])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def first_class_observation_key(event: Mapping[str, Any]) -> str | None:
+    internal = (event.get("signal_evidence") or {}).get("internal") or {}
+    origin = internal.get("native_origin") or {}
+    return first_class_geometry_key(
+        event.get("symbol"), event.get("base_level"), event.get("bsp_code"),
+        {"t1": origin.get("t1"), "p1": origin.get("p1"),
+         "t2": event.get("event_time"), "p2": event.get("event_price")},
+    )
 
 
 def _intact(record: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> bool:

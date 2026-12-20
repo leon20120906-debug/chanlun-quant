@@ -1,0 +1,12 @@
+[package]
+name = "candidate_binding"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "_candidate_binding"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "=0.23.5", features = ["extension-module"] }

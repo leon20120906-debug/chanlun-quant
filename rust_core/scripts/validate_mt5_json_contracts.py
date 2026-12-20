@@ -7,12 +7,15 @@ from pathlib import Path
 from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_DELIVERY_SRC = _REPO_ROOT / "delivery" / "src"
 _RUST_SRC = _REPO_ROOT / "rust_core" / "src"
-if str(_RUST_SRC) not in sys.path:
-    sys.path.insert(0, str(_RUST_SRC))
-if str(_DELIVERY_SRC) not in sys.path:
-    sys.path.insert(0, str(_DELIVERY_SRC))
+while str(_RUST_SRC) in sys.path:
+    sys.path.remove(str(_RUST_SRC))
+sys.path.insert(0, str(_RUST_SRC))
+
+from mt5_rule_source import activate_mt5_rule_source  # noqa: E402
+
+activate_mt5_rule_source(_REPO_ROOT)
+
 from chan_recursive_engine.production_api import (  # noqa: E402
     expected_mt5_output_files,
     validate_mt5_output_contract,

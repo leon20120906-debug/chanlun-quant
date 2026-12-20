@@ -1,4 +1,4 @@
-# V51 MT5 同步流程
+# V71 R4F MT5 同步流程
 
 固定正式入口：`run_mt5_sync_18_once.cmd` 与 `run_mt5_sync_18_half_hourly.cmd`。旧 `.bat` 名称只做兼容委托。入口设置 ver9/legacy_compatible、pending_only 和最近两条 L2 窗口，先运行 `rust_core/scripts/verify_mt5_runtime.py`；预检不通过不会启动同步。
 
@@ -24,4 +24,7 @@ Push-Location rust_core
 Pop-Location
 ```
 
-指标显式复制：`.\.venv\Scripts\python.exe delivery\scripts\setup_new_machine.py --install-indicator`。随后在 MetaEditor 打开打印的 `indicator_dir`（终端 `MQL5/Indicators/Free Indicators`）里的两份 sidepath 指标源码，按 F7 编译；确认 `.ex5` 在该终端目录，刷新导航器再加载。只在项目目录编译不会把产物自动安装到终端；核心包不携带旧 `.ex5`。
+指标显式复制：`.\.venv\Scripts\python.exe delivery\scripts\setup_new_machine.py --install-indicator`。随后在 MetaEditor 打开打印的 `indicator_dir`（终端 `MQL5/Indicators/Free Indicators`）里的三份指标源码 `DrawChanLinesv1_v2.mq5`、`DrawChanSidepathCentersL0L4.mq5` 和 `DrawChanBspChart.mq5`，按 F7 编译；确认 `.ex5` 在该终端目录，刷新导航器再加载。只在项目目录编译不会把产物自动安装到终端；核心包不携带旧 `.ex5`。
+
+
+[新版观察框、连接监控和提醒机制](../../docs/V71_R4F.md) · [Git 同步及回退](../../docs/GIT.md)

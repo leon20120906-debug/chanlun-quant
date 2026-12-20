@@ -53,6 +53,11 @@ def _successful_worker(job: dict) -> dict:
     return {"symbol": job["symbol"], "status": "ok", "ok": True}
 
 
+def _slow_successful_worker(job: dict) -> dict:
+    time.sleep(0.15)
+    return {"symbol": job["symbol"], "status": "ok", "ok": True}
+
+
 def _mixed_worker(job: dict) -> dict:
     return _sleep_with_descendant(job) if job["symbol"] == "SLOW" else _successful_worker(job)
 
@@ -147,6 +152,22 @@ def test_abrupt_worker_without_payload_releases_slot():
     assert by_symbol["ABRUPT"]["status"] == "failed"
     assert "without returning a result" in by_symbol["ABRUPT"]["error"]
     assert by_symbol["FAST"]["status"] == "ok"
+
+
+def test_disabled_analysis_timeouts_allow_slow_router_worker_to_finish():
+    results = _run_jobs_supervised(
+        [{
+            "symbol": "SLOW_OK",
+            "base_level": "1M",
+            "analysis_timeouts_enabled": False,
+            "final_job_wall_timeout_seconds": 0.05,
+        }],
+        _slow_successful_worker,
+        max_workers=1,
+        timeout=0.05,
+    )
+    assert results[0]["status"] == "ok"
+    assert results[0]["ok"] is True
 
 
 def test_run_cycle_routes_positive_timeout_to_supervisor(tmp_path, monkeypatch):

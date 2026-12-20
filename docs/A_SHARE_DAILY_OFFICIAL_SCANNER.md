@@ -1,6 +1,33 @@
-# 沪深 A 股每日正式规则扫描
+# 沪深 A 股 5 分钟当下选股
 
-## 入口
+当前入口为项目根目录的 `run_a_share_l0.cmd`。普通手动运行只写本地报告。Codex 工作日 16:00（北京时间）通过专用参数 `--daily` 启动自动选股，并向原 Telegram 收件人发送当日买点正文和图册。
+
+## 自动收盘任务
+
+交易日先核验日历、封存代码和原生组件，再从通达信更新沪深股票池。只分析 15:00 已收盘的 5 分钟数据。非交易日跳过，未知日期阻断。定时任务不读取持仓，不扫描卖点。正文与图册只收录同一份确认买点名单，缺少实际一类点记录时不回溯补二类点。个股失败单列，零成功时不发送选股结果。有效数据下无买点也会发空名单。
+
+每日目录为 `var/output/a_share_current_l0/daily/YYYY-MM-DD`。程序保留当日股票池、逐股结果、`body.txt`、`daily_buy_charts.html` 和回执。首次启动即预留当日目录，重复启动只返回已有状态。查看 `run_receipt.json` 和 `progress-*.json` 跟踪任务。发送不确定时不得重复启动、重发或删除目录。仅在成功后用 `request.json` 绑定的冻结脚本复核。
+
+```powershell
+python -B -E -X utf8 "<bundle_root>\scripts\a_share\current_daily.py" --verify-only "<当日目录>"
+```
+
+## 手动查看
+
+```powershell
+.\run_a_share_l0.cmd
+.\run_a_share_l0.cmd --offline --symbols 600000 000001
+.\run_a_share_l0.cmd --positions "D:\自己的目录\positions.json"
+```
+
+- 缺省优先使用最近一次收盘任务的沪深股票池并刷新行情。`--symbols` 限定股票，`--offline` 只读缓存。仅使用交易日历对应的最新已收盘 5 分钟行情，至少 800 根。缺数据或行情滞后会单列失败。
+- 只判当前 L0 走势，检查末段内部笔背驰及分型和 MACD。只推荐确认点，单中枢盘整背驰只观察。二类点依赖本入口此前实际确认的一类点，首次运行不回溯补点。
+- 未指定真实持仓账本时只查买点。持仓文件格式见 [示例](../config/a_share_positions.example.json)。请填入实际持仓、可卖数量和有效期，成交后及时更新。只有该股在判定前已持有、当前仍可卖、账本在判定及出报告时都有效，才会列出持仓卖点。
+- 本地结果见 `var/output/a_share_current_l0/latest.md` 和 `latest.json`，`state` 只保留识别二类点所需的一类点证据。可用 `--output-dir` 隔离报告和状态。跨越新收盘时复核入选股票，已过时的结果不推荐。全池初筛期间新出现的点可能要等下次扫描。
+
+## 旧版每日扫描记录（入口已停用）
+
+下文仅供核对旧报告。旧配置和命令不适用于当前手动选股。
 
 ```powershell
 python scripts\a_share\run_daily_recommendation.py `

@@ -5,6 +5,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -37,6 +38,182 @@ class _FakeMt5:
             {"time": int(start.timestamp()), "open": 9.0, "high": 9.0, "low": 9.0, "close": 9.0, "tick_volume": 9},
             {"time": int(end.timestamp()), "open": 7.0, "high": 7.0, "low": 7.0, "close": 7.0, "tick_volume": 7},
         ]
+
+
+def test_auto_terminal_binding_and_connection_require_explicit_positive_identity(tmp_path):
+    executable = tmp_path / "terminal64.exe"
+    executable.write_bytes(b"MZ")
+
+    class Terminal:
+        def __init__(self, connected=True):
+            self.connected = connected
+        def terminal_info(self):
+            return SimpleNamespace(path=str(tmp_path), connected=self.connected)
+        def account_info(self):
+            return SimpleNamespace(login=7, server="offline")
+        def last_error(self):
+            return (-6, "Terminal: Authorization failed")
+
+    assert broker._bound_terminal_executable(Terminal(), "") == executable.resolve()
+    assert broker._terminal_connected(Terminal(), executable)[0] is True
+    missing = Terminal()
+    missing.terminal_info = lambda: SimpleNamespace(path=str(tmp_path))
+    assert broker._terminal_connected(missing, executable)[0] is False
+    assert broker._terminal_connected(Terminal(False), executable)[0] is False
+
+
+def test_bound_terminal_reconnect_is_bounded_and_never_supplies_credentials(tmp_path, monkeypatch):
+    executable = tmp_path / "terminal64.exe"
+    executable.write_bytes(b"MZ")
+
+    class Terminal:
+        def __init__(self):
+            self.calls = []
+            self.connected = False
+            self.shutdowns = 0
+        def initialize(self, *args, **kwargs):
+            self.calls.append((args, kwargs))
+            if len(self.calls) == 1:
+                return False
+            self.connected = True
+            return True
+        def terminal_info(self):
+            return SimpleNamespace(path=str(tmp_path), connected=self.connected)
+        def account_info(self):
+            return SimpleNamespace(login=7, server="offline")
+        def last_error(self):
+            return (-6, "Terminal: Authorization failed")
+        def shutdown(self):
+            self.shutdowns += 1
+
+    terminal = Terminal()
+    monkeypatch.setattr(broker, "_is_bound_terminal_running", lambda path: path == executable)
+    attempts = broker._initialize_bound_mt5(
+        terminal, executable, deadline=time.monotonic() + 2, delays=(0,),
+        account_identity=(7, "offline"),
+    )
+    assert attempts == 2 and terminal.shutdowns == 1
+    assert all(args == (str(executable),) for args, _ in terminal.calls)
+    assert all(set(kwargs) == {"timeout"} for _, kwargs in terminal.calls)
+
+
+def test_bound_terminal_reconnect_does_not_retry_unclassified_error(tmp_path, monkeypatch):
+    executable = tmp_path / "terminal64.exe"
+    executable.write_bytes(b"MZ")
+
+    class Terminal:
+        def __init__(self):
+            self.calls = 0
+        def initialize(self, *args, **kwargs):
+            self.calls += 1
+            return False
+        def last_error(self):
+            return (-2, "invalid parameters")
+        def shutdown(self):
+            pass
+
+    terminal = Terminal()
+    monkeypatch.setattr(broker, "_is_bound_terminal_running", lambda path: True)
+    with pytest.raises(broker.Mt5BrokerConnectionUnavailable, match="reconnect failed"):
+        broker._initialize_bound_mt5(
+            terminal, executable, deadline=time.monotonic() + 2,
+            account_identity=(7, "offline"), delays=(0, 0),
+        )
+    assert terminal.calls == 1
+
+
+def test_bound_terminal_reconnect_rejects_account_or_server_switch(tmp_path, monkeypatch):
+    executable = tmp_path / "terminal64.exe"
+    executable.write_bytes(b"MZ")
+
+    class Terminal:
+        def __init__(self):
+            self.calls = 0
+        def initialize(self, *args, **kwargs):
+            self.calls += 1
+            return True
+        def terminal_info(self):
+            return SimpleNamespace(path=str(tmp_path), connected=True)
+        def account_info(self):
+            return SimpleNamespace(login=8, server="other")
+        def shutdown(self):
+            pass
+
+    terminal = Terminal()
+    monkeypatch.setattr(broker, "_is_bound_terminal_running", lambda path: True)
+    with pytest.raises(broker.Mt5BrokerConnectionUnavailable, match="identity changed"):
+        broker._initialize_bound_mt5(
+            terminal, executable, deadline=time.monotonic() + 2,
+            account_identity=(7, "offline"), delays=(0, 0),
+        )
+    assert terminal.calls == 1
+
+
+def test_authorization_failure_on_symbol_select_is_a_terminal_disconnect():
+    fake = _FakeMt5()
+    fake.symbol_select = lambda *_: False
+    fake.last_error = lambda: (-6, "Terminal: Authorization failed")
+    with pytest.raises(broker.Mt5BrokerTerminalCallFailed, match="mt5_link_disconnected"):
+        broker._fetch_request_rows(fake, _request())
+
+
+@pytest.mark.parametrize("remaining", [None, 3.0])
+def test_broker_bootstrap_uses_bounded_sdk_deadline_and_reports_phases(tmp_path, monkeypatch, remaining):
+    class Connection:
+        def __init__(self):
+            self.messages = []
+        def send(self, payload):
+            self.messages.append(dict(payload))
+        def recv(self):
+            return {"op": "shutdown"}
+        def close(self):
+            pass
+
+    class Terminal:
+        def __init__(self):
+            self.timeout = None
+            self.closed = False
+        def initialize(self, *args, **kwargs):
+            self.timeout = kwargs["timeout"]
+            return True
+        def shutdown(self):
+            self.closed = True
+
+    connection, terminal = Connection(), Terminal()
+    monkeypatch.setattr(broker, "_load_mt5", lambda: terminal)
+    deadline = None if remaining is None else time.monotonic() + remaining
+    broker._broker_process_entry(connection, str(tmp_path), "", "", 4, deadline)
+    assert 0 < terminal.timeout <= 60000
+    if remaining is None:
+        assert terminal.timeout == 60000
+    else:
+        assert terminal.timeout <= 2000
+    assert terminal.closed
+    assert [row["phase"] for row in connection.messages if row["kind"] == "bootstrap_phase"] == [
+        "import_mt5", "initialize", "terminal_identity",
+    ]
+    assert connection.messages[-1] == {"kind": "ready", "generation": 4}
+    assert broker.DEFAULT_BROKER_START_TIMEOUT > terminal.timeout / 1000
+
+
+def test_broker_bootstrap_expired_deadline_does_not_start_sdk(tmp_path, monkeypatch):
+    messages = []
+    class Connection:
+        def send(self, payload):
+            messages.append(dict(payload))
+        def close(self):
+            pass
+    class Terminal:
+        def initialize(self, *args, **kwargs):
+            pytest.fail("expired bootstrap must not initialize the SDK")
+        def shutdown(self):
+            pass
+    monkeypatch.setattr(broker, "_load_mt5", lambda: Terminal())
+    broker._broker_process_entry(Connection(), str(tmp_path), "", "", 5, time.monotonic() - 1)
+    assert messages[-1]["ready"] is False
+    assert messages[-1]["error_type"] == "Mt5BrokerTimeout"
+    assert messages[-1]["phase"] == "initialize"
+    assert "deadline expired" in messages[-1]["error"]
 
 
 def _request() -> dict:

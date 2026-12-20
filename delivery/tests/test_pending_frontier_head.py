@@ -58,6 +58,43 @@ def test_historical_and_strict_heads_keep_directional_start_gate(monkeypatch, en
                    for u in entry["payload"]["final_units"])
 
 
+def test_real_nzd_frozen_tail_runs_completion_solver_after_shape_solver_fails(monkeypatch):
+    monkeypatch.setenv("CHAN_L0_RULESET", "ver9")
+    monkeypatch.setenv("CHAN_L0_ENDPOINT_POLICY", "legacy_compatible")
+    # Actual Nov 6 NZDUSD root tail 5665-5672. The first three atoms have a
+    # legal shape but no completion proof; the complete physical tail can
+    # legally remain forming under the existing terminal gates.
+    source = _rows(
+        [0.56566, 0.56014, 0.56130, 0.55881, 0.55977,
+         0.55906, 0.55966, 0.55557, 0.55590], level="L0",
+    )
+    for position, row in enumerate(source, start=1):
+        row["source_root_l0_segment_indices"] = [5664 + position]
+        row["is_sure"] = position <= 6
+    original = deepcopy(source)
+    entry = recursive._classify_recursive_level(
+        source, symbol="NZDUSD", level_name="L0", fixed_classification_head=True,
+    )
+    payload = entry["payload"]
+    assert payload["whole_priority_diagnostics"]["tail_window_optimization"][
+        "baseline_solution_found"
+    ] is False
+    assert [(unit["unit_type"], unit["segment_indices"])
+            for unit in payload["final_units"]] == [
+        ("boundary_pending", list(range(1, 9))),
+    ]
+    pending = payload["final_units"][0]
+    assert pending["completion_state"] == "forming"
+    assert pending["is_sure"] is False
+    assert pending["start_price"] == 0.56566
+    assert pending["end_price"] == 0.55590
+    assert payload["fallback_repair"]["after_audit"]["fail_count"] == 0
+    assert entry["validation"]["no_internal_residual"] is True
+    assert entry["validation"]["confirmed_plus_pending_exactly_covers_input"] is True
+    assert entry["next_segments"] == []
+    assert source == original
+
+
 def test_legal_reverse_origin_break_confirms_a_without_promoting_b_to_strict_root(monkeypatch):
     monkeypatch.setenv("CHAN_L0_RULESET", "ver9")
     monkeypatch.setenv("CHAN_L0_ENDPOINT_POLICY", "legacy_compatible")

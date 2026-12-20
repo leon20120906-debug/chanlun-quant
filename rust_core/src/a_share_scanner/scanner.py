@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import traceback
 import time
 import math
+from copy import deepcopy
+from contextlib import nullcontext
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -12,6 +15,10 @@ from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from chan_bsp.events import BSP_RULES_REVISION
+from chan_recursive_engine.a_share.baostock_fallback import (
+    BaoStockSessionNotUpdatedError,
+    BaoStockTransportError,
+)
 from chan_recursive_engine.a_share.kline_cache import (
     KlineValidationError,
     combine_kline_batches,
@@ -34,9 +41,13 @@ from chan_recursive_engine.production_api import (
     prepare_official_same_level_bundle,
     validate_l0_to_l4_sidepath_bundle,
 )
+from chan_recursive_engine.pipeline import l0_whole_priority
+from chan_recursive_engine.pipeline.v26_tail_scope import use_cold_full_initialization
 from mt5_sync_support.closed_bars import period_delta
 from mt5_sync_support.higher_level import build_sidepath_signal_payloads
 from mt5_sync_support.runtime import run_rust_l0
+
+from .position_ledger import filter_publishable_candidates, load_position_ledger
 
 
 OFFICIAL_ENGINE = "sidepath_same_level"
@@ -130,6 +141,11 @@ def _iter_current_second_class_candidates(
         ).strip().lower()
         code = str(value.get("bsp_code") or value.get("bsp_type") or "").strip().upper()
         if code in {"2B", "2S"} and lane not in _HISTORICAL_LANES:
+            # A typed, verified WATCH prediction makes no formal second-class
+            # claim. Contradictory formal flags still take the original gate.
+            from .l0_predictions import prediction_event_verified
+            if prediction_event_verified(value):
+                return found
             found.append((value, path))
             return found
         for key, nested in value.items():
@@ -281,6 +297,77 @@ class TransientFetchError(RuntimeError):
     """A network/TDX/temporary-I/O failure eligible for bounded retry."""
 
 
+_STRUCTURAL_HISTORY_TAIL_REASONS = {
+    "no_hard_clean_structural_completion_path_in_source_closure",
+    "verified_source_closure_scope_unresolved",
+}
+
+
+def _structural_history_recovery_trigger(
+    exc: OfficialAnalysisError,
+) -> dict[str, str] | None:
+    context = dict(getattr(exc, "failure_context", {}) or {})
+    contract = context.get("contract_validation")
+    tail_windows = context.get("tail_windows")
+    if not isinstance(contract, Mapping) or not isinstance(tail_windows, Mapping):
+        return None
+    errors = [str(item) for item in contract.get("errors") or []]
+    if contract.get("passed") is True:
+        return None
+    for level, raw_window in tail_windows.items():
+        if not isinstance(raw_window, Mapping):
+            continue
+        status = str(raw_window.get("status") or raw_window.get("tail_status") or "")
+        reason = str(raw_window.get("reason") or raw_window.get("tail_reason") or "")
+        if status == "scope_unresolved" and reason in _STRUCTURAL_HISTORY_TAIL_REASONS:
+            marker = f"{level}: V26 tail window unresolved: scope_unresolved: {reason}"
+            if any(marker in error for error in errors):
+                return {"level": str(level), "status": status, "reason": reason}
+    return None
+
+
+def _structural_history_recovery_lookback_days(
+    config: Mapping[str, Any],
+    current_lookback_days: int,
+) -> int:
+    recovery_days = _as_int(
+        config.get("structural_history_recovery_lookback_days"), 0
+    )
+    if recovery_days <= current_lookback_days:
+        return 0
+    rule = dict(l0_whole_priority.rule_configuration())
+    if (
+        str(rule.get("ruleset") or "") != "ver9"
+        or str(rule.get("endpoint_policy") or "") != "legacy_compatible"
+        or str(os.environ.get("CHAN_INCREMENTAL_SCOPE") or "").strip().lower()
+        != "off"
+        or str(config.get("base_level") or "5M").upper() != "5M"
+        or str(config.get("market") or "cn_sh_sz").lower()
+        not in {"cn", "cn_sh_sz", "sh_sz"}
+    ):
+        return 0
+    return recovery_days
+
+
+def _upper_structural_history_recovery_settings(
+    config: Mapping[str, Any],
+    current_lookback_days: int,
+) -> tuple[int, int]:
+    upper_days = _as_int(
+        config.get("upper_structural_history_recovery_lookback_days"), 0
+    )
+    upper_max_bars = _as_int(
+        config.get("upper_structural_history_recovery_max_bars"), 0
+    )
+    configured_max_bars = max(1, _as_int(config.get("max_bars"), 20_000))
+    if (
+        upper_days <= current_lookback_days
+        or upper_max_bars <= configured_max_bars
+    ):
+        return 0, 0
+    return upper_days, upper_max_bars
+
+
 def _exception_failure_code(exc: BaseException) -> tuple[str, str]:
     """Return a typed failure class without inferring transport from text.
 
@@ -292,6 +379,10 @@ def _exception_failure_code(exc: BaseException) -> tuple[str, str]:
     from .run_revision import RunRevisionMismatch
     if isinstance(exc, RunRevisionMismatch):
         return "run_revision_mismatch", "deterministic"
+    if isinstance(exc, BaoStockTransportError):
+        return "baostock_transport", "transient"
+    if isinstance(exc, BaoStockSessionNotUpdatedError):
+        return "baostock_session_not_updated", "transient"
     if isinstance(exc, KlineValidationError):
         return "invalid_kline", "deterministic"
     if isinstance(exc, TdxProviderDataError):
@@ -460,6 +551,396 @@ def _select_closed_rows(
     return selected
 
 
+def _buy_chart_snapshot(
+    *, symbol: str, base_level: str, rows: Sequence[Mapping[str, Any]],
+    bundle: Mapping[str, Any], rust_payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Keep display geometry from this analysis, without another calculation."""
+    report = next((item.get("payload") or {}
+                   for item in (bundle.get("analysis_report") or {}).get("levels") or []
+                   if item.get("level") == "L0"), {})
+    l1_report = next((item.get("payload") or {}
+                      for item in (bundle.get("analysis_report") or {}).get("levels") or []
+                      if item.get("level") == "L1"), {})
+    levels = dict(bundle.get("levels") or {})
+    centers_by_level = dict(bundle.get("centers_by_level") or {})
+    preview_by_level = dict(
+        dict(bundle.get("mt5_combined_display") or {}).get("preview_segments") or {}
+    )
+    terminal = rust_payload.get("terminal_source") or {}
+    geometry_fields = (
+        "idx", "t1", "t2", "p1", "p2", "low", "high", "direction", "is_sure",
+        "begin_idx", "end_idx", "begin_bar_idx", "end_bar_idx", "is_virtual",
+        "constituent_stroke_indices", "source_root_l0_segment_indices",
+    )
+
+    def geometry(source: Mapping[str, Any]) -> dict[str, Any]:
+        return {key: source[key] for key in geometry_fields if key in source}
+
+    native_by_geometry = {
+        (item.get("t1"), item.get("t2"), item.get("p1"), item.get("p2")): item
+        for item in terminal.get("segments") or []
+    }
+    from .internal_prediction import analyze_internal_prediction
+    from chan_recursive_engine.signals.indicators.macd import compute_macd_rows
+
+    by_stroke_idx = {item["idx"]: item for item in terminal.get("strokes") or []}
+    macd_rows = compute_macd_rows(rows)
+    internal_by_native_idx = {}
+    for native in terminal.get("segments") or []:
+        members = native.get("constituent_stroke_indices") or []
+        if not members or any(index not in by_stroke_idx for index in members):
+            continue
+        internal = analyze_internal_prediction(
+            strokes=[by_stroke_idx[index] for index in members], rows=rows,
+            parent=native, symbol=symbol, macd_rows=macd_rows,
+        )
+        internal_by_native_idx[str(native["idx"])] = {
+            key: internal[key] for key in (
+                "model", "status", "reasons", "source_binding", "centers",
+                "intercenter_connectors", "current_terminal_interval",
+                "strict_lower_level_trend_claimed", "classifier_calls",
+            ) if key in internal
+        }
+    segments = []
+    for index, raw in enumerate(rust_payload.get("segments") or [], 1):
+        native = native_by_geometry.get(
+            (raw.get("t1"), raw.get("t2"), raw.get("p1"), raw.get("p2")), {}
+        )
+        segments.append({**geometry(native), **geometry(raw), "idx": index,
+                         "native_idx": native.get("idx")})
+    l1_centers_payload = centers_by_level.get("L1") or []
+    if isinstance(l1_centers_payload, Mapping):
+        l1_centers_payload = l1_centers_payload.get("centers") or []
+    return {
+        "schema_version": "a_share_buy_chart_snapshot_v1",
+        "symbol": symbol,
+        "base_level": base_level,
+        "recommendation_level": "L1",
+        "rule_version": report.get("rule_version") or l0_whole_priority.RULE_VERSION,
+        "market_data_time": rows[-1].get("closed_at") or rows[-1].get("time"),
+        "klines": [
+            {"time": row.get("closed_at") or row.get("time"),
+             **{key: row[key] for key in ("open", "high", "low", "close", "volume") if key in row}}
+            for row in rows
+        ],
+        "segments": segments,
+        "strokes": [geometry(item) for item in terminal.get("strokes") or []],
+        "atoms": [geometry(item) for item in report.get("segments") or []],
+        "units": [
+            {key: item[key] for key in (
+                "unit_id", "unit_type", "completion_state", "direction", "is_sure",
+                "start_seg_idx", "end_seg_idx", "segment_indices", "start_price", "end_price",
+            ) if key in item}
+            for item in report.get("final_units") or []
+        ],
+        "centers": (bundle.get("centers_by_level") or {}).get("L0") or [],
+        "l0_segments": deepcopy(list(dict(levels.get("L0") or {}).get("segments") or [])),
+        "l1_segments": deepcopy(list(dict(levels.get("L1") or {}).get("segments") or [])),
+        "l1_centers": deepcopy(list(l1_centers_payload)),
+        "l1_units": deepcopy(list(l1_report.get("final_units") or [])),
+        # This is the producer's existing preview.  Do not reconstruct an
+        # endpoint from boundary-pending metadata in the report layer.
+        "l1_preview_segments": deepcopy(list(preview_by_level.get("L1") or [])),
+        "internal_by_native_idx": internal_by_native_idx,
+    }
+
+
+def _enrich_events_with_stroke_nesting(
+    event_payload: dict[str, Any],
+    *,
+    bundle: Mapping[str, Any],
+    terminal_source: Mapping[str, Any] | None,
+) -> None:
+    if not isinstance(terminal_source, Mapping):
+        return
+    l0_rows = dict((bundle.get("levels") or {}).get("L0") or {}).get("segments") or []
+    l0_by_idx = {
+        int(row["idx"]): row
+        for row in l0_rows
+        if isinstance(row, Mapping) and "idx" in row
+    }
+    if not l0_by_idx:
+        return
+    from chan_bsp.events import bsp_event_revision
+    from chan_bsp.promoter import _build_stroke_interval_nesting
+
+    def _update_event(ev: dict[str, Any]) -> None:
+        loc = ev.get("locator_confirmation")
+        if not isinstance(loc, Mapping) or str(loc.get("status") or "") != "CONFIRMED":
+            return
+        if "stroke_interval_nesting" in loc:
+            return
+        term_idx = loc.get("terminal_leg_segment_idx")
+        try:
+            term_leg = l0_by_idx.get(int(term_idx))
+        except (TypeError, ValueError):
+            term_leg = None
+        if term_leg is None:
+            return
+        loc_dict = dict(loc)
+        loc_dict["stroke_interval_nesting"] = _build_stroke_interval_nesting(
+            terminal_leg=term_leg,
+            terminal_source=terminal_source,
+            side=str(ev.get("side") or "").lower(),
+        )
+        ev["locator_confirmation"] = loc_dict
+        ev["event_revision"] = bsp_event_revision(ev)
+
+    for list_key in ("events", "triggered_events"):
+        items = event_payload.get(list_key)
+        if isinstance(items, list):
+            for ev in items:
+                if isinstance(ev, dict):
+                    _update_event(ev)
+    for single_key in ("latest_triggered_event", "latest_local_audit_triggered_event"):
+        ev = event_payload.get(single_key)
+        if isinstance(ev, dict):
+            _update_event(ev)
+
+
+def _verify_current_second_class_via_prefix_replay(
+    *,
+    symbol: str,
+    base_level: str,
+    rows: Sequence[Mapping[str, Any]],
+    bundle: Mapping[str, Any],
+    validation: Mapping[str, Any],
+    event_payload: Mapping[str, Any],
+    rust_bin: str | Path,
+    rust_timeout_seconds: int,
+    bsp_expire_minutes: int,
+    cold_full_initialization: bool,
+    terminal_source: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Verify current-tail L1 2B/2S via strictly prior closed K-line prefix replay (zero lookahead)."""
+    import calendar
+    from .causal import CausalObserver
+
+    levels = bundle.get("levels") or {}
+    l1_rows = [
+        dict(r)
+        for r in (dict(levels.get("L1") or {}).get("segments") or [])
+        if isinstance(r, Mapping)
+    ]
+    if len(l1_rows) < 3:
+        return None
+    cutoff = _as_int(event_payload.get("as_of_root_l0_idx"), -1)
+    second_diag = dict(event_payload.get("second_class_diagnostics") or {})
+    blocked_count = _as_int(
+        second_diag.get("blocked_current_without_realtime_anchor_count"), 0
+    )
+    anchor_leg, dep_leg, ret_leg = l1_rows[-3], l1_rows[-2], l1_rows[-1]
+    ret_roots = [int(x) for x in (ret_leg.get("source_root_l0_segment_indices") or [])]
+    tail_is_three_leg_return = bool(
+        ret_roots
+        and max(ret_roots) == cutoff
+        and anchor_leg.get("is_sure") is True
+        and dep_leg.get("is_sure") is True
+        and ret_leg.get("is_sure") is True
+        and str(anchor_leg.get("direction") or "").lower()
+        == str(ret_leg.get("direction") or "").lower()
+        and str(anchor_leg.get("direction") or "").lower()
+        != str(dep_leg.get("direction") or "").lower()
+    )
+    if blocked_count <= 0 and not tail_is_three_leg_return:
+        return None
+
+    anchor_t2 = str(anchor_leg.get("t2") or "").strip()
+    if not anchor_t2:
+        return None
+    anchor_bar_idx = -1
+    for idx, bar in enumerate(rows):
+        bar_time = str(
+            bar.get("closed_at") or bar.get("time") or bar.get("datetime") or ""
+        ).strip()
+        if bar_time == anchor_t2:
+            anchor_bar_idx = idx
+            break
+    if anchor_bar_idx < 60 or anchor_bar_idx >= len(rows) - 1:
+        return None
+    warmup_bar_idx = anchor_bar_idx - 1
+    safe_symbol = (
+        "".join(ch if ch.isalnum() else "_" for ch in str(symbol)).strip("_")
+        or "symbol"
+    )
+
+    def _run_prefix_bundle(prefix_rows: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+        with tempfile.TemporaryDirectory(prefix=f"chan_causal_{safe_symbol}_") as tmp:
+            csv_p = Path(tmp) / f"{safe_symbol}_{str(base_level).upper()}.csv"
+            rp = run_rust_l0(
+                prefix_rows,
+                csv_p,
+                str(rust_bin),
+                str(base_level).upper(),
+                max(1, int(rust_timeout_seconds)),
+                reconcile_stale_segments=cold_full_initialization,
+            )
+        segs = rp.get("segments")
+        if not isinstance(segs, list) or not segs:
+            return None
+        ctx = use_cold_full_initialization(enabled=True) if cold_full_initialization else nullcontext()
+        with ctx:
+            rb = build_l0_to_l4_delivery(
+                segs, symbol=str(symbol), base_level=str(base_level).upper()
+            )
+        pb = prepare_official_same_level_bundle(rb)
+        pv = validate_l0_to_l4_sidepath_bundle(pb)
+        if pv.get("passed") is not True:
+            return None
+        from chan_bsp.bundle import build_official_bsp_event_bundle
+
+        return build_official_bsp_event_bundle(
+            bundle=pb,
+            symbol=str(symbol),
+            base_level=str(base_level).upper(),
+            klines=prefix_rows,
+            expire_minutes=max(1, int(bsp_expire_minutes)),
+            contract_validation=pv,
+            bundle_revision=str(pv.get("bundle_revision") or ""),
+            _stroke_terminal_source=rp.get("terminal_source") if isinstance(rp.get("terminal_source"), Mapping) else None,
+        )
+
+    def _clock_for(prefix_rows: Sequence[Mapping[str, Any]], ev_bundle: Mapping[str, Any], seq: int) -> dict[str, Any]:
+        last_time = str(
+            prefix_rows[-1].get("closed_at")
+            or prefix_rows[-1].get("time")
+            or prefix_rows[-1].get("datetime")
+            or ""
+        ).strip()
+        dt = parse_datetime(last_time)
+        if dt is None:
+            raise ValueError("invalid_prefix_clock_time")
+        return {
+            "as_of_bar_seq": calendar.timegm(dt.timetuple()),
+            "as_of_bar_close_time": dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "generation_seq": seq,
+            "snapshot_revision": str(ev_bundle.get("snapshot_revision") or ""),
+            "rules_revision": BSP_RULES_REVISION,
+        }
+
+    try:
+        warmup_ev = _run_prefix_bundle(rows[: warmup_bar_idx + 1])
+        anchor_ev = _run_prefix_bundle(rows[: anchor_bar_idx + 1])
+        if warmup_ev is None or anchor_ev is None:
+            return None
+        with tempfile.TemporaryDirectory(prefix=f"chan_causal_state_{safe_symbol}_") as state_tmp:
+            observer = CausalObserver(
+                symbol=str(symbol),
+                base_level=str(base_level).upper(),
+                state_root=state_tmp,
+                strategy={
+                    "engine": OFFICIAL_ENGINE,
+                    "bsp_rules_revision": BSP_RULES_REVISION,
+                    "rule_version": l0_whole_priority.RULE_VERSION,
+                },
+                enabled=True,
+            )
+            observer.observe(
+                event_bundle=warmup_ev,
+                clock=_clock_for(rows[: warmup_bar_idx + 1], warmup_ev, 1),
+                warmup=True,
+            )
+            obs_anchor = observer.observe(
+                event_bundle=anchor_ev,
+                clock=_clock_for(rows[: anchor_bar_idx + 1], anchor_ev, 2),
+                warmup=False,
+            )
+            snap_anchor = dict(obs_anchor.get("snapshot") or {})
+            active_first = [
+                dict(r)
+                for r in (snap_anchor.get("realtime_first_class_anchor_ledger") or [])
+                if str(r.get("state") or r.get("status") or "").upper() == "ACTIVE"
+            ]
+            active_l0_turn = [
+                dict(r)
+                for r in (snap_anchor.get("realtime_l0_trend_turn_anchor_ledger") or [])
+                if str(r.get("state") or r.get("status") or "").upper() == "ACTIVE"
+            ]
+            if not active_first and not active_l0_turn:
+                return None
+
+            from chan_bsp.bundle import build_official_bsp_event_bundle
+
+            replayed_ev = build_official_bsp_event_bundle(
+                bundle=bundle,
+                symbol=str(symbol),
+                base_level=str(base_level).upper(),
+                klines=rows,
+                expire_minutes=max(1, int(bsp_expire_minutes)),
+                contract_validation=validation,
+                bundle_revision=str(validation.get("bundle_revision") or ""),
+                first_class_anchor_ledger=active_first,
+                l0_trend_turn_anchor_ledger=active_l0_turn,
+                _stroke_terminal_source=terminal_source,
+            )
+            obs_current = observer.observe(
+                event_bundle=replayed_ev,
+                clock=_clock_for(rows, replayed_ev, 3),
+                warmup=False,
+            )
+            outbox = [
+                dict(item)
+                for item in (obs_current.get("outbox") or [])
+                if isinstance(item, Mapping)
+                and str(item.get("bsp_code") or "").upper() in {"2B", "2S"}
+            ]
+            if obs_current.get("publishable") is not True or not outbox:
+                return None
+            outbox_by_key = {
+                (str(item.get("event_id") or ""), str(item.get("event_revision") or "")): item
+                for item in outbox
+            }
+
+            def _bind_or_keep(ev: Mapping[str, Any]) -> dict[str, Any] | None:
+                code = str(ev.get("bsp_code") or ev.get("bsp_type") or "").upper()
+                lane = str(ev.get("analysis_lane") or "").lower()
+                if code not in {"2B", "2S"} or lane in _HISTORICAL_LANES:
+                    return dict(ev)
+                matched = outbox_by_key.get(
+                    (str(ev.get("event_id") or ""), str(ev.get("event_revision") or ""))
+                )
+                if matched is None:
+                    return None
+                return {
+                    **dict(ev),
+                    "strategy_fingerprint": matched["strategy_fingerprint"],
+                    "online_provenance": dict(matched["online_provenance"]),
+                }
+
+            for list_key in ("events", "triggered_events", "prospective_tail_setups", "prewatch_tail_setups"):
+                if isinstance(replayed_ev.get(list_key), list):
+                    replayed_ev[list_key] = [
+                        bound
+                        for raw in replayed_ev[list_key]
+                        if isinstance(raw, Mapping)
+                        and (bound := _bind_or_keep(raw)) is not None
+                    ]
+            for single_key in ("latest_triggered_event", "latest_local_audit_triggered_event"):
+                raw_single = replayed_ev.get(single_key)
+                if isinstance(raw_single, Mapping):
+                    replayed_ev[single_key] = _bind_or_keep(raw_single)
+            replayed_ev["event_count"] = len(replayed_ev.get("events") or [])
+            replayed_ev["triggered_count"] = len(replayed_ev.get("triggered_events") or [])
+            replayed_ev["causal_observer"] = {
+                k: v for k, v in obs_current.items() if k != "snapshot"
+            }
+            validate_current_second_class_causal_outbox(replayed_ev)
+            verified_cov = {
+                **dict(DEFAULT_COVERAGE),
+                "second_class_complete": True,
+                "current_second_class_once_daily_available": True,
+                "causal_observer_capability": "enabled",
+                "causal_observer_ready": True,
+                "current_second_class_publishable": True,
+                "causal_online_outbox_count": len(outbox),
+            }
+            replayed_ev["coverage"] = dict(verified_cov)
+            return replayed_ev, verified_cov
+    except Exception:
+        return None
+
+
 def analyze_official_snapshot(
     *,
     symbol: str,
@@ -471,6 +952,8 @@ def analyze_official_snapshot(
     require_prospective: bool = True,
     include_structure_bundle: bool = False,
     include_l0_signals: bool = False,
+    include_l1_daily_signals: bool = False,
+    include_live_endpoint_evidence: bool = False,
     l0_screening_policy: Mapping[str, Any] | None = None,
     l0_end_previous: Mapping[str, Any] | None = None,
     l0_end_observed_at: str | None = None,
@@ -500,6 +983,11 @@ def analyze_official_snapshot(
         "".join(ch if ch.isalnum() else "_" for ch in str(symbol)).strip("_")
         or "symbol"
     )
+    rule_config = dict(l0_whole_priority.rule_configuration())
+    cold_full_initialization = bool(
+        str(rule_config.get("ruleset") or "") == "ver9"
+        and str(rule_config.get("endpoint_policy") or "") == "legacy_compatible"
+    )
     with tempfile.TemporaryDirectory(prefix=f"chan_a_share_{safe_symbol}_") as temp:
         csv_path = Path(temp) / f"{safe_symbol}_{str(base_level).upper()}.csv"
         rust_payload = run_rust_l0(
@@ -508,18 +996,25 @@ def analyze_official_snapshot(
             str(rust_bin),
             str(base_level).upper(),
             max(1, int(rust_timeout_seconds)),
+            reconcile_stale_segments=cold_full_initialization,
         )
 
     l0_segments = rust_payload.get("segments")
     if not isinstance(l0_segments, list) or not l0_segments:
         raise OfficialAnalysisError("rust_l0_returned_no_segments")
 
+    build_context = (
+        use_cold_full_initialization(enabled=True)
+        if cold_full_initialization
+        else nullcontext()
+    )
     try:
-        raw_bundle = build_l0_to_l4_delivery(
-            l0_segments,
-            symbol=str(symbol),
-            base_level=str(base_level).upper(),
-        )
+        with build_context:
+            raw_bundle = build_l0_to_l4_delivery(
+                l0_segments,
+                symbol=str(symbol),
+                base_level=str(base_level).upper(),
+            )
     except RuntimeError as exc:
         if not str(exc).startswith("single_chain_formal_source_internal_gap:"):
             raise
@@ -562,10 +1057,35 @@ def analyze_official_snapshot(
     if str(event_payload.get("status") or "") != "ok" and not include_l0_signals:
         reason = str(event_payload.get("reason") or "unknown error")
         raise OfficialAnalysisError(f"official_bsp_unavailable: {reason}")
+    _enrich_events_with_stroke_nesting(
+        event_payload,
+        bundle=bundle,
+        terminal_source=rust_payload.get("terminal_source")
+        if isinstance(rust_payload.get("terminal_source"), Mapping)
+        else None,
+    )
+    active_coverage = dict(DEFAULT_COVERAGE)
+    causal_replay = _verify_current_second_class_via_prefix_replay(
+        symbol=str(symbol),
+        base_level=str(base_level).upper(),
+        rows=rows,
+        bundle=bundle,
+        validation=validation,
+        event_payload=event_payload,
+        rust_bin=rust_bin,
+        rust_timeout_seconds=rust_timeout_seconds,
+        bsp_expire_minutes=bsp_expire_minutes,
+        cold_full_initialization=cold_full_initialization,
+        terminal_source=rust_payload.get("terminal_source")
+        if isinstance(rust_payload.get("terminal_source"), Mapping)
+        else None,
+    )
+    if causal_replay is not None:
+        event_payload, active_coverage = causal_replay
     # Carry the causal publication gate into the bottom-level candidate
     # adapter.  The default production snapshot is disabled, so a current
     # 2B/2S cannot be smuggled through by calling the adapter directly.
-    event_payload.setdefault("coverage", dict(DEFAULT_COVERAGE))
+    event_payload.setdefault("coverage", dict(active_coverage))
     prospective_diagnostics = event_payload.get(
         "prospective_tail_diagnostics"
     )
@@ -594,8 +1114,50 @@ def analyze_official_snapshot(
         "signal_status": str(signal_bundle.get("signal_status") or "ok"),
         "signal_failures": dict(signal_bundle.get("signal_failures") or {}),
         "prospective_tail_diagnostics": prospective_map,
-        "coverage": dict(DEFAULT_COVERAGE),
+        "coverage": dict(active_coverage),
+        "cold_initialization": {
+            "enabled": cold_full_initialization,
+            "ruleset": str(rule_config.get("ruleset") or ""),
+            "endpoint_policy": str(rule_config.get("endpoint_policy") or ""),
+            "rule_version": str(rule_config.get("rule_version") or ""),
+        },
+        "source_scope": {
+            "scope": "configured_current_input",
+            "first_time": str(
+                rows[0].get("closed_at")
+                or rows[0].get("time")
+                or rows[0].get("datetime")
+                or rows[0].get("timestamp")
+                or ""
+            ),
+            "last_time": str(
+                rows[-1].get("closed_at")
+                or rows[-1].get("time")
+                or rows[-1].get("datetime")
+                or rows[-1].get("timestamp")
+                or ""
+            ),
+            "input_bar_count": len(rows),
+            "rust_l0_segment_count": len(l0_segments),
+            "prior_structural_partition_supplied": False,
+            "complete_current_rust_output": True,
+            "instrument_lifetime_claimed": False,
+        },
     }
+    if include_l1_daily_signals:
+        # Preserve the existing current-2B causal outbox hard gate before the
+        # new report adapter sees any L1 event.  Default/L0 library consumers
+        # retain their prior behavior.
+        _reject_unverified_current_second_class(event_payload)
+        from .l1_daily_signals import build_l1_daily_signal_bundle
+        result["l1_daily_signal_bundle"] = build_l1_daily_signal_bundle(
+            event_bundle=event_payload,
+            bundle=bundle,
+            rust_payload=rust_payload,
+            klines=rows,
+            reference_price=rows[-1].get("close"),
+            reference_time=(rows[-1].get("closed_at") or rows[-1].get("time")),
+        )
     if include_l0_signals:
         from .l0_signals import build_l0_signal_bundle
         from .l0_watch import build_l0_watch_bundle
@@ -605,7 +1167,8 @@ def analyze_official_snapshot(
             expire_minutes=max(1, int(bsp_expire_minutes)), screening_policy=l0_screening_policy,
             rust_payload=rust_payload,
             previous_signal_state=(l0_end_previous or {}).get("confirmed_signal_state") or {},
-            observed_at=observed_at, replay=l0_end_replay, rust_bin=rust_bin)
+            observed_at=observed_at, replay=l0_end_replay, rust_bin=rust_bin,
+            cold_full_initialization=cold_full_initialization)
         result["l0_watch_bundle"] = build_l0_watch_bundle(
             bundle=bundle, klines=rows, symbol=symbol, base_level=base_level)
         from .l0_end_observer import reconcile_l0_end_observer, observer_revision
@@ -640,6 +1203,8 @@ def analyze_official_snapshot(
             "levels": bundle.get("levels") or {},
             "centers_by_level": bundle.get("centers_by_level") or {},
             "centers": bundle.get("centers_by_level") or {},
+            "watch_segments_by_level": bundle.get("watch_segments_by_level") or {},
+            "watch_centers_by_level": bundle.get("watch_centers_by_level") or {},
             "manifest": bundle.get("manifest") or {},
             "analysis": bundle.get("analysis_report") or {},
             "analysis_report": bundle.get("analysis_report") or {},
@@ -654,6 +1219,88 @@ def analyze_official_snapshot(
             "provenance": bundle.get("provenance") or [],
             "anomalies": bundle.get("anomalies") or [],
         }
+    if include_live_endpoint_evidence:
+        from chan_recursive_engine.signals.indicators.macd import compute_macd_rows
+
+        terminal = rust_payload.get("terminal_source")
+        frontier_time = str(rows[-1].get("time") or "")
+        frontier_close = str(rows[-1].get("closed_at") or "")
+        normalized_terminal = None
+        native_terminal_close = None
+        close_time_normalization = None
+        evidence_reason = "native_terminal_source_missing"
+        if isinstance(terminal, Mapping):
+            terminal_time = parse_datetime(terminal.get("as_of_bar_time"))
+            row_time = parse_datetime(frontier_time)
+            terminal_close = parse_datetime(terminal.get("as_of_close_time"))
+            row_close = parse_datetime(frontier_close)
+            native_terminal_close = str(terminal.get("as_of_close_time") or "")
+            if terminal_time is None or row_time is None or terminal_time != row_time:
+                evidence_reason = "native_terminal_bar_end_mismatch"
+            elif row_close is None:
+                evidence_reason = "stock_5m_closed_at_missing"
+            elif row_time != row_close:
+                evidence_reason = "stock_5m_end_label_mismatch"
+            else:
+                normalized_terminal = deepcopy(dict(terminal))
+                # TDX stock rows are end-labelled. Bind the Rust frontier to
+                # that exact observed close; never retain the generic Rust
+                # open-labelled +5M projection as the stock close frontier.
+                normalized_terminal["as_of_close_time"] = frontier_close
+                close_time_normalization = (
+                    "already_exact"
+                    if terminal_close == row_close
+                    else "tdx_end_label_bound_to_observed_closed_at"
+                )
+                evidence_reason = "ready"
+        result["live_endpoint_evidence"] = {
+            "schema_version": "a_share_live_endpoint_evidence_v1",
+            "status": "ready" if normalized_terminal is not None else "unavailable",
+            "reason": evidence_reason,
+            "bar_time_semantics": "end",
+            "base_level": str(base_level).upper(),
+            "as_of_bar_time": frontier_time,
+            "as_of_close_time": frontier_close,
+            "native_terminal_as_of_close_time": native_terminal_close,
+            "close_time_normalization": close_time_normalization,
+            "terminal_source": normalized_terminal,
+            "macd_rows": compute_macd_rows(rows),
+        }
+    chart_events = [
+        *(result.get("l1_daily_signal_bundle") or {}).get("formal_signals", []),
+        *(result.get("l1_daily_signal_bundle") or {}).get("prediction_signals", []),
+        *(result.get("l0_signal_bundle") or {}).get("recommendations", []),
+        *(result.get("l0_signal_bundle") or {}).get("predictions", []),
+    ]
+    if any(event.get("bsp_code") in {"1B", "2B", "3B"} for event in chart_events):
+        result["chart_snapshot"] = _buy_chart_snapshot(
+            symbol=symbol, base_level=base_level, rows=rows, bundle=bundle,
+            rust_payload=rust_payload,
+        )
+    # Always compute the bounded right-edge 3-dimension live BSP snapshot and
+    # keep a compact right-edge stroke window so workbench cache hits retain
+    # Step 4/5 stroke & fractal nesting without re-running Rust.
+    try:
+        from chan_bsp.live_generator import generate_live_bsp_snapshot
+        from mt5_sync_support.native_evidence import select_right_edge_native_source
+
+        raw_ts = rust_payload.get("terminal_source") if isinstance(rust_payload, Mapping) else None
+        right_edge_ts = None
+        if isinstance(raw_ts, Mapping) and raw_ts.get("segments"):
+            try:
+                right_edge_ts = select_right_edge_native_source(raw_ts, min_segments=16)
+            except (TypeError, ValueError):
+                right_edge_ts = dict(raw_ts)
+        result["right_edge_terminal_source"] = right_edge_ts
+        result["live_bsp_snapshot"] = generate_live_bsp_snapshot(
+            bundle=bundle,
+            klines=rows,
+            terminal_source=right_edge_ts,
+            symbol=symbol,
+            base_level=str(base_level).upper(),
+        )
+    except Exception as live_exc:
+        result["live_bsp_error"] = f"{type(live_exc).__name__}: {live_exc}"
     return result
 
 
@@ -745,9 +1392,12 @@ def _candidate_from_event(
     }
 
 
-def l0_recommendation_candidates(payload: Mapping[str, Any], *, symbol: str, name: str) -> list[dict[str, Any]]:
+def l0_recommendation_candidates(payload: Mapping[str, Any], *, symbol: str, name: str,
+                                reference_price: float | None = None,
+                                reference_time: str | None = None) -> list[dict[str, Any]]:
     """Project only proven formal terminal-fractal signals into recommendations."""
     from .fractal_bsp import fractal_signal_verified
+    from .structural_targets import attach_structural_target
     candidates = []
     for event in payload.get("recommendations") or []:
         fractal = event.get("signal_kind") == "divergence_fractal"
@@ -776,12 +1426,29 @@ def l0_recommendation_candidates(payload: Mapping[str, Any], *, symbol: str, nam
                    fractal_confirmation_time=event.get("fractal_confirmation_time"),
                    first_trigger_fractal_evidence=dict(event.get("first_trigger_fractal_evidence") or {}),
                    signal_evidence=dict(event.get("signal_evidence") or {}))
-        candidates.append(row)
+        candidates.append(attach_structural_target(
+            row, source_event=event, reference_price=reference_price,
+            reference_time=reference_time,
+        ))
     # Nearer prices rank first within the same stock screening result.  A
     # configured distance limit is enforced by the signal adapter itself.
     candidates.sort(key=lambda row: (abs(float(row.get("entry_gap_pct") or 0)),
                                      float((row.get("freshness") or {}).get("event_age_bars") or 0)))
     return candidates
+
+
+def l0_prediction_candidates(payload: Mapping[str, Any], *, symbol: str, name: str,
+                            reference_price: float | None = None,
+                            reference_time: str | None = None) -> list[dict[str, Any]]:
+    """Export independently typed predictions without changing formal signals."""
+    from .l0_predictions import prediction_event_verified
+    from .structural_targets import attach_structural_target
+    return [attach_structural_target(
+                dict(event, symbol=symbol, name=name, side_label=("买" if event.get("side") == "buy" else "卖"),
+                     candidate_bucket_label="预测候选（未正式确认）", target_level="L0"),
+                source_event=event, reference_price=reference_price, reference_time=reference_time)
+            for event in payload.get("predictions") or []
+            if prediction_event_verified(event) and event.get("state") == "WATCH"]
 
 
 def extract_daily_candidates(
@@ -895,6 +1562,7 @@ def _load_rows(
     start_dt: datetime,
     end_dt_exclusive: datetime,
     fetcher: Callable[..., list[dict[str, Any]]] | None,
+    force_full_range_refresh: bool = False,
 ) -> list[dict[str, Any]]:
     cache_root = Path(
         str(config.get("cache_root") or "data/a_share/kline_cache")
@@ -932,6 +1600,43 @@ def _load_rows(
         if not cached:
             raise OfficialAnalysisError("offline_cache_miss")
         return cached
+    if force_full_range_refresh:
+        if base_level != "5M" or market.lower() not in {"cn", "cn_sh_sz", "sh_sz"}:
+            raise OfficialAnalysisError(
+                "structural_history_recovery_requires_cn_5m"
+            )
+        fetched = fetch_symbol_klines(
+            symbol=symbol,
+            base_level=base_level,
+            start_dt=start_dt,
+            end_dt_exclusive=end_dt_exclusive,
+            data_source=str(config.get("data_source") or "tdx"),
+            max_retry=max(1, _as_int(config.get("max_retry"), 3)),
+            max_bars=max(1, _as_int(config.get("max_bars"), 20_000)),
+            bar_time_semantics=bar_time_semantics,
+            market=market,
+            fetcher=fetcher,
+            fallback_data_source=fallback_source,
+            fallback_start_dt=start_dt,
+            fallback_timeout_seconds=fallback_timeout,
+            fallback_min_rows=max(
+                800, _as_int(config.get("min_kline_count"), 800)
+            ),
+        )
+        minimum = max(800, _as_int(config.get("min_kline_count"), 800))
+        if len(fetched) < minimum:
+            raise OfficialAnalysisError(
+                f"kline_count_below_{minimum}: {len(fetched)}"
+            )
+        latest_dt = parse_datetime(fetched[-1].get("time")) if fetched else None
+        expected_close = (end_dt_exclusive - timedelta(days=1)).replace(
+            hour=15, minute=0, second=0, microsecond=0
+        )
+        if latest_dt != expected_close:
+            raise OfficialAnalysisError(
+                "structural_history_recovery_session_not_closed_or_updated"
+            )
+        return fetched
     cached = trim_lookback_rows(
         cached_source,
         start_dt=start_dt,
@@ -1003,6 +1708,10 @@ def _load_rows(
             # A typed TDX boundary failure must reach the scanner retry
             # classifier; do not silently fall back to stale cached bars.
             raise
+        except BaoStockTransportError:
+            # Preserve the fallback transport type and its nested primary /
+            # fallback evidence for the bounded scanner retry classifier.
+            raise
         except (TimeoutError, ConnectionError) as exc:
             if source_replacement_required or bool(config.get("strict_transient_fetch")) or bool(config.get("strict_production_gate")):
                 raise TransientFetchError(f"transient_fetch:{type(exc).__name__}") from exc
@@ -1056,6 +1765,8 @@ def scan_symbol(
     config: Mapping[str, Any],
     fetcher: Callable[..., list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
+    if config.get("analysis_enabled") is False:
+        raise RuntimeError("A股分析已停用")
     meta = normalize_stock_meta(stock)
     raw_symbol = (
         str(stock.get("symbol") or stock.get("code") or "")
@@ -1083,10 +1794,14 @@ def scan_symbol(
     )
     base_level = str(config.get("base_level") or "5M").upper()
     started_at = datetime.now()
+    history_recovery: dict[str, Any] | None = None
     try:
+        base_lookback_days = max(
+            1, _as_int(config.get("lookback_days"), 183)
+        )
         start_dt, end_dt_exclusive = resolve_scan_dates(
             end_date=requested_trade_date,
-            lookback_days=max(1, _as_int(config.get("lookback_days"), 183)),
+            lookback_days=base_lookback_days,
         )
         rows = _load_rows(
             symbol=meta.symbol,
@@ -1171,46 +1886,531 @@ def scan_symbol(
             state_path = Path(str(config["l0_end_state_generation"])) / (meta.symbol.replace(".", "_") + ".json")
             if state_path.is_file():
                 end_previous = json.loads(state_path.read_text(encoding="utf-8"))
-        analysis = analyze_official_snapshot(
-            symbol=meta.symbol,
-            base_level=base_level,
-            klines=closed_rows,
-            rust_bin=str(config.get("rust_bin") or ""),
-            rust_timeout_seconds=max(
+        analysis_kwargs: dict[str, Any] = {
+            "symbol": meta.symbol,
+            "base_level": base_level,
+            "klines": closed_rows,
+            "rust_bin": str(config.get("rust_bin") or ""),
+            "rust_timeout_seconds": max(
                 1, _as_int(config.get("rust_timeout_seconds"), 300)
             ),
-            bsp_expire_minutes=max(
+            "bsp_expire_minutes": max(
                 1, _as_int(config.get("bsp_expire_minutes"), 1_440)
             ),
-            require_prospective=_as_int(config.get("watch_n"), 80) > 0,
-            include_l0_signals=str(config.get("recommendation_level", "L0")).upper() == "L0",
-            l0_screening_policy=config.get("l0_screening_policy"),
-            l0_end_previous=end_previous,
-            first_class_anchor_ledger=(
+            "require_prospective": _as_int(config.get("watch_n"), 80) > 0,
+            "include_l0_signals": str(
+                config.get("recommendation_level", "L0")
+            ).upper() in {"L0", "L1"} and bool(config.get("include_l0_signals", str(config.get("recommendation_level", "L0")).upper() == "L0" or config.get("l0_screening_policy") is not None)),
+            "include_l1_daily_signals": str(
+                config.get("recommendation_level", "L0")
+            ).upper() == "L1",
+            "l0_screening_policy": config.get("l0_screening_policy"),
+            "l0_end_previous": end_previous,
+            "first_class_anchor_ledger": (
                 config.get("first_class_anchor_ledger")
                 if isinstance(config.get("first_class_anchor_ledger"), Sequence)
                 and not isinstance(config.get("first_class_anchor_ledger"), (str, bytes))
                 else None
             ),
-        )
+        }
+        try:
+            analysis = analyze_official_snapshot(**analysis_kwargs)
+        except OfficialAnalysisError as original_failure:
+            trigger = _structural_history_recovery_trigger(original_failure)
+            recovery_days = _structural_history_recovery_lookback_days(
+                config, base_lookback_days
+            )
+            if trigger is None or recovery_days <= 0:
+                raise
+            base_first_time = str(
+                closed_rows[0].get("closed_at")
+                or closed_rows[0].get("time")
+                or ""
+            )
+            base_last_time = str(
+                closed_rows[-1].get("closed_at")
+                or closed_rows[-1].get("time")
+                or ""
+            )
+            history_recovery = {
+                "schema_version": "a_share_structural_history_recovery_v2",
+                "attempt_count": 1,
+                "adopted": False,
+                "reason": "attempting_expanded_configured_history",
+                "trigger": dict(trigger),
+                "base_lookback_days": base_lookback_days,
+                "recovery_lookback_days": recovery_days,
+                "base_input_bar_count": len(closed_rows),
+                "minimum_input_bar_count": max(800, minimum),
+                "base_first_time": base_first_time,
+                "base_last_time": base_last_time,
+                "instrument_lifetime_claimed": False,
+                "original_failure": {
+                    "exception_type": type(original_failure).__name__,
+                    "reason": str(original_failure),
+                    "failure_context": dict(
+                        getattr(original_failure, "failure_context", {}) or {}
+                    ),
+                },
+            }
+            recovery_start, recovery_end = resolve_scan_dates(
+                end_date=requested_trade_date,
+                lookback_days=recovery_days,
+            )
+            history_recovery["attempts"] = [{
+                "attempt": 1,
+                "tier": "structural_history_recovery",
+                "lookback_days": recovery_days,
+                "max_bars": max(1, _as_int(config.get("max_bars"), 20_000)),
+                "requested_range": {
+                    "start": recovery_start.isoformat(),
+                    "end_exclusive": recovery_end.isoformat(),
+                },
+                "status": "fetching",
+            }]
+            try:
+                expanded_rows = _load_rows(
+                    symbol=meta.symbol,
+                    config=config,
+                    start_dt=recovery_start,
+                    end_dt_exclusive=recovery_end,
+                    fetcher=fetcher,
+                    force_full_range_refresh=True,
+                )
+            except Exception as recovery_error:
+                history_recovery["reason"] = "expanded_fetch_or_validation_failed"
+                history_recovery["attempts"][0]["status"] = "fetch_or_validation_failed"
+                recovery_error.failure_context = {
+                    **dict(getattr(recovery_error, "failure_context", {}) or {}),
+                    "history_recovery": dict(history_recovery),
+                }
+                raise
+            expanded_closed_rows = _select_closed_rows(
+                expanded_rows,
+                base_level=base_level,
+                now=config.get("_now")
+                if isinstance(config.get("_now"), datetime)
+                else None,
+                bar_time_semantics=str(
+                    config.get("bar_time_semantics") or "end"
+                ),
+            )
+            expanded_first_time = str(
+                expanded_closed_rows[0].get("closed_at")
+                or expanded_closed_rows[0].get("time")
+                or ""
+            ) if expanded_closed_rows else ""
+            expanded_last_time = str(
+                expanded_closed_rows[-1].get("closed_at")
+                or expanded_closed_rows[-1].get("time")
+                or ""
+            ) if expanded_closed_rows else ""
+            history_recovery.update(
+                expanded_input_bar_count=len(expanded_closed_rows),
+                expanded_first_time=expanded_first_time,
+                expanded_last_time=expanded_last_time,
+            )
+            base_first_dt = parse_datetime(base_first_time)
+            expanded_first_dt = parse_datetime(expanded_first_time)
+            expanded_last_dt = parse_datetime(expanded_last_time)
+            base_times = {
+                str(row.get("closed_at") or row.get("time") or "")
+                for row in closed_rows
+            }
+            expanded_times = {
+                str(row.get("closed_at") or row.get("time") or "")
+                for row in expanded_closed_rows
+            }
+            expanded_provenance = dict(
+                getattr(expanded_rows, "provenance", {}) or {}
+            )
+            allowed_providers = {
+                str(config.get("data_source") or "tdx").strip().lower(),
+                str(config.get("fallback_data_source") or "").strip().lower(),
+            } - {""}
+            requested_range = expanded_provenance.get("requested_range") or {}
+            source_start = parse_datetime(
+                requested_range.get("start")
+                if isinstance(requested_range, Mapping) else None
+            )
+            source_end = parse_datetime(
+                requested_range.get("end_exclusive")
+                if isinstance(requested_range, Mapping) else None
+            )
+            adoption_checks = {
+                "has_rows": bool(expanded_closed_rows),
+                "starts_earlier": bool(base_first_dt and expanded_first_dt
+                    and expanded_first_dt < base_first_dt),
+                "has_more_rows": len(expanded_closed_rows) > len(closed_rows),
+                "minimum_rows_met": len(expanded_closed_rows) >= max(800, minimum),
+                "current_session_close": bool(expanded_last_dt
+                    and expanded_last_dt.strftime("%Y-%m-%d") == requested_trade_date
+                    and expanded_last_dt.strftime("%H:%M:%S") == "15:00:00"),
+                "covers_all_base_times": base_times.issubset(expanded_times),
+                "source_bound": bool(
+                    expanded_provenance.get("provider") in allowed_providers
+                    and expanded_provenance.get("price_adjustment") == "unadjusted"
+                    and expanded_provenance.get("volume_unit") == "shares"
+                    and expanded_provenance.get("bar_time_semantics")
+                    == str(config.get("bar_time_semantics") or "end").lower()
+                ),
+                "full_requested_range_bound": bool(
+                    not bool(config.get("refresh", True))
+                    or (source_start and source_end
+                        and source_start <= recovery_start and source_end >= recovery_end)
+                ),
+            }
+            history_recovery["adoption_checks"] = dict(adoption_checks)
+            history_recovery["attempts"][0].update(
+                status="analysis_pending" if all(adoption_checks.values()) else "adoption_failed",
+                actual_input_bar_count=len(expanded_closed_rows),
+                actual_first_time=expanded_first_time,
+                actual_last_time=expanded_last_time,
+                source_provider=str(expanded_provenance.get("provider") or ""),
+                source_requested_range=(
+                    dict(requested_range)
+                    if isinstance(requested_range, Mapping)
+                    else {}
+                ),
+                adoption_checks=dict(adoption_checks),
+            )
+            expanded_is_usable = all(adoption_checks.values())
+            if not expanded_is_usable:
+                history_recovery["reason"] = (
+                    "expanded_input_not_earlier_or_larger"
+                    if not adoption_checks["starts_earlier"]
+                    or not adoption_checks["has_more_rows"]
+                    else "expanded_input_failed_adoption_gates"
+                )
+                original_failure.failure_context = {
+                    **dict(
+                        getattr(original_failure, "failure_context", {}) or {}
+                    ),
+                    "history_recovery": dict(history_recovery),
+                }
+                raise original_failure
+            expanded_kwargs = dict(analysis_kwargs)
+            expanded_kwargs["klines"] = expanded_closed_rows
+            adopted_recovery_days = recovery_days
+            try:
+                analysis = analyze_official_snapshot(**expanded_kwargs)
+            except OfficialAnalysisError as expanded_failure:
+                history_recovery["attempts"][0].update(
+                    status="analysis_blocked",
+                    analysis_failure={
+                        "exception_type": type(expanded_failure).__name__,
+                        "reason": str(expanded_failure),
+                        "failure_context": dict(
+                            getattr(expanded_failure, "failure_context", {}) or {}
+                        ),
+                    },
+                )
+                upper_trigger = _structural_history_recovery_trigger(expanded_failure)
+                upper_days, upper_max_bars = (
+                    _upper_structural_history_recovery_settings(
+                        config, recovery_days
+                    )
+                )
+                if (
+                    upper_trigger is None
+                    or upper_trigger.get("level") != "L1"
+                    or upper_days <= 0
+                    or upper_max_bars <= 0
+                ):
+                    history_recovery["reason"] = "expanded_analysis_still_blocked"
+                    expanded_failure.failure_context = {
+                        **dict(
+                            getattr(expanded_failure, "failure_context", {}) or {}
+                        ),
+                        "history_recovery": dict(history_recovery),
+                    }
+                    raise
+
+                upper_start, upper_end = resolve_scan_dates(
+                    end_date=requested_trade_date,
+                    lookback_days=upper_days,
+                )
+                history_recovery.update(
+                    attempt_count=2,
+                    reason="attempting_upper_expanded_configured_history",
+                    upper_trigger=dict(upper_trigger),
+                    upper_recovery_lookback_days=upper_days,
+                    upper_recovery_max_bars=upper_max_bars,
+                )
+                history_recovery["attempts"].append({
+                    "attempt": 2,
+                    "tier": "upper_structural_history_recovery",
+                    "lookback_days": upper_days,
+                    "max_bars": upper_max_bars,
+                    "requested_range": {
+                        "start": upper_start.isoformat(),
+                        "end_exclusive": upper_end.isoformat(),
+                    },
+                    "trigger": dict(upper_trigger),
+                    "status": "fetching",
+                })
+                upper_config = dict(config)
+                upper_config["max_bars"] = upper_max_bars
+                try:
+                    upper_rows = _load_rows(
+                        symbol=meta.symbol,
+                        config=upper_config,
+                        start_dt=upper_start,
+                        end_dt_exclusive=upper_end,
+                        fetcher=fetcher,
+                        force_full_range_refresh=True,
+                    )
+                except Exception as upper_error:
+                    history_recovery["reason"] = (
+                        "upper_expanded_fetch_or_validation_failed"
+                    )
+                    history_recovery["attempts"][1]["status"] = (
+                        "fetch_or_validation_failed"
+                    )
+                    upper_error.failure_context = {
+                        **dict(
+                            getattr(upper_error, "failure_context", {}) or {}
+                        ),
+                        "history_recovery": dict(history_recovery),
+                    }
+                    raise
+
+                upper_closed_rows = _select_closed_rows(
+                    upper_rows,
+                    base_level=base_level,
+                    now=config.get("_now")
+                    if isinstance(config.get("_now"), datetime)
+                    else None,
+                    bar_time_semantics=str(
+                        config.get("bar_time_semantics") or "end"
+                    ),
+                )
+                upper_first_time = str(
+                    upper_closed_rows[0].get("closed_at")
+                    or upper_closed_rows[0].get("time")
+                    or ""
+                ) if upper_closed_rows else ""
+                upper_last_time = str(
+                    upper_closed_rows[-1].get("closed_at")
+                    or upper_closed_rows[-1].get("time")
+                    or ""
+                ) if upper_closed_rows else ""
+                upper_first_dt = parse_datetime(upper_first_time)
+                upper_last_dt = parse_datetime(upper_last_time)
+                upper_times = {
+                    str(row.get("closed_at") or row.get("time") or "")
+                    for row in upper_closed_rows
+                }
+                upper_provenance = dict(
+                    getattr(upper_rows, "provenance", {}) or {}
+                )
+                upper_requested_range = (
+                    upper_provenance.get("requested_range") or {}
+                )
+                upper_source_start = parse_datetime(
+                    upper_requested_range.get("start")
+                    if isinstance(upper_requested_range, Mapping)
+                    else None
+                )
+                upper_source_end = parse_datetime(
+                    upper_requested_range.get("end_exclusive")
+                    if isinstance(upper_requested_range, Mapping)
+                    else None
+                )
+                upper_checks = {
+                    "has_rows": bool(upper_closed_rows),
+                    "starts_earlier_than_recovery": bool(
+                        expanded_first_dt and upper_first_dt
+                        and upper_first_dt < expanded_first_dt
+                    ),
+                    "has_more_rows_than_recovery": (
+                        len(upper_closed_rows) > len(expanded_closed_rows)
+                    ),
+                    "minimum_rows_met": (
+                        len(upper_closed_rows) >= max(800, minimum)
+                    ),
+                    "current_session_close": bool(
+                        upper_last_dt
+                        and upper_last_dt.strftime("%Y-%m-%d")
+                        == requested_trade_date
+                        and upper_last_dt.strftime("%H:%M:%S") == "15:00:00"
+                    ),
+                    "covers_all_base_times": base_times.issubset(upper_times),
+                    "covers_all_recovery_times": expanded_times.issubset(
+                        upper_times
+                    ),
+                    "source_bound": bool(
+                        upper_provenance.get("provider") in allowed_providers
+                        and upper_provenance.get("price_adjustment")
+                        == "unadjusted"
+                        and upper_provenance.get("volume_unit") == "shares"
+                        and upper_provenance.get("bar_time_semantics")
+                        == str(
+                            config.get("bar_time_semantics") or "end"
+                        ).lower()
+                    ),
+                    "full_requested_range_bound": bool(
+                        not bool(config.get("refresh", True))
+                        or (
+                            upper_source_start and upper_source_end
+                            and upper_source_start <= upper_start
+                            and upper_source_end >= upper_end
+                        )
+                    ),
+                }
+                history_recovery.update(
+                    upper_expanded_input_bar_count=len(upper_closed_rows),
+                    upper_expanded_first_time=upper_first_time,
+                    upper_expanded_last_time=upper_last_time,
+                    upper_adoption_checks=dict(upper_checks),
+                )
+                history_recovery["attempts"][1].update(
+                    status=(
+                        "analysis_pending"
+                        if all(upper_checks.values())
+                        else "adoption_failed"
+                    ),
+                    actual_input_bar_count=len(upper_closed_rows),
+                    actual_first_time=upper_first_time,
+                    actual_last_time=upper_last_time,
+                    source_provider=str(upper_provenance.get("provider") or ""),
+                    source_requested_range=(
+                        dict(upper_requested_range)
+                        if isinstance(upper_requested_range, Mapping)
+                        else {}
+                    ),
+                    adoption_checks=dict(upper_checks),
+                )
+                if not all(upper_checks.values()):
+                    history_recovery["reason"] = (
+                        "upper_expanded_input_not_earlier_or_larger"
+                        if not upper_checks["starts_earlier_than_recovery"]
+                        or not upper_checks["has_more_rows_than_recovery"]
+                        else "upper_expanded_input_failed_adoption_gates"
+                    )
+                    expanded_failure.failure_context = {
+                        **dict(
+                            getattr(expanded_failure, "failure_context", {}) or {}
+                        ),
+                        "history_recovery": dict(history_recovery),
+                    }
+                    raise expanded_failure
+
+                upper_kwargs = dict(analysis_kwargs)
+                upper_kwargs["klines"] = upper_closed_rows
+                try:
+                    analysis = analyze_official_snapshot(**upper_kwargs)
+                except OfficialAnalysisError as upper_failure:
+                    history_recovery["reason"] = (
+                        "upper_expanded_analysis_still_blocked"
+                    )
+                    history_recovery["attempts"][1].update(
+                        status="analysis_blocked",
+                        analysis_failure={
+                            "exception_type": type(upper_failure).__name__,
+                            "reason": str(upper_failure),
+                            "failure_context": dict(
+                                getattr(upper_failure, "failure_context", {}) or {}
+                            ),
+                        },
+                    )
+                    upper_failure.failure_context = {
+                        **dict(
+                            getattr(upper_failure, "failure_context", {}) or {}
+                        ),
+                        "history_recovery": dict(history_recovery),
+                    }
+                    raise
+                except Exception as upper_failure:
+                    history_recovery["reason"] = (
+                        "upper_expanded_analysis_failed"
+                    )
+                    history_recovery["attempts"][1].update(
+                        status="analysis_failed",
+                        analysis_failure={
+                            "exception_type": type(upper_failure).__name__,
+                            "reason": str(upper_failure),
+                            "failure_context": dict(
+                                getattr(upper_failure, "failure_context", {}) or {}
+                            ),
+                        },
+                    )
+                    upper_failure.failure_context = {
+                        **dict(
+                            getattr(upper_failure, "failure_context", {}) or {}
+                        ),
+                        "history_recovery": dict(history_recovery),
+                    }
+                    raise
+                history_recovery["attempts"][1]["status"] = "analysis_passed"
+                expanded_rows = upper_rows
+                expanded_closed_rows = upper_closed_rows
+                expanded_first_time = upper_first_time
+                expanded_last_time = upper_last_time
+                expanded_last_dt = upper_last_dt
+                adopted_recovery_days = upper_days
+            else:
+                history_recovery["attempts"][0]["status"] = "analysis_passed"
+            history_recovery.update(
+                reason=(
+                    "upper_expanded_history_passed_original_chain"
+                    if history_recovery["attempt_count"] == 2
+                    else "expanded_history_passed_original_chain"
+                ),
+                analysis_chain_passed=True,
+                adopted_lookback_days=adopted_recovery_days,
+            )
+            source_scope = dict(analysis.get("source_scope") or {})
+            source_scope.update(
+                scope="configured_current_input",
+                configured_lookback_days=adopted_recovery_days,
+                history_recovery_applied=True,
+                instrument_lifetime_claimed=False,
+            )
+            analysis["source_scope"] = source_scope
+            analysis["history_recovery"] = dict(history_recovery)
+            rows = expanded_rows
+            closed_rows = expanded_closed_rows
+            market_data_time = expanded_last_time
+            market_dt = expanded_last_dt
+            market_data_date = requested_trade_date
         worker_revision = {}
         expectation = config.get("run_revision_expectation")
         if isinstance(expectation, Mapping):
             from .run_revision import validate_worker_analysis_revision
             worker_revision = validate_worker_analysis_revision(
                 analysis, expectation, symbol=meta.symbol)
-        if str(config.get("recommendation_level", "L0")).upper() == "L0":
+        recommendation_level = str(config.get("recommendation_level", "L0")).upper()
+        if recommendation_level == "L0":
             candidates = l0_recommendation_candidates(
-                analysis.get("l0_signal_bundle") or {}, symbol=meta.symbol, name=meta.name)
+                analysis.get("l0_signal_bundle") or {}, symbol=meta.symbol, name=meta.name,
+                reference_price=float(closed_rows[-1]["close"]), reference_time=market_data_time)
         else:
-            candidates = extract_daily_candidates(
-                event_bundle=analysis["event_bundle"], symbol=meta.symbol,
-                name=meta.name, market_data_date=market_data_date)
+            daily_l1 = dict(analysis.get("l1_daily_signal_bundle") or {})
+            candidates = [
+                {
+                    **dict(item),
+                    "symbol": meta.symbol,
+                    "name": meta.name,
+                    "side_label": (
+                        "买" if str(item.get("side") or "").lower() == "buy" else "卖"
+                    ),
+                    "bsp_label": _BSP_LABELS.get(
+                        str(item.get("bsp_code") or "").upper(),
+                        str(item.get("bsp_code") or "").upper(),
+                    ),
+                }
+                for item in [
+                    *(daily_l1.get("formal_signals") or []),
+                    *(daily_l1.get("prediction_signals") or []),
+                ]
+                if isinstance(item, Mapping)
+            ]
         event_bundle = analysis["event_bundle"]
         snapshot_evaluated_at = datetime.now(_SHANGHAI).isoformat(timespec="seconds")
         for candidate in candidates:
             candidate["snapshot_evaluated_at"] = snapshot_evaluated_at
-        return {
+        result = {
             "symbol": meta.symbol,
             "name": meta.name,
             "ok": True,
@@ -1273,17 +2473,70 @@ def scan_symbol(
             "signal_status": str(analysis["signal_status"]),
             "signal_failures": dict(analysis["signal_failures"]),
             "candidate_count": len(candidates),
-            "recommendation_level": str(config.get("recommendation_level", "L0")).upper(),
+            "recommendation_level": recommendation_level,
             "l0_signal_bundle": dict(analysis.get("l0_signal_bundle") or {}),
+            "prediction_signals": (
+                l0_prediction_candidates(
+                    analysis.get("l0_signal_bundle") or {}, symbol=meta.symbol, name=meta.name,
+                    reference_price=float(closed_rows[-1]["close"]), reference_time=market_data_time,
+                )
+                if recommendation_level == "L0"
+                else [
+                    dict(item)
+                    for item in candidates
+                    if item.get("candidate_bucket") == "watch"
+                ]
+            ),
             "l0_watch_bundle": dict(analysis.get("l0_watch_bundle") or {}),
             "l0_end_state_proposal": dict(analysis.get("l0_end_state_proposal") or {}),
+            "l1_daily_signal_diagnostics": dict(
+                dict(analysis.get("l1_daily_signal_bundle") or {}).get("diagnostics") or {}
+            ),
             "candidates": candidates,
             "coverage": dict(analysis["coverage"]),
             "duration_seconds": round(
                 (datetime.now() - started_at).total_seconds(), 3
             ),
         }
+        if analysis.get("chart_snapshot") and any(
+            item.get("bsp_code") in {"1B", "2B", "3B"}
+            for item in [*candidates, *result["prediction_signals"]]
+        ):
+            result["chart_snapshot"] = analysis["chart_snapshot"]
+        if history_recovery is not None:
+            if bool(config.get("refresh", True)):
+                try:
+                    write_cached_klines(
+                        Path(str(config.get("cache_root") or "data/a_share/kline_cache")),
+                        meta.symbol,
+                        rows,
+                        base_level=base_level,
+                        bar_time_semantics=str(
+                            config.get("bar_time_semantics") or "end"
+                        ).lower(),
+                        market=str(config.get("market") or "cn_sh_sz"),
+                    )
+                except Exception as cache_error:
+                    history_recovery["reason"] = "expanded_cache_commit_failed"
+                    cache_error.failure_context = {
+                        **dict(getattr(cache_error, "failure_context", {}) or {}),
+                        "history_recovery": dict(history_recovery),
+                    }
+                    raise
+            history_recovery.update(
+                adopted=True,
+                cache_replaced=bool(config.get("refresh", True)),
+            )
+            analysis["history_recovery"] = dict(history_recovery)
+            result["source_scope"] = dict(analysis.get("source_scope") or {})
+            result["history_recovery"] = dict(history_recovery)
+        return result
     except OfficialAnalysisError as exc:
+        if history_recovery is not None:
+            exc.failure_context = {
+                **dict(getattr(exc, "failure_context", {}) or {}),
+                "history_recovery": dict(history_recovery),
+            }
         failure_code, failure_class = _exception_failure_code(exc)
         return {
             "symbol": meta.symbol,
@@ -1304,6 +2557,11 @@ def scan_symbol(
             "traceback": traceback.format_exc(),
         }
     except Exception as exc:
+        if history_recovery is not None:
+            exc.failure_context = {
+                **dict(getattr(exc, "failure_context", {}) or {}),
+                "history_recovery": dict(history_recovery),
+            }
         failure_code, failure_class = _exception_failure_code(exc)
         return {
             "symbol": meta.symbol,
@@ -1607,6 +2865,8 @@ def run_daily_scan(
     fetcher: Callable[..., list[dict[str, Any]]] | None = None,
     progress_callback: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
+    if config.get("analysis_enabled") is False:
+        raise RuntimeError("A股分析已停用")
     started_at = datetime.now()
     max_workers = max(1, _as_int(config.get("max_workers"), 4))
     executor_mode = str(config.get("executor") or "process").strip().lower()
@@ -1665,25 +2925,39 @@ def run_daily_scan(
                         "failure_class": result.get("failure_class"), "result": result})
 
     results.sort(key=lambda item: str(item.get("symbol") or ""))
-    all_candidates = [
+    analyzed_candidates = [
         dict(candidate)
         for result in results
+        if result.get("ok") is True
         for candidate in (result.get("candidates") or [])
         if isinstance(candidate, Mapping)
     ]
+    position_ledger = load_position_ledger(config.get("position_ledger_path"))
+    all_candidates, position_gate = filter_publishable_candidates(
+        analyzed_candidates, position_ledger
+    )
     sell_signals = [dict(candidate) for candidate in all_candidates
                     if candidate.get("side") == "sell"
                     and candidate.get("candidate_bucket") == "confirmed"
                     and (candidate.get("signal_confirmed") is True or candidate.get("bsp_code") == "3S")]
     sell_signals.sort(key=lambda item: (str(item.get("confirmation_time") or ""), str(item.get("symbol") or "")), reverse=True)
     for rank, candidate in enumerate(sell_signals, 1): candidate["rank"] = rank
+    from .l1_daily_signals import (
+        l1_formal_candidate_verified,
+        l1_near_candidate_verified,
+    )
     formal_signals = [
         dict(candidate)
         for candidate in all_candidates
         if candidate.get("candidate_bucket") == "confirmed"
-        and candidate.get("signal_kind") == "divergence_fractal"
-        and candidate.get("signal_confirmed") is True
         and candidate.get("bsp_code") in SUPPORTED_BSP_CODES
+        and (
+            (
+                candidate.get("signal_kind") == "divergence_fractal"
+                and candidate.get("signal_confirmed") is True
+            )
+            or l1_formal_candidate_verified(candidate)
+        )
     ]
     formal_signals.sort(
         key=lambda item: (
@@ -1695,6 +2969,26 @@ def run_daily_scan(
     )
     for rank, candidate in enumerate(formal_signals, 1):
         candidate["rank"] = rank
+    prediction_signals = [
+        dict(event)
+        for result in results if result.get("ok") is True
+        for event in result.get("prediction_signals") or []
+        if str(event.get("target_level") or "").upper() != "L1"
+        or l1_near_candidate_verified(event)
+    ]
+    prediction_signals, prediction_position_gate = filter_publishable_candidates(
+        prediction_signals, position_ledger
+    )
+    position_gate["analyzed_prediction_sell_count"] = prediction_position_gate[
+        "analyzed_sell_count"
+    ]
+    position_gate["held_prediction_sell_count"] = prediction_position_gate[
+        "held_sell_count"
+    ]
+    prediction_signals.sort(key=lambda item: (str(item.get("bsp_code") or ""),
+        str(item.get("event_time") or ""), str(item.get("symbol") or "")), reverse=True)
+    for rank, event in enumerate(prediction_signals, 1):
+        event["rank"] = rank
     include_sides = config.get("include_sides") or ["buy", "sell"]
     if isinstance(include_sides, str):
         include_sides = [
@@ -1723,20 +3017,32 @@ def run_daily_scan(
     success_ratio = (
         success_count / len(results) if results else 0.0
     )
-    try:
-        minimum_success_ratio = float(
-            config.get("min_success_ratio", 0.95)
+    publication_policy = str(
+        config.get("publication_policy") or "coverage_thresholds"
+    ).strip().lower()
+    if publication_policy not in {"coverage_thresholds", "successful_stocks"}:
+        raise ValueError(
+            "publication_policy must be coverage_thresholds or successful_stocks"
         )
-    except (TypeError, ValueError) as exc:
-        raise ValueError("min_success_ratio must be numeric") from exc
-    if not 0.0 <= minimum_success_ratio <= 1.0:
-        raise ValueError("min_success_ratio must be between 0 and 1")
-    max_failure_raw = config.get("max_failure_count")
-    max_failure_count = (
-        None
-        if max_failure_raw in {None, ""}
-        else max(0, _as_int(max_failure_raw))
-    )
+    partial_result_publication = publication_policy == "successful_stocks"
+    if partial_result_publication:
+        minimum_success_ratio = None
+        max_failure_count = None
+    else:
+        try:
+            minimum_success_ratio = float(
+                config.get("min_success_ratio", 0.95)
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("min_success_ratio must be numeric") from exc
+        if not 0.0 <= minimum_success_ratio <= 1.0:
+            raise ValueError("min_success_ratio must be between 0 and 1")
+        max_failure_raw = config.get("max_failure_count")
+        max_failure_count = (
+            None
+            if max_failure_raw in {None, ""}
+            else max(0, _as_int(max_failure_raw))
+        )
     failure_classes = {
         "ok": success_count,
         "transient": sum(1 for item in results if item.get("ok") is not True and str(item.get("failure_class") or _classify_scan_failure(item)) == "transient"),
@@ -1754,24 +3060,59 @@ def run_daily_scan(
     symbols = [str(item.get("symbol") or item.get("code") or "") if isinstance(item, Mapping) else str(getattr(item, "symbol", "") or "") for item in stocks]
     unique_stock_count = len({item for item in symbols if item})
     expected_count_passed = expected_stock_count is None or (len(stocks) == expected_stock_count and unique_stock_count == expected_stock_count)
+    result_symbols = [str(item.get("symbol") or item.get("code") or "") for item in results]
+    exact_once_results_passed = bool(
+        symbols
+        and len(symbols) == len(result_symbols)
+        and len(set(symbols)) == len(symbols)
+        and sorted(result_symbols) == sorted(symbols)
+    )
     strict_gate = bool(config.get("strict_production_gate")) or expected_stock_count is not None
     deterministic_ratio = failure_classes["deterministic"] / len(results) if results else 1.0
     transient_ratio = failure_classes["transient"] / len(results) if results else 1.0
-    deterministic_limit = float(config.get("max_deterministic_failure_ratio", 0.03)) if strict_gate else None
-    transient_limit = float(config.get("max_transient_failure_ratio", 0.005)) if strict_gate else None
+    failure_ratio_gate_applied = strict_gate and not partial_result_publication
+    deterministic_limit = float(config.get("max_deterministic_failure_ratio", 0.03)) if failure_ratio_gate_applied else None
+    transient_limit = float(config.get("max_transient_failure_ratio", 0.005)) if failure_ratio_gate_applied else None
     ratio_passed = (
-        not strict_gate
+        not failure_ratio_gate_applied
         or (deterministic_ratio <= float(deterministic_limit) and transient_ratio <= float(transient_limit) and failure_classes["unknown"] == 0)
     )
-    coverage_passed = bool(
-        results
-        and success_ratio >= minimum_success_ratio
-        and (
-            max_failure_count is None
-            or failure_count <= max_failure_count
+    if partial_result_publication:
+        coverage_passed = bool(
+            success_count > 0
+            and expected_stock_count is not None
+            and expected_count_passed
+            and exact_once_results_passed
         )
-        and expected_count_passed
-        and ratio_passed
+    else:
+        coverage_passed = bool(
+            results
+            and success_ratio >= float(minimum_success_ratio)
+            and (
+                max_failure_count is None
+                or failure_count <= max_failure_count
+            )
+            and expected_count_passed
+            and ratio_passed
+        )
+    coverage_reason = (
+        "coverage_ok"
+        if coverage_passed
+        else "no_successful_stocks"
+        if partial_result_publication and success_count == 0
+        else "expected_stock_count_mismatch"
+        if partial_result_publication and (
+            expected_stock_count is None or not expected_count_passed
+        )
+        else "result_identity_mismatch"
+        if partial_result_publication and not exact_once_results_passed
+        else "deterministic_failures"
+        if failure_classes["deterministic"]
+        else "transient_failures"
+        if failure_classes["transient"]
+        else "unknown_failures"
+        if failure_classes["unknown"]
+        else "coverage_mismatch"
     )
     status = (
         "failed"
@@ -1782,6 +3123,20 @@ def run_daily_scan(
         if failure_count
         else "ok"
     )
+    l1_rejections: dict[str, int] = {}
+    l1_daily_totals = {
+        "original_buy_event_count": 0,
+        "original_sell_event_count": 0,
+        "formal_count": 0,
+        "near_count": 0,
+        "rejected_event_count": 0,
+    }
+    for result in results:
+        diagnostics = dict(result.get("l1_daily_signal_diagnostics") or {})
+        for key in l1_daily_totals:
+            l1_daily_totals[key] += _as_int(diagnostics.get(key))
+        for reason, count in dict(diagnostics.get("rejection_reason_counts") or {}).items():
+            l1_rejections[str(reason)] = l1_rejections.get(str(reason), 0) + _as_int(count)
     finished_at = datetime.now()
     return {
         "schema_version": "a_share_official_bsp_scan_v1",
@@ -1805,12 +3160,16 @@ def run_daily_scan(
         "publishable": coverage_passed,
         "coverage_gate": {
             "passed": coverage_passed,
+            "publication_policy": publication_policy,
+            "partial_results": failure_count > 0,
+            "failure_ratio_gate_applied": failure_ratio_gate_applied,
             "min_success_ratio": minimum_success_ratio,
             "max_failure_count": max_failure_count,
             "expected_stock_count": expected_stock_count,
             "actual_stock_count": len(stocks),
             "unique_stock_count": unique_stock_count,
             "expected_count_passed": expected_count_passed,
+            "exact_once_results_passed": exact_once_results_passed,
             "strict_production_gate": strict_gate,
             "deterministic_failure_ratio": round(deterministic_ratio, 6),
             "transient_failure_ratio": round(transient_ratio, 6),
@@ -1821,14 +3180,12 @@ def run_daily_scan(
             "deterministic_failure_count": failure_classes["deterministic"],
             "transient_failure_count": failure_classes["transient"],
             "retry_exhausted_count": retry_exhausted_count,
-            "classification": "pass" if coverage_passed else (
-                "deterministic_failures" if failure_classes["deterministic"] else "transient_failures" if failure_classes["transient"] else "unknown_failures" if failure_classes["unknown"] else "coverage_mismatch"
-            ),
-            "reason": "coverage_ok" if coverage_passed else (
-                "deterministic_failures" if failure_classes["deterministic"] else "transient_failures" if failure_classes["transient"] else "unknown_failures" if failure_classes["unknown"] else "coverage_mismatch"
-            ),
+            "classification": "pass" if coverage_passed else coverage_reason,
+            "reason": coverage_reason,
         },
         "candidate_count": len(all_candidates),
+        "analyzed_candidate_count": len(analyzed_candidates),
+        "position_gate": position_gate,
         "recommendation_level": str(config.get("recommendation_level", "L0")).upper(),
         "include_bsp_codes": include_codes,
         "limit_per_bsp_code": bool(config.get("limit_per_bsp_code", False)),
@@ -1855,6 +3212,10 @@ def run_daily_scan(
                 if result.get("ok") is True
             ),
         },
+        "l1_daily_signal_diagnostics": {
+            **l1_daily_totals,
+            "rejection_reason_counts": l1_rejections,
+        },
         "counts": {
             f"{side}_{bucket}": sum(
                 1
@@ -1871,6 +3232,9 @@ def run_daily_scan(
         "l0_end_observation_summary": _l0_end_observation_summary(results),
         "candidates": selected,
         "formal_signals": formal_signals,
+        "prediction_signals": prediction_signals,
+        "prediction_counts": {code: sum(event.get("bsp_code") == code for event in prediction_signals)
+                              for code in SUPPORTED_BSP_CODES},
         "sell_signals": sell_signals,
         "results": results,
     }

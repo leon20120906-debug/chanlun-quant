@@ -427,8 +427,27 @@ def _revision_payload_row(row: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _revision_row_bytes(row: Mapping[str, Any]) -> bytes:
+    time_text = str(row.get("time") or row.get("time_key") or "")
+    dea = float(row.get("dea") or 0.0)
+    dif = float(row.get("dif") or 0.0)
+    macd = float(row.get("macd") or 0.0)
+    if (
+        time_text.isascii()
+        and '"' not in time_text
+        and "\\" not in time_text
+        and math.isfinite(dea)
+        and math.isfinite(dif)
+        and math.isfinite(macd)
+        and all(ord(ch) >= 32 for ch in time_text)
+    ):
+        return f'{{"dea":{dea!r},"dif":{dif!r},"macd":{macd!r},"time":"{time_text}"}}'.encode("ascii")
     return json.dumps(
-        _revision_payload_row(row),
+        {
+            "time": time_text,
+            "macd": macd,
+            "dif": dif,
+            "dea": dea,
+        },
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -795,7 +814,7 @@ def _append_cached_rows(
     return result, next_entry
 
 
-def _endpoints_match(
+def _prefix_source_matches(
     klines: Sequence[Mapping[str, Any]], rows: ValidatedMacdRows
 ) -> bool:
     if len(klines) != rows.source_count or len(rows) != rows.source_count:
@@ -805,32 +824,25 @@ def _endpoints_match(
     trusted_source = isinstance(klines, KlinePrefixView) and klines._proof_matches_source()
     if trusted_source:
         kline_times = klines.time_index
-        # A validated MACD prefix may be reused only when every source close
-        # still matches.  Endpoint-only checks would silently accept a middle
-        # bar mutation and contaminate the recursive state.
-        if len(rows.time_index) == len(kline_times):
-            for index in range(len(klines)):
-                row = klines._raw_row(index)  # type: ignore[union-attr]
-                if (
-                    rows.time_index[index] != kline_times[index]
-                    or _close(row) != _close(rows[index])
-                ):
-                    return False
+        kline_at = klines._raw_row
     else:
         kline_times = tuple(_kline_time(row) for row in klines)
-    return bool(
-        kline_times
-        and kline_times[0] == rows.source_first_time
-        and kline_times[-1] == rows.source_last_time
-        and _close(
-            klines._raw_row(0) if isinstance(klines, KlinePrefixView) else klines[0]
-        )
-        == rows.source_first_close
-        and _close(
-            klines._raw_row(-1) if isinstance(klines, KlinePrefixView) else klines[-1]
-        )
-        == rows.source_last_close
-    )
+        kline_at = klines.__getitem__
+    if (
+        not kline_times
+        or kline_times != rows.time_index
+        or kline_times[0] != rows.source_first_time
+        or kline_times[-1] != rows.source_last_time
+        or _close(kline_at(0)) != rows.source_first_close
+        or _close(kline_at(len(klines) - 1)) != rows.source_last_close
+    ):
+        return False
+    # EMA state depends on every close, even when length and endpoints match.
+    for index, macd_row in enumerate(rows):
+        close = _close(kline_at(index))
+        if close is None or close != _close(macd_row):
+            return False
+    return True
 
 
 def compute_sorted_prefix_macd_rows(
@@ -972,7 +984,7 @@ def resolve_prefix_macd_rows(
         kline_rows = [dict(row) for row in klines if isinstance(row, Mapping)]
         if len(kline_rows) != len(klines):
             raise ValueError("K-line prefix contains a non-mapping row")
-    if isinstance(macd_rows, ValidatedMacdRows) and _endpoints_match(
+    if isinstance(macd_rows, ValidatedMacdRows) and _prefix_source_matches(
         kline_rows, macd_rows
     ):
         generation_matches = True
@@ -1051,7 +1063,7 @@ def slice_prefix_macd_rows(
         time_index=full_rows.time_index[:count],
         generation_revision=full_rows.generation_revision,
     )
-    if not _endpoints_match(prefix_klines, sliced):
+    if not _prefix_source_matches(prefix_klines, sliced):
         raise ValueError("MACD prefix slice does not match current K-line prefix")
     return sliced
 
@@ -1112,7 +1124,7 @@ def advance_prefix_macd_rows(
     prefix_rows._prefix_revisions = _LazyPrefixRevisions(prefix_rows)
     prefix_rows.generation_revision = full_rows.generation_revision
     prefix_rows.macd_revision = full_rows._prefix_revisions[target_count]
-    if not _endpoints_match(prefix_klines, prefix_rows):
+    if not _prefix_source_matches(prefix_klines, prefix_rows):
         raise ValueError("advanced MACD prefix does not match current K-line prefix")
     return prefix_rows
 

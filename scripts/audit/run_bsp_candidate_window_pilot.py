@@ -7,6 +7,9 @@ evidence.
 """
 from __future__ import annotations
 
+if __name__ == "__main__":
+    raise SystemExit("历史买卖点和旧版分析入口已停用。当前分析请使用 V70。")
+
 import argparse
 import hashlib
 import html
@@ -598,7 +601,3 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR); parser.add_argument("--klines", type=Path); parser.add_argument("--bsp-events", type=Path); parser.add_argument("--l0", type=Path); parser.add_argument("--l1", type=Path); parser.add_argument("--centers", type=Path); parser.add_argument("--output-dir", type=Path, required=True); parser.add_argument("--symbol", default="XAUUSD"); parser.add_argument("--base-level", default="1M"); parser.add_argument("--max-windows", type=int, default=MAX_WINDOWS); parser.add_argument("--warmup-bars", type=int, default=MAX_WARMUP); parser.add_argument("--budget-seconds", type=float, default=DEFAULT_BUDGET_SECONDS); parser.add_argument("--seg-runner", type=Path, default=DEFAULT_RUNNER)
     return parser
-
-
-if __name__ == "__main__":
-    print(json.dumps(run_pilot(_parser().parse_args()), ensure_ascii=False, indent=2))

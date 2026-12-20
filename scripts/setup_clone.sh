@@ -26,4 +26,4 @@ if [[ "$BUILD_RUST" -eq 1 ]]; then
   cargo build --manifest-path rust_core/Cargo.toml -p chan-core-tools --bins --release --locked --target-dir rust_core/target
 fi
 "$PYTHON" scripts/verify_clone.py
-echo 'V51 algorithm bootstrap complete. MT5 synchronization is Windows-only and was not started.'
+echo 'V71 R4F algorithm bootstrap complete. MT5 synchronization is Windows-only and was not started.'

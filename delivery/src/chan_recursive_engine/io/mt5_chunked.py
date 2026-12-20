@@ -39,7 +39,7 @@ def _timeframe_from_level(base_level: str) -> int:
 
 
 def _format_mt5_display_time(ts: int) -> str:
-    # Match the legacy MT5 pipeline in C:\Users\lenovo\OneDrive\02-交易\chan.py_ver2\main1.py:
+    # Match the legacy MT5 time basis.
     # pandas.to_datetime(..., unit='s') interprets MT5 epoch seconds as a naive UTC timestamp.
     # The downstream MQ5 drawing flow already expects that same time basis.
     return datetime.utcfromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M:%S")

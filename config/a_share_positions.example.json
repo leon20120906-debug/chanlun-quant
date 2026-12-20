@@ -1,0 +1,17 @@
+{
+  "schema_version": "a_share_position_ledger_v1",
+  "as_of": "2026-11-29 09:20:00",
+  "valid_from": "2026-11-29 09:20:00",
+  "valid_until": "2026-11-29 15:00:00",
+  "usage_note": "盘前从真实持仓确认可卖数量后，明确限定为当天盘中有效；成交或仓位变化后立即用新快照替换，不能用未来日期快照回填旧信号。",
+  "positions": [
+    {
+      "position_id": "replace-with-broker-position-id",
+      "symbol": "sh.600000",
+      "opened_at": "2026-11-28 14:55:00",
+      "quantity": 100,
+      "sold_quantity": 0,
+      "sellable_quantity": 100
+    }
+  ]
+}

@@ -40,6 +40,8 @@ async def local_only(request: Request, call_next):
         return JSONResponse({"detail": "无效的本机Host"}, status_code=403)
     if request.method == "POST" and request.headers.get("sec-fetch-site") == "cross-site":
         return JSONResponse({"detail": "不允许跨站启动扫描"}, status_code=403)
+    if load_workbench_config(CONFIG_PATH).get("analysis_enabled") is False:
+        return JSONResponse({"detail": "A股工作台已停用"}, status_code=410)
     return await call_next(request)
 
 

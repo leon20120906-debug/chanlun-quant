@@ -39,7 +39,7 @@ def _base_config(tmp_path: Path, *, higher_level_engine: str) -> dict:
         "center_recent_l2_count": 10,
         "mt5_display_enabled": True, "mt5_display_l0_recent_count": 500,
         "mt5_display_l1_recent_count": 0, "mt5_display_l2_recent_count": 0,
-        "mt5_display_center_recent_count": 20, "mt5_display_bsp_recent_count": 5,
+        "mt5_display_center_recent_count": 20,
         "higher_level_engine": higher_level_engine,
     }
 
@@ -91,11 +91,19 @@ def _run_main_once(module, monkeypatch, cfg: dict, *, failed: bool = False):
 
 
 def test_higher_level_engine_configs_default_to_authoritative_sidepath() -> None:
-    for path in (DEFAULT_CONFIG_PATH, LOCAL_CONFIG_PATH):
+    paths = [
+        DEFAULT_CONFIG_PATH,
+        DEFAULT_CONFIG_PATH.with_name("mt5_sync.18.json"),
+        DEFAULT_CONFIG_PATH.with_name("mt5_sync.v24_18.json"),
+    ]
+    if LOCAL_CONFIG_PATH.is_file():
+        paths.append(LOCAL_CONFIG_PATH)
+    for path in paths:
         payload = json.loads(path.read_text(encoding="utf-8"))
         assert payload["higher_level_engine"] == "sidepath"
         assert "sidepath_l0_to_l4_enabled" not in payload
         assert not {
+            "mt5_display_bsp_recent_count",
             "bsp_recent_l2_case_count",
             "bsp_live_enabled",
             "bsp_flow_enabled",

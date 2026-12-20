@@ -623,23 +623,6 @@ def test_ea_adapter_requires_human_acceptance_and_proven_semantic_mapping():
     assert ea["status"] == "ok"
     assert ea["signal"]["signal_id"] == "bsp-approved"
 
-    # Existing Telegram push collector must consume the new official EA shape
-    # and use the stable BSP event ID as its idempotency identity.
-    repo_root = ROOT.parents[1]
-    ver5_src = repo_root / "delivery" / "src"
-    if str(ver5_src) not in sys.path:
-        sys.path.insert(0, str(ver5_src))
-    from chan_recursive_engine.notify.mt5_signal_push import _item_from_ea_signal
-    item = _item_from_ea_signal(ea)
-    assert item is not None
-    assert item.signal_id == "bsp-approved"
-    assert item.action == "enter"
-
-    second = _item_from_ea_signal({**ea, "signal": {**ea["signal"], "signal_id": "bsp-2"}})
-    assert second is not None
-    assert item.structural_slot_key() != second.structural_slot_key()
-    assert item.legacy_l0_slot_key() != second.legacy_l0_slot_key()
-
 
 def test_ea_adapter_rejects_expired_triggered_event():
     from chan_bsp.bundle import build_ea_signal_from_official_events

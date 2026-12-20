@@ -58,7 +58,8 @@ def test_all_entry_points_use_current_config_and_fresh_cycle_processes() -> None
     assert "run_mt5_sync_18_half_hourly.cmd" in legacy_cmd
     assert "--run-once" in helper
     assert "verify_mt5_runtime.py" in helper
-    assert "Show-WaitCountdown -Milliseconds ($restSeconds * 1000)" in helper
+    assert "Show-WaitCountdown -Milliseconds ($effectiveRest * 1000)" in helper
+    assert "[Math]::Pow(2, $count - 1)" in helper
     assert "CHAN_EXPECTED_ALGORITHM_REVISION" in helper
     assert "CHAN_EXPECTED_RULE_VERSION" in helper
     assert "module is not production delivery/src" in verifier
@@ -231,3 +232,127 @@ def test_scheduler_fixed_rest_override(tmp_path: Path, monkeypatch) -> None:
         exec(code, scope)
         assert scope["rest_seconds"] == seconds
         assert scope["_format_duration_text"](seconds) == display
+
+
+def test_cycle_rule_snapshot_and_scheduler_recovery_contract(tmp_path: Path) -> None:
+    """Keep one cycle on one rule copy and keep every symbol in the next cycle."""
+    helper = RUST / "scripts" / "start_mt5_runtime.ps1"
+    helper_text = helper.read_text(encoding="utf-8-sig")
+    fake_repo = tmp_path / "repo"
+    live_package = fake_repo / "delivery" / "src" / "chan_recursive_engine"
+    snapshot = fake_repo / "artifacts" / "mt5_sync" / "logs" / (
+        ".rule_src_" + "1" * 32
+    )
+    live_package.mkdir(parents=True)
+    (live_package / "__init__.py").write_text("", encoding="utf-8")
+    (live_package / "production_api.py").write_text(
+        "REVISION = 'before-copy'\n", encoding="utf-8"
+    )
+
+    # Execute the production PowerShell snapshot functions against an isolated
+    # package. No broker, runtime lock, production state, or MT5 file is used.
+    snapshot_script = tmp_path / "snapshot.ps1"
+    snapshot_script.write_text(
+        "$ErrorActionPreference='Stop'\n"
+        "$tokens=$null;$errors=$null\n"
+        f"$ast=[System.Management.Automation.Language.Parser]::ParseFile('{helper}',[ref]$tokens,[ref]$errors)\n"
+        "if($errors.Count){throw 'scheduler syntax error'}\n"
+        "foreach($name in @('Get-RuleSourceHashes','New-CycleRuleSource')){\n"
+        "  $fn=$ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)\n"
+        "  if($null -eq $fn){throw \"missing function $name\"}\n"
+        "  Invoke-Expression $fn.Extent.Text\n"
+        "}\n"
+        f"New-CycleRuleSource '{fake_repo / 'delivery' / 'src'}' '{snapshot}'\n",
+        encoding="utf-8-sig",
+    )
+    subprocess.run(
+        ["powershell", "-NoProfile", "-File", str(snapshot_script)],
+        check=True,
+        cwd=REPO,
+    )
+    (live_package / "production_api.py").write_text(
+        "REVISION = 'after-copy'\n", encoding="utf-8"
+    )
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            (
+                "import os,sys;from pathlib import Path;"
+                f"sys.path.insert(0,{str(RUST / 'src')!r});"
+                f"os.environ['CHAN_MT5_CYCLE_DELIVERY_SRC']={str(snapshot)!r};"
+                "from mt5_rule_source import activate_mt5_rule_source;"
+                f"activate_mt5_rule_source(Path({str(fake_repo)!r}));"
+                "from chan_recursive_engine.production_api import REVISION;print(REVISION)"
+            ),
+        ],
+        check=True,
+        cwd=REPO,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+    )
+    assert probe.stdout.strip() == "before-copy"
+
+    # Execute the coordinator's outcome and dispatch statements without a broker.
+    ast_probe = tmp_path / "scheduler_contract.ps1"
+    ast_probe.write_text(
+        "$ErrorActionPreference='Stop'\n"
+        "$tokens=$null;$errors=$null\n"
+        f"$ast=[System.Management.Automation.Language.Parser]::ParseFile('{helper}',[ref]$tokens,[ref]$errors)\n"
+        "if($errors.Count){throw 'scheduler syntax error'}\n"
+        "$identityIf=$ast.Find({param($node) $node -is [System.Management.Automation.Language.IfStatementAst] -and $node.Extent.Text -match '^if \\(\\$previousRuleIdentity.*-cne.*\\$ruleIdentity\\)'},$true)\n"
+        "$driftIf=$ast.Find({param($node) $node -is [System.Management.Automation.Language.IfStatementAst] -and $node.Extent.Text -match '^if \\(\\$sourceDrift\\)'},$true)\n"
+        "$select=$ast.Find({param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$cycleSymbols'},$true).Extent.Text\n"
+        "if($null -eq $identityIf -or $null -eq $driftIf -or -not $select){throw 'scheduler branch missing'}\n"
+        "$driftBody=($driftIf.Clauses[0].Item2.Statements | ForEach-Object {$_.Extent.Text}) -join [Environment]::NewLine\n"
+        "$ordinaryBody=($driftIf.Clauses[1].Item2.Statements | ForEach-Object {$_.Extent.Text}) -join [Environment]::NewLine\n"
+        "function Write-SchedulerStatus([string]$message){}\n"
+        "$configuredSymbols=@(1..18 | ForEach-Object {\"S$_\"})\n"
+        "$preflight=[pscustomobject]@{symbols=$configuredSymbols}\n"
+        "$quarantinedSymbols=@{};$retrySymbols=@();$transientRetryCounts=@{};$continuationCursors=@{}\n"
+        "$waitingSymbols=@{};$marketFrontierBlockedSymbols=@{};$MARKET_FRONTIER_BLOCKED='market_frontier_blocked'\n"
+        "$cycle=1;$sourceDriftRetries=0;$sourceDrift=$true\n"
+        "$cycleResult=[pscustomobject]@{cycle_failure_class='runtime_source_drift';results=@();failed_jobs=@()}\n"
+        "Invoke-Expression $driftBody\n"
+        "if($sourceDriftRetries -ne 1){throw 'source drift was not scheduled for retry'}\n"
+        "$bounded=$false;try{Invoke-Expression $driftBody}catch{$bounded=$true}\n"
+        "if(-not $bounded){throw 'repeated source drift was not bounded'}\n"
+        "$previousRuleIdentity='same';$ruleIdentity='same'\n"
+        "foreach($class in @('unknown','deterministic_contract','transient_broker_or_io','timeout_or_budget','market_frontier_blocked')){\n"
+        "  $failedJobs=@([pscustomobject]@{symbol='S18';failure_class=$class;resumable=$true;checkpoint_progress=@{checkpoint_identity='input';resume_cursor='input:1'}})\n"
+        "  $cycleResult=[pscustomobject]@{cycle_failure_class=$class;results=@();failed_jobs=$failedJobs}\n"
+        "  $waitingJobs=@();$waitingNames=@();$failedNames=@('S18');$legacyMarketFrontierNames=@()\n"
+        "  Invoke-Expression $ordinaryBody\n"
+        "  Invoke-Expression $identityIf.Extent.Text;Invoke-Expression $select\n"
+        "  if(($cycleSymbols -join ',') -ne ($configuredSymbols -join ',')){throw ('after {0}, selected {1} of 18 symbols' -f $class,$cycleSymbols.Count)}\n"
+        "}\n"
+        "$ruleIdentity='changed'\n"
+        "Invoke-Expression $identityIf.Extent.Text;Invoke-Expression $select\n"
+        "if(($cycleSymbols -join ',') -ne ($configuredSymbols -join ',')){throw 'rule change lost configured symbols'}\n",
+        encoding="utf-8-sig",
+    )
+    subprocess.run(
+        ["powershell", "-NoProfile", "-File", str(ast_probe)],
+        check=True,
+        cwd=REPO,
+    )
+
+    sys.path.insert(0, str(RUST / "src"))
+    try:
+        from mt5_sync_support.failure_classification import (
+            RUNTIME_SOURCE_DRIFT,
+            classify_failure,
+        )
+
+        assert classify_failure(
+            "sidepath source revision does not match launcher preflight: expected a, loaded b",
+            exception_type="RuntimeError",
+        ) == RUNTIME_SOURCE_DRIFT
+        assert classify_failure(
+            "one symbol has a genuine analysis failure",
+            exception_type="RuntimeError",
+        ) == "unknown"
+    finally:
+        sys.path.remove(str(RUST / "src"))

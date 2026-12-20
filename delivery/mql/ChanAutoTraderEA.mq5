@@ -11,9 +11,6 @@ const bool OfficialBspMt5BridgeEnabled = false; // hard disconnect; no legacy BS
 
 input string SignalLevelToken        = "KL_TYPE_K_1M";
 input string SignalFileName          = "{SYMBOL}_{SIGNAL_LEVEL}_ea_signal.json";
-input bool   UseBspFlowFallback      = false;
-input bool   AllowBspFlowFallbackLive = false;
-input string BspFlowFileName         = "{SYMBOL}_{SIGNAL_LEVEL}_bsp_flow.json";
 input int    PollSeconds             = 5;
 input bool   AllowLiveTrading        = false;
 input bool   ShowStatusPanel         = true;
@@ -249,18 +246,6 @@ string ExtractJsonObjectByKey(string json, string key)
    int openPos = StringFind(json, "{", kpos + StringLen(keypat));
    if(openPos < 0) return "";
    int closePos = FindMatchingJsonChar(json, openPos, 123, 125);
-   if(closePos < 0) return "";
-   return StringSubstr(json, openPos + 1, closePos - openPos - 1);
-}
-
-string ExtractJsonArrayByKey(string json, string key)
-{
-   string keypat = "\"" + key + "\"";
-   int kpos = StringFind(json, keypat);
-   if(kpos < 0) return "";
-   int openPos = StringFind(json, "[", kpos + StringLen(keypat));
-   if(openPos < 0) return "";
-   int closePos = FindMatchingJsonChar(json, openPos, 91, 93);
    if(closePos < 0) return "";
    return StringSubstr(json, openPos + 1, closePos - openPos - 1);
 }
@@ -510,86 +495,6 @@ bool ParseEaSignalJson(string json, ChanEaSignal &signal)
    return FillSignalFromObject(obj, "ea_signal", signal);
 }
 
-bool FindLatestEnterEventInArray(string arrayInner, ChanEaSignal &bestSignal)
-{
-   bool found = false;
-   int p = 0;
-   while(true)
-   {
-      int openPos = StringFind(arrayInner, "{", p);
-      if(openPos < 0)
-         break;
-      int closePos = FindMatchingJsonChar(arrayInner, openPos, 123, 125);
-      if(closePos < 0)
-         break;
-      string obj = StringSubstr(arrayInner, openPos + 1, closePos - openPos - 1);
-      p = closePos + 1;
-
-      ChanEaSignal candidate;
-      if(!FillSignalFromObject(obj, "bsp_flow", candidate))
-         continue;
-      if(candidate.action != "enter")
-         continue;
-      if(candidate.symbol != _Symbol && candidate.symbol != SafeFileToken(_Symbol))
-         candidate.symbol = _Symbol;
-
-      if(!found || candidate.anchor_dt > bestSignal.anchor_dt)
-      {
-         bestSignal = candidate;
-         found = true;
-      }
-   }
-   return found;
-}
-
-bool ParseBspFlowJson(string json, ChanEaSignal &signal)
-{
-   ResetSignal(signal);
-   string status = GetJsonValue(json, "status");
-   if(StringLen(status) > 0 && status != "ok")
-      return false;
-
-   bool found = false;
-   string recentCases = ExtractJsonArrayByKey(json, "recent_cases");
-   string cases = recentCases;
-   if(StringLen(cases) == 0)
-      cases = ExtractJsonArrayByKey(json, "cases");
-
-   if(StringLen(cases) > 0)
-   {
-      int p = 0;
-      while(true)
-      {
-         int openPos = StringFind(cases, "{", p);
-         if(openPos < 0)
-            break;
-         int closePos = FindMatchingJsonChar(cases, openPos, 123, 125);
-         if(closePos < 0)
-            break;
-         string caseObj = StringSubstr(cases, openPos + 1, closePos - openPos - 1);
-         p = closePos + 1;
-
-         string eventsInner = ExtractJsonArrayByKey(caseObj, "l0_event_analysis");
-         ChanEaSignal caseBest;
-         if(FindLatestEnterEventInArray(eventsInner, caseBest))
-         {
-            if(!found || caseBest.anchor_dt > signal.anchor_dt)
-            {
-               signal = caseBest;
-               found = true;
-            }
-         }
-      }
-   }
-
-   if(found)
-      return true;
-
-   string selectedCase = ExtractJsonObjectByKey(json, "selected_case");
-   string eventsInner = ExtractJsonArrayByKey(selectedCase, "l0_event_analysis");
-   return FindLatestEnterEventInArray(eventsInner, signal);
-}
-
 bool LoadLatestSignal(ChanEaSignal &signal, string &fileSignature, string &loadStatus)
 {
    ResetSignal(signal);
@@ -611,38 +516,9 @@ bool LoadLatestSignal(ChanEaSignal &signal, string &fileSignature, string &loadS
    else
       loadStatus = "ea signal file missing/unreadable: " + eaFile;
 
-   if(!UseBspFlowFallback)
-   {
-      if(StringFind(loadStatus, "missing/unreadable") >= 0)
-         loadStatus = loadStatus + "; bsp fallback disabled";
-      else
-         loadStatus = loadStatus + "; bsp fallback disabled";
-      return false;
-   }
-   if(AllowLiveTrading && !AllowBspFlowFallbackLive)
-   {
-      loadStatus = loadStatus + "; bsp fallback disabled in live";
-      return false;
-   }
-
-   string bspFile = ResolveTemplateFileName(BspFlowFileName);
-   if(ReadTextFile(bspFile, json))
-   {
-      fileSignature = bspFile + "|" + IntegerToString(StringLen(json)) + "|" + IntegerToString(SimpleTextChecksum(json));
-      if(ParseBspFlowJson(json, signal))
-      {
-         loadStatus = "fallback signal loaded: " + bspFile;
-         return true;
-      }
-      loadStatus = loadStatus + "; bsp flow has no valid enter: " + bspFile;
-   }
-   else
-      loadStatus = loadStatus + "; bsp flow missing/unreadable: " + bspFile;
-
    return false;
 }
 
-// ---------- risk / execution helpers ----------
 bool IsSignalFresh(ChanEaSignal &signal)
 {
    int minutes = signal.expire_minutes > 0 ? signal.expire_minutes : SignalExpireMinutes;
@@ -1187,7 +1063,9 @@ void ProcessSignalCycle()
    if(!OfficialBspMt5BridgeEnabled)
    {
       g_lastStatus = "official BSP MT5 bridge retired";
-      UpdateStatusPanel();
+      ChanEaSignal emptySignal;
+      ResetSignal(emptySignal);
+      UpdateStatusPanel(emptySignal);
       return;
    }
    ChanEaSignal signal;
@@ -1219,11 +1097,10 @@ int OnInit()
    trade.SetDeviationInPoints(SlippagePoints);
    EventSetTimer(MathMax(1, PollSeconds));
    g_lastStatus = "ready";
-   PrintFormat("[ChanEA] initialized symbol=%s live=%s signal=%s fallback=%s",
+   PrintFormat("[ChanEA] initialized symbol=%s live=%s signal=%s",
       _Symbol,
       AllowLiveTrading ? "true" : "false",
-      ResolveTemplateFileName(SignalFileName),
-      ResolveTemplateFileName(BspFlowFileName)
+      ResolveTemplateFileName(SignalFileName)
    );
    return INIT_SUCCEEDED;
 }

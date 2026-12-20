@@ -18,6 +18,14 @@ from mt5_sync_support.fetch import (
     resolve_incremental_fetch_plan,
 )
 from mt5_sync_support.io import _write_json_atomic
+from mt5_sync_support.initialization_recovery import (
+    CACHE_ONLY_NO_FORMAL,
+    DAMAGED_FORMAL_HISTORY,
+    VALID_FORMAL_BASELINE,
+    VALID_FORMAL_NO_L2,
+    append_initialization_event,
+    formal_evidence_inventory,
+)
 from mt5_sync_support.runtime import run_cache_filter, run_rust_l0
 from mt5_sync_support.kline_cache_store import (
     GENERATION_SCHEMA_VERSION,
@@ -199,16 +207,6 @@ def _resolve_symbol_fetch_plan(
     end_dt_exclusive: datetime,
     rust_bin: str,
 ) -> dict[str, Any]:
-    if bool(args.get("_force_full")):
-        return {
-            "mode": "full",
-            "fetch_start_dt": start_dt,
-            "analysis_start_dt": start_dt,
-            "requested_replace_start_dt": start_dt,
-            "reason": str(args.get("_force_full_reason") or "forced_full_rebuild"),
-            "cached_prefix_rows": [],
-        }
-
     summary_path = symbol_dir / f"{legacy_stub}_cache_summary.json"
     cache_summary: dict | None = _load_json_if_exists(summary_path)
     if cache_summary is None and combined_klines_path.exists():
@@ -218,11 +216,61 @@ def _resolve_symbol_fetch_plan(
         except Exception:
             cache_summary = None
 
+    cache_present = bool(cache_summary and int(cache_summary.get("total_rows") or 0) > 0)
+    # Imported lazily to keep this low-level cache module independent from the
+    # delivery package during import.  The classifier verifies formal
+    # state/manifest/receipt/audit bindings; cache_summary alone is never a
+    # successful-initialization marker.
+    from mt5_sync_support.higher_level import classify_formal_initialization_state
+    initialization = classify_formal_initialization_state(
+        symbol_dir=symbol_dir,
+        mt5_dir=Path(args.get("mt5_dir") or symbol_dir),
+        stub=legacy_stub,
+        cache_present=cache_present,
+        previous_l2_segments=previous_l2_segments,
+    )
+    if initialization["state"] == DAMAGED_FORMAL_HISTORY:
+        issues = ",".join(initialization.get("issues") or ["unknown"])
+        error = RuntimeError(f"damaged_formal_history_recovery_forbidden:{issues}")
+        error.failure_class = "corrupt_formal_state"
+        error.initialization = initialization
+        raise error
+    if bool(args.get("_force_full")):
+        return {
+            "mode": "full",
+            "fetch_start_dt": start_dt,
+            "analysis_start_dt": start_dt,
+            "requested_replace_start_dt": start_dt,
+            "reason": str(args.get("_force_full_reason") or "forced_full_rebuild"),
+            "initialization": initialization,
+            "cached_prefix_rows": [],
+            "_raw_cached_prefix_rows": [],
+        }
+    fallback_anchors: list[dict] = []
+    fallback_level = ""
+    if initialization["state"] == VALID_FORMAL_NO_L2:
+        lower = _load_previous_display_segments(
+            symbol_dir=symbol_dir,
+            old_symbol_dir=symbol_dir,
+            legacy_stub=legacy_stub,
+            raw_stub=legacy_stub,
+            authoritative_sidepath=True,
+            levels=("L1", "L0"),
+        )
+        for level in ("L1", "L0"):
+            if lower[level]:
+                fallback_anchors = lower[level]
+                fallback_level = level
+                break
+
     plan = resolve_incremental_fetch_plan(
         cache_summary=cache_summary,
         previous_l2_segments=previous_l2_segments,
         requested_start_dt=start_dt,
         requested_end_dt_exclusive=end_dt_exclusive,
+        initialization_state=str(initialization["state"]),
+        fallback_anchor_segments=fallback_anchors,
+        fallback_anchor_level=fallback_level,
     )
     if plan["mode"] == "incremental":
         # A valid v2 generation is enough for planning.  The logical snapshot
@@ -288,9 +336,44 @@ def _resolve_symbol_fetch_plan(
                 except Exception:
                     pass
             cached_prefix = list(raw_cached_prefix)
+    elif plan["mode"] == "recovery_full":
+        expected_rows = int((cache_summary or {}).get("total_rows") or 0)
+        cache_usable = _cache_generation_metadata_usable(
+            symbol_dir=symbol_dir,
+            legacy_stub=legacy_stub,
+            symbol=str(symbol or (cache_summary or {}).get("symbol") or legacy_stub.split("_KL_TYPE_", 1)[0]),
+            base_level=str(base_level or (cache_summary or {}).get("base_level") or "1M"),
+            expected_row_count=expected_rows,
+            combined_klines_path=combined_klines_path,
+        )
+        latest = _parse_dt(
+            (cache_summary or {}).get("latest_closed_kline_time")
+            or (cache_summary or {}).get("latest_kline_time")
+        )
+        if cache_usable and latest is not None:
+            refresh_start = max(start_dt, latest)
+            plan.update(
+                fetch_start_dt=refresh_start,
+                requested_replace_start_dt=refresh_start,
+                recovery_cache_reused=True,
+            )
+            raw_cached_prefix = _load_cached_prefix_rows(
+                combined_klines_path,
+                before_dt=refresh_start,
+                symbol_dir=symbol_dir,
+                legacy_stub=legacy_stub,
+            )
+            cached_prefix = list(raw_cached_prefix)
+        else:
+            # Unproven market cache may be overwritten by a fresh fetch, but
+            # it cannot be used as a structural or publication baseline.
+            plan.update(mode="full", reason="cache_only_generation_proof_invalid_full_refetch", recovery_cache_reused=False)
+            cached_prefix = []
+            raw_cached_prefix = []
     else:
         cached_prefix = []
         raw_cached_prefix = []
+    plan["initialization"] = initialization
     plan["cached_prefix_rows"] = cached_prefix
     plan["_raw_cached_prefix_rows"] = raw_cached_prefix
     return plan
@@ -310,7 +393,7 @@ def _fetch_symbol_windows(
     record_stage,
     fetch_client=None,
 ) -> list[list[dict]]:
-    if mode == "incremental":
+    if mode in {"incremental", "recovery_full"}:
         windows = [(fetch_start_dt, end_dt_exclusive)]
     else:
         windows = build_date_windows(start_dt, end_dt_exclusive, window_days=window_days, overlap_days=overlap_days)
@@ -584,7 +667,28 @@ def _run_symbol_rust_l0(
     analysis_rows: list[dict],
 ) -> list[dict]:
     csv_path = symbol_dir / f"{legacy_stub}_klines.csv"
-    rust_data = run_rust_l0(analysis_rows, csv_path, rust_bin, base_level=base_level, timeout_seconds=rust_timeout)
+    try:
+        rust_data = run_rust_l0(analysis_rows, csv_path, rust_bin, base_level=base_level, timeout_seconds=rust_timeout)
+    except BaseException as exc:
+        inventory = formal_evidence_inventory(symbol_dir, legacy_stub)
+        state = VALID_FORMAL_BASELINE if inventory["formal_evidence_present"] else CACHE_ONLY_NO_FORMAL
+        try:
+            recorded = append_initialization_event(
+                symbol_dir,
+                legacy_stub,
+                event="failed",
+                stage="rust_l0",
+                initialization_state=state,
+                exception=exc,
+                details={"analysis_row_count": len(analysis_rows)},
+            )
+            setattr(exc, "initialization_failure_id", recorded.get("failure_id"))
+        except OSError as journal_error:
+            try:
+                exc.add_note(f"initialization journal write failed: {journal_error}")
+            except Exception:
+                pass
+        raise
     return NativeL0Segments(rust_data["segments"], rust_data.get("terminal_source"))
 
 

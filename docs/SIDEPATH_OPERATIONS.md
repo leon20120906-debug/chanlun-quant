@@ -38,7 +38,7 @@ MQL5/Files/*_sidepath_*.json              旁路实时显示文件
 
 ```powershell
 python scripts\check_l0_to_l4_sidepath_mt5_runtime.py `
-  --terminal-root C:\Users\lenovo\AppData\Roaming\MetaQuotes\Terminal\9D63A70C6FC86A19F92608348F3E6BB8 `
+  --terminal-root "$env:APPDATA\MetaQuotes\Terminal\<TERMINAL_ID>" `
   --symbols EURUSD NZDUSD `
   --base-level 1M
 ```

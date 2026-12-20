@@ -1,4 +1,4 @@
-# Tested Windows x64 / Python 3.11 runtime constraints for V51.
+# Windows x64 / Python 3.11 constraints retained from the V51 bootstrap.
 # Install together with -e ./delivery; not a standalone wheelhouse.
 akshare==1.19.3
 annotated-doc==0.0.5

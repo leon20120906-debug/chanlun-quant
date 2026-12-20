@@ -18,6 +18,7 @@ from chan_bsp import outer_intervals
 from . import (
     internal_divergence, internal_trend_proof, l0_event_evidence, fractal_bsp,
     l0_signal_state, native_end, stroke_profile, fractal_history, fractal_anchor_replay,
+    l0_predictions,
 )
 from .fractal_bsp import derive_fractal_bsp_events, fractal_signal_verified
 
@@ -61,7 +62,7 @@ def l0_signal_revision() -> str:
                    internal_trend_proof.__file__,
                    l0_event_evidence.__file__, l0_signal_state.__file__, native_end.__file__,
                    outer_intervals.__file__, fractal_bsp.__file__, fractal_history.__file__,
-                   fractal_anchor_replay.__file__):
+                   fractal_anchor_replay.__file__, l0_predictions.__file__):
         digest.update(Path(source).read_bytes())
     return "sha256:" + digest.hexdigest()
 
@@ -356,7 +357,8 @@ def build_l0_signal_bundle(*, bundle: Mapping[str, Any], klines: Sequence[Mappin
                            previous_signal_state: Mapping[str, Any] | None = None,
                            observed_at: str | None = None,
                            replay: bool = False,
-                           rust_bin: str | Path | None = None) -> dict[str, Any]:
+                           rust_bin: str | Path | None = None,
+                           cold_full_initialization: bool = False) -> dict[str, Any]:
     policy = normalize_screening_policy(screening_policy)
     levels = bundle.get("levels") or {}
     centers = bundle.get("centers_by_level") or {}
@@ -364,13 +366,16 @@ def build_l0_signal_bundle(*, bundle: Mapping[str, Any], klines: Sequence[Mappin
     roots = [int(root) for row in segments for root in row.get("source_root_l0_segment_indices") or []]
     algorithm_revision = str((bundle.get("manifest") or {}).get("algorithm_revision") or "")
     signal_revision = l0_signal_revision()
-    strategy_revision = canonical_revision({
+    strategy = {
         "rule_version": RULE_VERSION,
         "algorithm_revision": algorithm_revision,
         "signal_revision": signal_revision,
         "screening_policy": policy,
         "expire_minutes": int(expire_minutes),
-    })
+    }
+    if cold_full_initialization:
+        strategy["rust_runner_sha256"] = fractal_anchor_replay.stock_rust_revision(rust_bin)
+    strategy_revision = canonical_revision(strategy)
     result: dict[str, Any] = {
         "schema_version": SCHEMA, "target_level": "L0", "status": "ok",
         "rule_version": RULE_VERSION, "algorithm_revision": algorithm_revision,
@@ -380,6 +385,10 @@ def build_l0_signal_bundle(*, bundle: Mapping[str, Any], klines: Sequence[Mappin
     }
     report_payload = _l0_report_payload(bundle)
     prior = previous_signal_state or {}
+    observations = (
+        l0_signal_state.first_class_observations(prior, rows=klines)
+        if cold_full_initialization and not replay else None
+    )
     anchor_recovery = fractal_anchor_replay.recover_first_class_history(
         bundle=bundle, rows=klines, symbol=symbol, base_level=base_level,
         previous_history=prior.get("first_class_history"),
@@ -388,6 +397,9 @@ def build_l0_signal_bundle(*, bundle: Mapping[str, Any], klines: Sequence[Mappin
             prior, rows=klines, signal_revision=signal_revision,
             strategy_revision=strategy_revision, replay=replay),
         rust_bin=rust_bin,
+        cold_full_initialization=cold_full_initialization,
+        strategy_revision=strategy_revision,
+        previous_observations=observations,
     )
     result["diagnostics"]["first_class_anchor_recovery"] = anchor_recovery["diagnostics"]
     fractal_payload = derive_fractal_bsp_events(
@@ -398,31 +410,44 @@ def build_l0_signal_bundle(*, bundle: Mapping[str, Any], klines: Sequence[Mappin
     )
     fractal_events = [dict(event) for event in fractal_payload.get("events") or []
                       if fractal_signal_verified(event)]
+
+    def attach_predictions() -> None:
+        prefix_valid = l0_signal_state.signal_prefix_verified(
+            prior, rows=klines, signal_revision=signal_revision,
+            strategy_revision=strategy_revision, replay=replay)
+        prediction = l0_predictions.derive_l0_predictions(
+            bundle=bundle, rust_payload=rust_payload or {}, klines=klines,
+            symbol=symbol, base_level=base_level,
+            first_class_anchors=fractal_history.verified_first_class_anchors(
+                anchor_recovery["history"], rows=klines, prefix_verified=True),
+            formal_signals=result.get("signals") or [], max_age_bars=policy["max_event_age_bars"],
+            previous_state=prior.get("prediction_state") if prefix_valid else None,
+            observed_at=observed_at)
+        result["predictions"] = prediction.get("events") or []
+        result["ended_predictions"] = prediction.get("ended_events") or []
+        result.setdefault("diagnostics", {})["prediction_diagnostics"] = prediction.get("diagnostics") or {}
+        result["signal_state_proposal"]["prediction_state"] = prediction.get("state_proposal") or {}
+
     if (not segments or not roots) and not fractal_events:
         empty_rows = [
             row for row in klines
             if parse_datetime(row.get("closed_at") or row.get("time")) is not None
         ]
         empty_observed_at = str(observed_at or datetime.now(timezone.utc).isoformat())
-        empty_strategy_revision = canonical_revision({
-            "rule_version": RULE_VERSION,
-            "algorithm_revision": algorithm_revision,
-            "signal_revision": signal_revision,
-            "screening_policy": policy,
-            "expire_minutes": int(expire_minutes),
-        })
         proposal, _ = l0_signal_state.reconcile_confirmed_signal_state(
             previous_signal_state, [], rows=empty_rows,
             signal_revision=signal_revision,
-            strategy_revision=empty_strategy_revision,
+            strategy_revision=strategy_revision,
             observed_at=empty_observed_at,
             replay=replay,
+            prior_first_class_observations=observations,
         )
         proposal["first_class_history"] = fractal_history.reconcile_first_class_history(
             anchor_recovery["history"], fractal_events,
             rows=empty_rows, prefix_verified=True)
         proposal["first_class_history_replay"] = anchor_recovery["replay"]
         result["signal_state_proposal"] = proposal
+        attach_predictions()
         return result
     if len(roots) != len(set(roots)):
         raise ValueError("stock_l0_duplicate_root_provenance")
@@ -501,13 +526,6 @@ def build_l0_signal_bundle(*, bundle: Mapping[str, Any], klines: Sequence[Mappin
     current_row = closed_rows[-1][1] if closed_rows else {}
     current_price = current_row.get("close")
     observed_at = str(observed_at or datetime.now(timezone.utc).isoformat())
-    strategy_revision = canonical_revision({
-        "rule_version": RULE_VERSION,
-        "algorithm_revision": algorithm_revision,
-        "signal_revision": signal_revision,
-        "screening_policy": policy,
-        "expire_minutes": int(expire_minutes),
-    })
     observed_authority_events = [
         event for event in authority_events
         if event.get("bsp_code") != "1B"
@@ -522,6 +540,7 @@ def build_l0_signal_bundle(*, bundle: Mapping[str, Any], klines: Sequence[Mappin
         strategy_revision=strategy_revision,
         observed_at=observed_at,
         replay=replay,
+        prior_first_class_observations=observations,
     )
     signal_state_proposal["first_class_history"] = fractal_history.reconcile_first_class_history(
         anchor_recovery["history"], fractal_events,
@@ -833,4 +852,5 @@ def build_l0_signal_bundle(*, bundle: Mapping[str, Any], klines: Sequence[Mappin
         "expiry_clock": "closed_5m_trading_bars",
         "price_event_age_gate_preserved": True,
     }
+    attach_predictions()
     return result

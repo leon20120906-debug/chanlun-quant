@@ -1,4 +1,4 @@
 # Preserve the validated source bytes, including their existing line endings.
-# V51 rule fingerprints hash source bytes; autocrlf must not change them.
+# V71 rule fingerprints hash source bytes; autocrlf must not change them.
 # Shell entry scripts are stored with LF; Windows scripts accept their stored endings.
 * -text

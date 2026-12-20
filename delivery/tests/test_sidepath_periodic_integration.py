@@ -39,21 +39,21 @@ def test_periodic_sync_runs_authoritative_sidepath_inside_each_symbol_job() -> N
 def test_legacy_mt5_bsp_and_ea_readers_are_hard_disconnected() -> None:
     release_root = Path(__file__).resolve().parents[1] / "mql"
     for name in (
-        "DrawChanBspSignals.mq5",
-        "DrawChanSignals.mq5",
         "DrawChanLinesv1.mq5",
         "DrawChanLinesv1_v2.mq5",
         "DrawChanLinesv1_v3.mq5",
         "DrawChanSidepathL0L4.mq5",
     ):
         source = (release_root / name).read_text(encoding="utf-8-sig")
-        assert "input bool   ShowBspSignals" not in source
-        assert "const bool   ShowBspSignals        = false" in source
+        for retired in ("ShowBspSignals", "_bsp_flow.json", "DrawBspSignalsFromJson",
+                        "DrawBspRecentCaseObjects", "BspDisplayCaseCount"):
+            assert retired not in source, (name, retired)
 
-    ea_drawer = (release_root / "DrawChanEaSignal.mq5").read_text(encoding="utf-8-sig")
-    assert "input bool   ShowEaSignal" not in ea_drawer
-    assert "const bool   ShowEaSignal          = false" in ea_drawer
+    for name in ("DrawChanBspSignals.mq5","DrawChanSignals.mq5","DrawChanEaSignal.mq5"):
+        assert not (release_root / name).exists()
 
     ea = (release_root / "ChanAutoTraderEA.mq5").read_text(encoding="utf-8-sig")
     assert "const bool OfficialBspMt5BridgeEnabled = false" in ea
     assert "if(!OfficialBspMt5BridgeEnabled)" in ea
+    for retired in ("UseBspFlowFallback", "_bsp_flow.json", "ParseBspFlowJson", "recent_cases"):
+        assert retired not in ea

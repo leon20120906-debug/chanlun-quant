@@ -6,10 +6,12 @@ from typing import Any, Mapping, Sequence
 
 from .events import BSP_RULES_REVISION, bsp_event_revision, source_fingerprint, stable_second_class_event_id
 from .semantics import engineering_semantic_mapping
+from .time_window import select_child_segments_inside_parent
 from .online.l0_trend_turn_anchor import (
     ANCHOR_KIND,
     validate_realtime_l0_trend_turn_anchor_current_structure,
 )
+from .online.tail_locator import _leg_extreme, strict_tail_l0_divergence_evidence
 
 
 def _rows(payload: Any, key: str = "segments") -> list[dict[str, Any]]:
@@ -46,25 +48,11 @@ def _confirmed(row: Mapping[str, Any]) -> bool:
     return row.get("is_sure") is True and str(row.get("unit_type") or "").lower() != "boundary_pending"
 
 
-def _low(row: Mapping[str, Any]) -> float:
-    values = [float(row.get("p1") or 0.0), float(row.get("p2") or 0.0)]
-    if row.get("low") is not None:
-        values.append(float(row["low"]))
-    return min(values)
-
-
-def _high(row: Mapping[str, Any]) -> float:
-    values = [float(row.get("p1") or 0.0), float(row.get("p2") or 0.0)]
-    if row.get("high") is not None:
-        values.append(float(row["high"]))
-    return max(values)
-
-
 def _finite_number(value: Any) -> float | None:
     """Return one finite price, keeping missing/NaN evidence fail-closed."""
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
 
@@ -74,18 +62,69 @@ def _second_class_first_extreme(
     anchor_leg: Mapping[str, Any],
     side: str,
 ) -> float | None:
-    """Resolve the first-point anchor from evidence, then authoritative geometry."""
+    """Rebind the anchor's recorded extreme to the current source leg."""
+    actual = _leg_extreme(anchor_leg, high=side == "sell")
+    if actual is None:
+        return None
     candidate = dict(anchor.get("structural_candidate") or {})
     if "first_extreme" in candidate:
-        return _finite_number(candidate.get("first_extreme"))
-    keys = ["p1", "p2"]
-    envelope_key = "low" if side == "buy" else "high"
-    if envelope_key in anchor_leg:
-        keys.append(envelope_key)
-    values = [_finite_number(anchor_leg.get(key)) for key in keys]
-    if any(value is None for value in values):
+        recorded = _finite_number(candidate.get("first_extreme"))
+        if recorded is None or round(recorded, 8) != round(actual, 8):
+            return None
+    return actual
+
+
+def _detect_second_third_merge(
+    *,
+    side: str,
+    first_extreme: float,
+    anchor_leg: Mapping[str, Any],
+    departure: Mapping[str, Any],
+    return_extreme: float,
+    centers_payload: Any,
+) -> dict[str, Any] | None:
+    """Detect Chanlun Lesson 53 二三买合一 (2B+3B / 2S+3S) across a confirmed center."""
+    raw_centers = _rows(centers_payload, "centers")
+    if not raw_centers or side not in {"buy", "sell"}:
         return None
-    return min(values) if side == "buy" else max(values)
+    departure_idx = _idx(departure)
+    anchor_idx = _idx(anchor_leg)
+    candidates: list[tuple[int, dict[str, Any], float, float]] = []
+    for center in raw_centers:
+        if str(center.get("lifecycle_state") or "") == "LIVE_TAIL_OPEN":
+            continue
+        end_idx = _idx({"idx": center.get("end_seg_idx")})
+        zd = _finite_number(center.get("zd"))
+        zg = _finite_number(center.get("zg"))
+        if (
+            end_idx < 0
+            or end_idx >= departure_idx
+            or end_idx > anchor_idx
+            or zd is None
+            or zg is None
+            or zd > zg
+        ):
+            continue
+        candidates.append((end_idx, center, zd, zg))
+    if not candidates:
+        return None
+    _, matched_center, zd, zg = max(candidates, key=lambda item: item[0])
+    dep_p2 = _finite_number(departure.get("p2"))
+    if dep_p2 is None:
+        return None
+    if side == "buy":
+        merged = first_extreme < zd and dep_p2 > zg and return_extreme > zg
+    else:
+        merged = first_extreme > zg and dep_p2 < zd and return_extreme < zd
+    if not merged:
+        return None
+    return {
+        "merged": True,
+        "merged_bsp_code": "2B+3B" if side == "buy" else "2S+3S",
+        "center_id": matched_center.get("center_id"),
+        "zd": round(zd, 8),
+        "zg": round(zg, 8),
+    }
 
 
 def _second_class_extreme_gate(
@@ -93,8 +132,10 @@ def _second_class_extreme_gate(
     side: str,
     first_extreme: Any,
     return_extreme: Any,
+    departure_extreme: Any = None,
+    internal_l0_divergence_verified: bool = False,
 ) -> dict[str, Any]:
-    """Enforce the defining 2B/2S anchor: equality holds, a strict break fails."""
+    """Enforce the defining 2B/2S anchor: equality holds, or Lesson 21 shallow sub-anchor with verified internal L0 divergence."""
     first = _finite_number(first_extreme)
     returned = _finite_number(return_extreme)
     if side not in {"buy", "sell"} or first is None or returned is None:
@@ -103,14 +144,82 @@ def _second_class_extreme_gate(
             "reason": "second_class_anchor_extreme_evidence_missing_or_non_finite",
             "first_extreme": first,
             "return_extreme": returned,
+            "sub_anchor_divergence_rescue": False,
         }
     broken = returned < first if side == "buy" else returned > first
+    if not broken:
+        return {
+            "passed": True,
+            "reason": "",
+            "first_extreme": first,
+            "return_extreme": returned,
+            "operator": ">=" if side == "buy" else "<=",
+            "sub_anchor_divergence_rescue": False,
+        }
+    dep = _finite_number(departure_extreme)
+    dep_span = abs(dep - first) if dep is not None else 0.0
+    departure_away = dep is not None and (dep > first if side == "buy" else dep < first)
+    within_limit = (
+        departure_away
+        and math.isfinite(dep_span)
+        and abs(returned - first) <= 0.382 * dep_span
+    )
+    if within_limit and internal_l0_divergence_verified is True:
+        return {
+            "passed": True,
+            "reason": "",
+            "first_extreme": first,
+            "return_extreme": returned,
+            "operator": "lesson21_sub_anchor_l0_divergence",
+            "sub_anchor_divergence_rescue": True,
+        }
     return {
-        "passed": not broken,
-        "reason": "" if not broken else "second_class_first_extreme_strictly_broken",
+        "passed": False,
+        "reason": "second_class_first_extreme_strictly_broken",
         "first_extreme": first,
         "return_extreme": returned,
         "operator": ">=" if side == "buy" else "<=",
+        "sub_anchor_divergence_rescue": False,
+        "awaiting_internal_l0_divergence": within_limit,
+    }
+
+
+def _evaluate_completed_second_class_return(
+    *,
+    side: str,
+    first_extreme: float | None,
+    departure_extreme: float | None,
+    return_leg: Mapping[str, Any],
+    levels: Mapping[str, Any],
+    macd_metrics_by_level: Mapping[str, Mapping[int, Mapping[str, Any]]] | None,
+    as_of_root_l0_idx: int,
+) -> dict[str, Any]:
+    extremes = {
+        "side": side,
+        "first_extreme": first_extreme,
+        "departure_extreme": departure_extreme,
+        "return_extreme": _leg_extreme(return_leg, high=side == "sell"),
+    }
+    gate = _second_class_extreme_gate(**extremes)
+    l0_metrics = (macd_metrics_by_level or {}).get("L0") or {}
+    if not gate.get("awaiting_internal_l0_divergence") or not l0_metrics:
+        return gate
+    selection = select_child_segments_inside_parent(_rows(levels.get("L0")), return_leg)
+    if not selection["coverage_complete"]:
+        return gate
+    locator = strict_tail_l0_divergence_evidence(
+        tail={"root_l0_segment_indices": _roots(return_leg)},
+        l0_rows=selection["segments"],
+        l0_macd_metrics_by_idx=l0_metrics,
+        side=side,
+        as_of_root_l0_idx=as_of_root_l0_idx,
+        completed_return=True,
+    )
+    if locator["status"] != "CONFIRMED":
+        return gate
+    return {
+        **_second_class_extreme_gate(**extremes, internal_l0_divergence_verified=True),
+        "internal_l0_divergence_evidence": locator,
     }
 
 
@@ -128,10 +237,9 @@ def _valid_three_leg_roots(groups: Sequence[Sequence[int]], cutoff: int) -> bool
 def _legs_are_continuous(legs: Sequence[Mapping[str, Any]]) -> bool:
     """Require exact endpoint/time hand-off for one completed target-level sequence."""
     for left, right in zip(legs, legs[1:]):
-        try:
-            if abs(float(left.get("p2")) - float(right.get("p1"))) > 1e-10:
-                return False
-        except (TypeError, ValueError):
+        left_price = _finite_number(left.get("p2"))
+        right_price = _finite_number(right.get("p1"))
+        if left_price is None or right_price is None or abs(left_price - right_price) > 1e-10:
             return False
         left_t2 = str(left.get("t2") or "")
         right_t1 = str(right.get("t1") or "")
@@ -239,6 +347,7 @@ def detect_second_class_events(
     centers_by_level: Mapping[str, Any] | None = None,
     l0_trend_turn_anchor_ledger: Sequence[Mapping[str, Any]] | None = None,
     l0_trend_turn_anchors: Sequence[Mapping[str, Any]] | None = None,
+    macd_metrics_by_level: Mapping[str, Mapping[int, Mapping[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Detect the first return after a persisted same-level or causal anchor.
 
@@ -416,18 +525,17 @@ def detect_second_class_events(
         if not _valid_three_leg_roots([anchor_roots, departure_roots, return_roots], int(as_of_root_l0_idx)):
             continue
         first_extreme = _second_class_first_extreme(anchor, anchor_leg, side)
-        try:
-            return_extreme = _low(return_leg) if side == "buy" else _high(return_leg)
-        except (TypeError, ValueError):
-            continue
-        extreme_gate = _second_class_extreme_gate(
+        extreme_gate = _evaluate_completed_second_class_return(
             side=side,
             first_extreme=first_extreme,
-            return_extreme=return_extreme,
+            departure_extreme=_leg_extreme(departure, high=side == "buy"),
+            return_leg=return_leg,
+            levels=levels,
+            macd_metrics_by_level=macd_metrics_by_level,
+            as_of_root_l0_idx=int(as_of_root_l0_idx),
         )
         # A second point ceases to exist when its first-point anchor is
-        # strictly broken.  Equality remains a valid hold.  Do not emit a
-        # lower-quality 2B/2S that downstream code could later trigger.
+        # strictly broken without Lesson 21 internal L0 divergence rescue.
         if extreme_gate["passed"] is not True:
             continue
         first_extreme = float(extreme_gate["first_extreme"])
@@ -439,6 +547,14 @@ def detect_second_class_events(
         else:
             relative_to_first_extreme = "equal"
         holds_first_extreme = return_extreme >= first_extreme if side == "buy" else return_extreme <= first_extreme
+        second_third_merge = _detect_second_third_merge(
+            side=side,
+            first_extreme=first_extreme,
+            anchor_leg=anchor_leg,
+            departure=departure,
+            return_extreme=return_extreme,
+            centers_payload=(centers_by_level or {}).get(level) if centers_by_level else None,
+        )
         departure_fp = segment_fingerprints.get(_idx(departure), "")
         return_fp = segment_fingerprints.get(_idx(return_leg), "")
         if not departure_fp or not return_fp:
@@ -517,11 +633,26 @@ def detect_second_class_events(
                 "first_return_segment_idx": _idx(return_leg),
                 "anchor_kind": ANCHOR_KIND if is_causal_anchor else "realtime_first_class",
                 "small_to_large": bool(is_causal_anchor),
+                **(
+                    {"sub_anchor_l0_divergence": extreme_gate["internal_l0_divergence_evidence"]}
+                    if extreme_gate.get("sub_anchor_divergence_rescue") is True
+                    else {}
+                ),
             },
             "quality": {
                 "holds_first_extreme": holds_first_extreme,
                 "classification_effect": "hard_structural_validity_gate",
+                **(
+                    {"sub_anchor_l0_divergence_verified": True}
+                    if extreme_gate.get("sub_anchor_divergence_rescue") is True
+                    else {}
+                ),
             },
+            **(
+                {"second_third_merge": second_third_merge}
+                if second_third_merge is not None
+                else {}
+            ),
             "semantic_mapping": engineering_semantic_mapping(
                 [("departure_leg", departure), ("first_return_leg", return_leg)],
                 target_level=level,

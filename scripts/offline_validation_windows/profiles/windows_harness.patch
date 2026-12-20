@@ -1,0 +1,138 @@
+--- scripts/offline_validation/gc7000_run_symbol_full.py
++++ scripts/offline_validation_windows/windows_run_symbol_full.py
+@@ -1,7 +1,4 @@
+-"""Versioned offline P9 job runner with an explicit GC7000 runtime profile.
+-
+-Derived from the unchanged original run_symbol_full.py; production stays frozen.
+-"""
++"""Native Windows V66 offline harness, derived from the frozen GC7000 runner."""
+ from __future__ import annotations
+ 
+ import argparse
+@@ -12,7 +9,6 @@
+ import json
+ import os
+ import platform
+-import resource
+ import signal
+ from pathlib import Path
+ import sys
+@@ -20,7 +16,9 @@
+ import time
+ import traceback
+ 
+-from gc7000_runtime_profile import PHASE, applied_profile, load_profile
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++
++from win_runtime import applied_profile, bind_cpu, peak_rss_kib, validate_profile
+ 
+ 
+ parser = argparse.ArgumentParser()
+@@ -31,8 +29,8 @@
+ parser.add_argument('--base-level', default='1M')
+ parser.add_argument('--expected-source-revision', required=True)
+ parser.add_argument('--input-sha256', required=True)
+-parser.add_argument('--source-manifest', type=Path)
+-parser.add_argument('--dataset-manifest', type=Path)
++parser.add_argument('--source-manifest', type=Path, required=True)
++parser.add_argument('--dataset-manifest', type=Path, required=True)
+ parser.add_argument('--baseline-run', type=Path)
+ parser.add_argument('--save-native', action='store_true', help='Save extra native classifier snapshots; default keeps only the complete outcome.')
+ parser.add_argument('--preflight-only', action='store_true')
+@@ -60,6 +58,11 @@
+ 
+ 
+ sys.excepthook = early_failure
++if sys.flags.hash_randomization or os.environ.get('PYTHONHASHSEED') != '0':
++    raise ValueError('Use the Windows supervisor with PYTHONHASHSEED=0')
++runtime_profile_binding = validate_profile(args.runtime_profile, args.runtime_profile_sha256, root,
++                                           args.source_manifest.resolve(), args.dataset_manifest.resolve())
++cpu_affinity = bind_cpu(runtime_profile_binding['cpu_index'])
+ os.environ.update(CHAN_L0_RULESET='ver9', CHAN_L0_ENDPOINT_POLICY='legacy_compatible',
+                   CHAN_INCREMENTAL_SCOPE='off', CHAN_SIDE_PATH_CLASSIFIER='',
+                   CHAN_EXPECTED_ALGORITHM_REVISION=args.expected_source_revision)
+@@ -73,6 +76,8 @@
+ from chan_recursive_engine.pipeline import v66_completeness as completeness
+ from chan_recursive_engine.pipeline import staged_upper_comparison as upper_comparison
+ from chan_recursive_engine.pipeline import final_walk_audit as audit_module
++offline_tools = root / 'scripts' / 'offline_validation'
++sys.path.insert(1, str(offline_tools))
+ from performance_observers import PerformanceObservers
+ from chan_recursive_engine.pipeline.same_level_delivery import sidepath_rule_revision
+ from chan_recursive_engine.pipeline.v26_tail_scope import use_cold_full_initialization
+@@ -179,18 +184,17 @@
+     baseline_binding = {'path': str(args.baseline_run.resolve()),
+         'manifest_sha256': hashlib.sha256(baseline_manifest_bytes).hexdigest(),
+         'source_revision': baseline_manifest['source_revision']}
+-runtime_profile_binding = load_profile(args.runtime_profile, args.runtime_profile_sha256, Path(__file__))
+ if source_revision != runtime_profile_binding['source_revision']:
+-    raise ValueError('GC7000 is restricted to the unchanged frozen P9 production source')
++    raise ValueError('The authority revision differs from the bound Windows profile')
+ 
+ write_json('run_manifest.json', {
+-    'schema_version': 'v66_multi_symbol_full_runner_gc7000_v1',
+-    'runtime_phase': PHASE, 'job_id': args.job_id,
++    'schema_version': 'v66_multi_symbol_full_runner_windows_v1',
++    'runtime_phase': runtime_profile_binding['profile_id'], 'job_id': args.job_id,
+     'runtime_profile_binding': runtime_profile_binding,
+     'pid': os.getpid(), 'started_utc': datetime.now(timezone.utc).isoformat(),
+     'python': sys.version, 'platform': platform.platform(),
+     'python_executable': str(Path(sys.executable).resolve()),
+-    'cpu_affinity': sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None,
++    'cpu_affinity': cpu_affinity,
+     'source_root': str(root), 'input_file': str(args.input.resolve()),
+     'input_file_sha256': input_file_sha256, 'input_segments_sha256': input_segments_sha256,
+     'input_count': len(rows), 'confirmed_count': confirmed_count, 'confirmation_profile': confirmation_profile,
+@@ -205,7 +209,7 @@
+     'native_snapshot_writes_inside_build': args.save_native,
+     'baseline_binding': baseline_binding,
+     'runner_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+-    'observer_sha256': hashlib.sha256((Path(__file__).parent / 'performance_observers.py').read_bytes()).hexdigest(),
++    'observer_sha256': hashlib.sha256((offline_tools / 'performance_observers.py').read_bytes()).hexdigest(),
+     'environment': {k: os.environ.get(k) for k in ('CHAN_L0_RULESET', 'CHAN_L0_ENDPOINT_POLICY',
+         'CHAN_INCREMENTAL_SCOPE', 'CHAN_SIDE_PATH_CLASSIFIER', 'CHAN_EXPECTED_ALGORITHM_REVISION', 'PYTHONHASHSEED')},
+     'timing_scope': 'Fresh-process full recursive source-to-L4 public build with passive observers; excludes setup/input verification and post-build persistence/contract. Raw K-line-to-L0 generation is not run.',
+@@ -408,7 +412,7 @@
+                 frame = frame.f_back
+             snapshot = {'elapsed_seconds': time.perf_counter() - started,
+                         'cpu_seconds': time.process_time() - cpu_started,
+-                        'peak_rss_kib': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
++                        'peak_rss_kib': peak_rss_kib(),
+                         'counts': dict(gate_counts), 'current_stack': stack[:16],
+                         'active_rescue': {k:v for k,v in active_rescues[-1].items() if k!='rejected_ranges'} if active_rescues else None,
+                         'native_levels_returned': list(native_entries)}
+@@ -433,7 +437,7 @@
+                 rows, symbol=args.symbol, base_level=args.base_level, previous_state=None, force_full=True)
+         build_seconds = time.perf_counter() - started
+         build_cpu_seconds = time.process_time() - cpu_started
+-        build_peak_rss_kib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
++        build_peak_rss_kib = peak_rss_kib()
+         runtime_session.checkpoint('core_return')
+         emit({'kind': 'public_build_returned', 'build_seconds': build_seconds})
+         persistence_started = time.perf_counter()
+@@ -484,7 +488,7 @@
+                    'formal_level_counts': {k:len(v.get('segments') or []) for k,v in outcome['bundle'].get('levels',{}).items()},
+                    'levels': levels, 'gate_counts': dict(gate_counts),
+                    'total_cpu_seconds': time.process_time()-cpu_started,
+-                   'peak_rss_kib': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
++                   'peak_rss_kib': peak_rss_kib(),
+                    'production_inputs_unchanged': True, 'production_source_unchanged': True}
+         summary['passed'] = bool(contract.get('passed') and all(r['source_exact_once'] and r['audit_fail_count']==0 for r in levels) and not report.get('blocked'))
+         write_json('summary.json', summary)
+@@ -496,7 +500,7 @@
+     except BaseException as exc:
+         failure = {'status': 'failed', 'exception': repr(exc), 'elapsed_seconds': time.perf_counter()-started,
+                    'cpu_seconds': time.process_time()-cpu_started,
+-                   'peak_rss_kib': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
++                   'peak_rss_kib': peak_rss_kib(),
+                    'symbol': args.symbol, 'run_kind': args.run_kind,
+                    'traceback': traceback.format_exc(), 'gate_counts': dict(gate_counts),
+                    'native_levels_returned': list(native_entries), 'source_revision': source_revision}
+@@ -536,6 +540,6 @@
+             })
+         write_json('resource_usage.json', {'wall_seconds': time.perf_counter()-started,
+             'cpu_seconds': time.process_time()-cpu_started,
+-            'peak_rss_kib': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss})
++            'peak_rss_kib': peak_rss_kib()})
+         write_json('performance_observers.json', performance.snapshot())
+         write_json('origin_gate_metrics.json', {'counts': dict(gate_counts), 'rescues': rescues})

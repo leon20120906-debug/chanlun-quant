@@ -67,6 +67,16 @@ def _mock_bao(monkeypatch, tmp_path, response, primary_calls=None):
     return calls
 
 
+def _exhausted_invalid_primary(**_):
+    failure = kline_cache.KlineValidationError(
+        "invalid_5m_end_time: expected 13:05, got 13:00"
+    )
+    failure.failure_context = {
+        "endpoint_recovery": {"exhausted": True, "attempt_count": 3}
+    }
+    raise failure
+
+
 def test_exhausted_1300_uses_whole_baostock_batch_and_one_authoritative_chain(monkeypatch, tmp_path):
     _cache(tmp_path)
     calls = []
@@ -107,8 +117,16 @@ def test_exhausted_1300_uses_whole_baostock_batch_and_one_authoritative_chain(mo
     assert stored.provenance["provider"] == "baostock" and all(row["close"] == 20 for row in stored)
 
 
-@pytest.mark.parametrize("bad_kind", ["stale", "adjusted", "duplicate", "1300", "short"])
-def test_bad_baostock_batch_preserves_old_cache_and_is_terminal(monkeypatch, tmp_path, bad_kind):
+@pytest.mark.parametrize("bad_kind,expected_class", [
+    ("stale", "transient"),
+    ("adjusted", "deterministic"),
+    ("duplicate", "deterministic"),
+    ("1300", "deterministic"),
+    ("short", "deterministic"),
+])
+def test_bad_baostock_batch_preserves_old_cache_and_is_terminal(
+    monkeypatch, tmp_path, bad_kind, expected_class
+):
     cache = _cache(tmp_path)
     before = cache.read_bytes()
     monkeypatch.setattr(kline_cache, "fetch_klines_from_source", lambda **_: (_ for _ in ()).throw(data_sources.TdxNoDataError("exhausted")))
@@ -125,7 +143,7 @@ def test_bad_baostock_batch_preserves_old_cache_and_is_terminal(monkeypatch, tmp
         response["raw_rows"] = response["raw_rows"][-48:]
     calls = _mock_bao(monkeypatch, tmp_path, response)
     result = scanner.scan_symbol(stock={"symbol": "sh.600004"}, config=_config(tmp_path))
-    assert result["ok"] is False and result["failure_class"] == "deterministic"
+    assert result["ok"] is False and result["failure_class"] == expected_class
     assert cache.read_bytes() == before and len(calls) == 1
     context = result["official_failure_diagnostics"]["failure_context"]
     assert context["fallback_failure_context"]["evidence_path"].endswith("baostock_raw.json")
@@ -223,3 +241,68 @@ def test_worker_uses_returned_adjustment_column_without_batch_attribute(monkeypa
     result = baostock_fallback._request_rows({"symbol": "sh.600004", "start_date": "2026-08-31", "end_date": "2026-10-09"})
     assert result["status"] == "SUCCEEDED" and result["response_adjustflag"] == "3"
     assert len(result["raw_rows"]) == 2
+
+
+def test_primary_invalid_and_baostock_recv_error_retries_to_scan_limit_without_cache_write(
+    monkeypatch, tmp_path
+):
+    cache = _cache(tmp_path)
+    before = cache.read_bytes()
+    monkeypatch.setattr(
+        kline_cache, "fetch_klines_from_source", _exhausted_invalid_primary
+    )
+    response = {
+        "status": "FAILED",
+        "error": "_BaoStockProviderError: baostock_login:10002007:网络接收错误。",
+        "error_stage": "login",
+        "error_code": "10002007",
+        "error_message": "网络接收错误。",
+        "raw_rows": [],
+    }
+    calls = _mock_bao(monkeypatch, tmp_path, response)
+
+    result = scanner._scan_one_with_retry(
+        stock={"symbol": "sh.600004"},
+        config=dict(_config(tmp_path), scan_max_attempts=3),
+        fetcher=None,
+        progress_callback=None,
+    )
+
+    assert len(calls) == 3
+    assert result["scan_attempts"] == 3
+    assert result["failure_code"] == "baostock_transport"
+    assert result["failure_class"] == "transient"
+    assert all(
+        item["failure_class"] == "transient"
+        for item in result["attempt_history"]
+    )
+    context = result["official_failure_diagnostics"]["failure_context"]
+    assert "13:00" in context["primary_error"]
+    assert context["fallback_failure_context"]["fallback_error_code"] == "10002007"
+    assert cache.read_bytes() == before
+
+
+def test_malformed_baostock_rows_remain_deterministic_and_are_not_retried(
+    monkeypatch, tmp_path
+):
+    cache = _cache(tmp_path)
+    before = cache.read_bytes()
+    monkeypatch.setattr(
+        kline_cache, "fetch_klines_from_source", _exhausted_invalid_primary
+    )
+    response = _bao_response()
+    response["raw_rows"][0] = response["raw_rows"][0][:-1]
+    calls = _mock_bao(monkeypatch, tmp_path, response)
+
+    result = scanner._scan_one_with_retry(
+        stock={"symbol": "sh.600004"},
+        config=dict(_config(tmp_path), scan_max_attempts=3),
+        fetcher=None,
+        progress_callback=None,
+    )
+
+    assert len(calls) == 1
+    assert result["scan_attempts"] == 1
+    assert result["failure_code"] == "invalid_kline"
+    assert result["failure_class"] == "deterministic"
+    assert cache.read_bytes() == before

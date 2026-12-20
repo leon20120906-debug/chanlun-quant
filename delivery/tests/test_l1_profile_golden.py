@@ -4,7 +4,6 @@ from chan_recursive_engine.signals.context import build_signal_context
 from chan_recursive_engine.signals.l1_profile import (
     build_l1_path_profile,
     detect_l1_centers,
-    scan_l1_bsp_history_for_parent,
 )
 
 
@@ -89,40 +88,12 @@ def test_build_l1_path_profile_golden_inside_center_watch():
     ]
 
 
-def test_scan_l1_bsp_history_golden_center_edge_and_first_class_events():
-    history = scan_l1_bsp_history_for_parent(
-        parent_segment=_parent(),
-        child_segments=_children(),
-        macd_area_by_l1_idx=_macd(),
-        first_class_min_center_count=0,
-    ).to_dict()
+def test_profile_helpers_do_not_expose_historical_bsp_scanners():
+    from chan_recursive_engine import signals
+    from chan_recursive_engine.signals import l0_profile, l1_profile
 
-    assert history["step_count"] == 5
-    assert history["event_count"] == 3
-    assert [step["profile"]["expected_bsp_type"] for step in history["steps"]] == [
-        "bias_pullback_watch",
-        "bias_pullback_watch",
-        "bias_pullback_watch",
-        "center_above_zg_sell",
-        "first_buy_consolidation",
-    ]
-    assert [
-        {
-            "side": event["side"],
-            "bsp_type": event["bsp_type"],
-            "phase": event["phase"],
-            "segment_idx": event["segment_idx"],
-            "segment_name": event["segment_name"],
-            "event_price": event["event_price"],
-        }
-        for event in history["events"]
-    ] == [
-        {"side": "sell", "bsp_type": "center_above_zg_sell", "phase": "center_above_zg", "segment_idx": 4, "segment_name": "L1-4", "event_price": 98.0},
-        {"side": "buy", "bsp_type": "first_buy_consolidation", "phase": "two_center_divergence_candidate", "segment_idx": 5, "segment_name": "L1-5", "event_price": 88.0},
-        {"side": "buy", "bsp_type": "first_buy_consolidation", "phase": "two_center_divergence", "segment_idx": 5, "segment_name": "L1-5", "event_price": 88.0},
-    ]
-    divergence = history["events"][-1]["divergence_evidence"]
-    assert divergence["divergence_type"] == "consolidation_divergence"
-    assert divergence["strict_macd_divergence"] is True
-    assert divergence["previous_leg_segment_names"] == ["L1-1"]
-    assert divergence["current_leg_segment_names"] == ["L1-5"]
+    for module, name in ((l0_profile, "scan_l0_bsp_history_for_parent"),
+                         (l1_profile, "scan_l1_bsp_history_for_parent")):
+        assert not hasattr(module, name)
+        assert not hasattr(signals, name)
+    assert not hasattr(signals, "analyze_l2_l1_l0_bsp_flow")

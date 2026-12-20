@@ -6,7 +6,6 @@ import pytest
 ROOT=Path(__file__).resolve().parents[2]
 sys.path[:0]=[str(ROOT/'rust_core/src'),str(ROOT/'delivery/src'),str(ROOT/'tests/ver9')]
 from chan_bsp.online.nesting_positioning import build_live_nesting_observations,observe_live_nesting_positioning,LIVE_NESTING_RULES_REVISION
-from mt5_sync_support.sidepath_observers import SidepathObserverStage
 from chan_recursive_engine.signals import l0_terminal as terminal
 from chan_recursive_engine.signals import macd_divergence as metrics_module
 from test_l0_terminal import _source,_klines,_stamp,_metrics,_patch_metrics
@@ -108,28 +107,6 @@ def test_warmup_gap_rule_upgrade_and_nonadvancing_change_never_backfill(mode):
  assert not s['alerts']
 
 
-def test_staged_adapter_preserves_private_state_and_exports_separate_lane(monkeypatch,tmp_path):
- import mt5_sync_support.sidepath_observers as adapter
- path=tmp_path/'state.json';path.write_text(json.dumps({'setups':{'retired':{'state':'CANCELLED'}},'live_nesting_positioning':observe_live_nesting_positioning(payload={'status':'ok'},clock=clock(79))}))
- def formal(**kwargs):
-  prior=json.loads(path.read_text());prior['formal_outbox']=['unchanged'];path.write_text(json.dumps(prior));return {'observation_status':'observed'}
- monkeypatch.setattr(adapter,'observe_official_bsp_prefix',formal)
- stage=SidepathObserverStage(symbol='XAUUSD',base_level='1M',online_state_path=path)
- payload={'status':'ok','snapshot_revision':'prefix80','events':[],'live_nesting_observations':ready_payload()}
- # UTC epoch must agree with the actual bar clock for adapter calls.
- prior=json.loads(path.read_text());import calendar
- prior['live_nesting_positioning']['last_clock']['as_of_bar_seq']=calendar.timegm(datetime.fromisoformat(_stamp(78)).utctimetuple())
- policy=adapter._canonical_revision({'positioning':LIVE_NESTING_RULES_REVISION,'source_policy':None})
- prior['live_nesting_positioning']['last_clock']['rules_revision']=policy
- prior['live_nesting_positioning']['source_policy_revision']=policy
- path.write_text(json.dumps(prior))
- result=stage.observe_bsp(event_bundle=payload,klines=_klines(direction='down')[:80])
- persisted=json.loads(path.read_text())
- assert persisted['setups']['retired']['state']=='CANCELLED'
- assert persisted['formal_outbox']==['unchanged']
- assert len(persisted['live_nesting_positioning']['alerts'])==1
- assert payload['live_nesting_positioning']==result['live_nesting_positioning']
-
 
 def test_native_bridge_keeps_list_api_and_terminal_source(monkeypatch,tmp_path):
  from mt5_sync_support import job
@@ -172,10 +149,12 @@ def test_mt5_advisory_joins_same_transaction_and_rolls_back(tmp_path):
  journal={'transaction_group':group,'transactions':[]}
  state=observe_live_nesting_positioning(payload={'status':'ok'},clock=clock(79))
  state=observe_live_nesting_positioning(payload=ready_payload(),clock=clock(80),previous_state=state,klines=_klines(direction='down')[:80])
- path=higher_level._stage_live_nesting_display(positioning=state,mt5_dir=root,stub=stub,publication_journal=journal)
+ path=higher_level._stage_retired_nesting_display(rule_revision=state["rules_revision"],last_clock=state["last_clock"],
+                                                 mt5_dir=root,stub=stub,publication_journal=journal,symbol="XAUUSD")
  displayed=json.loads(path.read_text())
  assert displayed['execution_allowed'] is False and displayed['formal_bsp'] is False
- assert displayed['display_markers'][0]['hint_time']==_stamp(80)
+ assert displayed['observation_status']=='retired'
+ assert displayed['display_markers']==[] and displayed['internal_evaluations']==[]
  assert str(destination.name) in higher_level._official_mt5_names(stub)
  higher_level._rollback_publication_journal(journal)
  assert json.loads(destination.read_text())=={'old':True}

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+if __name__ == "__main__":
+    raise SystemExit("历史买卖点和旧版分析入口已停用。当前分析请使用 V70。")
+
 import sys
 from pathlib import Path as _PathForBootstrap
 
@@ -136,7 +139,3 @@ def main() -> int:
         args.output.write_text(text, encoding="utf-8")
     print(text, end="")
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

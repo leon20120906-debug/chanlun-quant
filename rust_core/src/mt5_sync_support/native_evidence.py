@@ -104,14 +104,22 @@ def _fractal_bar_bounds(fractal: Mapping[str, Any]) -> tuple[int, int] | None:
     return (min(values), max(values)) if values else None
 
 
-def compact_native_source(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Keep the last two native segments and their complete source evidence.
+def compact_native_source(
+    payload: Mapping[str, Any],
+    *,
+    max_segments: int = 2,
+) -> dict[str, Any]:
+    """Keep the last ``max_segments`` native segments and their complete source evidence.
 
+    Default ``max_segments=2`` preserves legacy MT5 observer cache compatibility.
     Native indices and original bar coordinates are copied verbatim.  No
     renumbering or inferred geometry is allowed.
     """
     if not isinstance(payload, Mapping):
         raise ValueError("native terminal source must be a mapping")
+    keep_count = _integer(max_segments)
+    if keep_count < 1:
+        raise ValueError("max_segments must be >= 1")
     segments = payload.get("segments")
     strokes = payload.get("strokes")
     fractals = payload.get("fractals")
@@ -125,7 +133,7 @@ def compact_native_source(payload: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("native segment indices are invalid")
     if any(right <= left for left, right in zip(segment_indices, segment_indices[1:])):
         raise ValueError("native segment indices are not strictly increasing")
-    selected_segments = segments[-2:]
+    selected_segments = segments[-keep_count:]
 
     required_strokes: list[int] = []
     for segment in selected_segments:
@@ -198,13 +206,32 @@ def compact_native_source(payload: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
-def cached_native_evidence(source: Mapping[str, Any], market_input_revision: str) -> dict[str, Any]:
-    compact = compact_native_source(source)
+def cached_native_evidence(
+    source: Mapping[str, Any],
+    market_input_revision: str,
+    *,
+    min_segments: int | None = None,
+    earliest_time: str | None = None,
+) -> dict[str, Any]:
+    compact = (
+        compact_native_source(source)
+        if min_segments is None and earliest_time is None
+        else select_right_edge_native_source(
+            source,
+            min_segments=min_segments or 2,
+            earliest_time=earliest_time,
+        )
+    )
     return {
         "schema_version": "mt5_cached_native_evidence_v1",
         "market_input_revision": str(market_input_revision or ""),
         "source_sha256": _canonical_sha256(compact),
         "terminal_source": compact,
+        "selection": {
+            "min_segments": int(min_segments or 2),
+            "earliest_time": str(earliest_time or ""),
+            "segment_count": len(compact["segments"]),
+        },
     }
 
 
@@ -262,6 +289,44 @@ def _legacy_csv_matches_current_tail(path: Path, klines: Sequence[Mapping[str, A
     return True
 
 
+def publication_evidence_revision(signal_revision: str) -> str:
+    """Expire clipped display receipts once without resetting live signal journals."""
+    return _canonical_sha256({"signals": signal_revision, "native_window": "terminal_l0_span_v1"})
+
+
+def active_native_start(snapshot: Mapping[str, Any]) -> str:
+    steps = (snapshot.get("dimension_3_interval_nesting") or {}).get("steps") or []
+    if len(steps) < 3:
+        return ""
+    evidence = steps[2].get("evidence") or {}
+    return str(evidence.get("terminal_l0_start") or "")
+
+
+def recover_short_window(source, snapshot, *, closed_rows, base_level, loader):
+    """A short incremental input or an older verified cache may miss the target.
+
+    Replace the entire observer source from the same proven closed bars. Never
+    splice strokes from different Rust runs or change the official L0 chain.
+    """
+    start = active_native_start(snapshot)
+    if not source or not start or not loader or not closed_rows:
+        return source
+    target = _parse_time(start)
+    strokes = source.get("strokes") or []
+    if strokes and _parse_time(strokes[0]["t1"]) <= target:
+        return source
+    if target < _row_time(closed_rows[0]):
+        raise ValueError("native_target_before_proven_history")
+    result = loader()
+    recovered = result.get("terminal_source")
+    if (result.get("bar_count") != len(closed_rows) or not isinstance(recovered, Mapping)
+            or not _clock_matches(recovered, closed_rows, base_level)
+            or not recovered.get("strokes")
+            or _parse_time(recovered["strokes"][0]["t1"]) > target):
+        raise ValueError("native_target_recovery_unverified")
+    return select_right_edge_native_source(recovered, min_segments=16, earliest_time=start)
+
+
 def resolve_native_evidence(
     *,
     terminal_source: Mapping[str, Any] | None,
@@ -270,13 +335,37 @@ def resolve_native_evidence(
     symbol_dir: Path,
     stub: str,
     market_input_revision: str,
+    min_segments: int | None = None,
+    preserve_full_current: bool = False,
 ) -> dict[str, Any] | None:
     """Resolve current native evidence without recomputing or mixing sources."""
+    def current_window(source):
+        if preserve_full_current:
+            segments = source.get("segments") if isinstance(source, Mapping) else None
+            strokes = source.get("strokes") if isinstance(source, Mapping) else None
+            fractals = source.get("fractals") if isinstance(source, Mapping) else None
+            if (
+                not isinstance(segments, list)
+                or not segments
+                or not isinstance(strokes, list)
+                or not isinstance(fractals, list)
+            ):
+                raise ValueError("native terminal source contains no segments")
+            # The current process's Rust result is already bound to the
+            # proven closed-prefix clock above. Avoid copying or serializing
+            # the complete native history. The caller consumes it read-only
+            # and persists only the active terminal-L0 window after that
+            # range is known.
+            return source
+        if min_segments is not None:
+            return select_right_edge_native_source(source, min_segments=min_segments)
+        return compact_native_source(source)
+
     if terminal_source is not None:
         if not isinstance(terminal_source, Mapping) or not _clock_matches(terminal_source, klines, base_level):
             return None
         try:
-            return compact_native_source(terminal_source)
+            return current_window(terminal_source)
         except (TypeError, ValueError):
             return None
 
@@ -293,8 +382,23 @@ def resolve_native_evidence(
         source = cached.get("terminal_source")
         if not isinstance(source, Mapping) or not _clock_matches(source, klines, base_level):
             return None
+        selection = cached.get("selection")
+        if isinstance(selection, Mapping) and int(
+            selection.get("segment_count") or 0
+        ) != len(source.get("segments") or []):
+            return None
         try:
-            compact = compact_native_source(source)
+            # The cache already owns the source window chosen for the active
+            # structure.  Revalidate that exact bounded window.  Trimming it
+            # again to the default minimum can drop strokes needed by the
+            # target L0 and would also invalidate its stored source digest.
+            segments = source.get("segments")
+            if not isinstance(segments, list) or not segments:
+                return None
+            compact = select_right_edge_native_source(
+                source,
+                min_segments=len(segments),
+            )
         except (TypeError, ValueError):
             return None
         if str(cached.get("source_sha256") or "") != _canonical_sha256(compact):
@@ -313,13 +417,50 @@ def resolve_native_evidence(
     if not isinstance(source, Mapping) or not _clock_matches(source, klines, base_level):
         return None
     try:
-        return compact_native_source(source)
+        return current_window(source)
     except (TypeError, ValueError):
         return None
+
+
+def select_right_edge_native_source(
+    payload: Mapping[str, Any],
+    *,
+    min_segments: int = 12,
+    earliest_time: str | None = None,
+) -> dict[str, Any]:
+    """Retain a right-edge native L0/stroke/fractal window for 5-layer nesting.
+
+    Unlike the legacy 2-segment ``compact_native_source`` window, this keeps at
+    least ``min_segments`` native L0 segments (and expands further back to cover
+    ``earliest_time`` when provided) so L1 -> L0 -> stroke -> fractal nesting
+    never loses strokes inside an active multi-L0 forming L1 leg.
+    """
+    segments = payload.get("segments") if isinstance(payload, Mapping) else None
+    if not isinstance(segments, list) or not segments:
+        raise ValueError("native terminal source contains no segments")
+    keep = max(2, _integer(min_segments))
+    if earliest_time:
+        target_dt = _parse_time(earliest_time)
+        first_matching = len(segments) - 1
+        for pos, seg in enumerate(segments):
+            if not isinstance(seg, Mapping):
+                continue
+            try:
+                seg_t2 = _parse_time(seg.get("t2") or seg.get("t1"))
+            except ValueError:
+                continue
+            if seg_t2 >= target_dt:
+                first_matching = pos
+                break
+        needed = len(segments) - first_matching
+        keep = max(keep, needed)
+    keep = min(len(segments), keep)
+    return compact_native_source(payload, max_segments=keep)
 
 
 __all__ = [
     "cached_native_evidence",
     "compact_native_source",
     "resolve_native_evidence",
+    "select_right_edge_native_source",
 ]

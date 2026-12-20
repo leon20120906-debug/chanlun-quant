@@ -61,21 +61,6 @@ class L1PathProfile:
         return payload
 
 @dataclass
-class L1BSPScanStep:
-    step_idx: int
-    upto_segment_idx: int
-    upto_segment_name: str
-    profile: L1PathProfile
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "step_idx": int(self.step_idx),
-            "upto_segment_idx": int(self.upto_segment_idx),
-            "upto_segment_name": str(self.upto_segment_name),
-            "profile": self.profile.to_dict(),
-        }
-
-@dataclass
 class L1BSPEvent:
     event_idx: int
     parent_l2_segment_idx: int | None
@@ -124,24 +109,3 @@ class L1BSPEvent:
         if self.structure_evidence:
             payload["structure_evidence"] = dict(self.structure_evidence)
         return payload
-
-@dataclass
-class L1BSPHistory:
-    parent_l2_segment_idx: int | None
-    parent_l2_name: str
-    l2_dir: str
-    child_l1_segment_count: int
-    steps: list[L1BSPScanStep] = field(default_factory=list)
-    events: list[L1BSPEvent] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "parent_l2_segment_idx": self.parent_l2_segment_idx,
-            "parent_l2_name": str(self.parent_l2_name),
-            "l2_dir": str(self.l2_dir),
-            "child_l1_segment_count": int(self.child_l1_segment_count),
-            "step_count": int(len(self.steps)),
-            "event_count": int(len(self.events)),
-            "steps": [item.to_dict() for item in self.steps],
-            "events": [item.to_dict() for item in self.events],
-        }

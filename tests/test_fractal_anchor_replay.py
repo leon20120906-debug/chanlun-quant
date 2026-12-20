@@ -13,7 +13,7 @@ from _paths import add_project_paths
 
 add_project_paths()
 
-from a_share_scanner import fractal_anchor_replay, fractal_bsp
+from a_share_scanner import fractal_anchor_replay, fractal_bsp, fractal_history, l0_signal_state
 
 
 def _stamp(index: int) -> str:
@@ -200,6 +200,120 @@ def test_budget_resumes_then_complete_target_does_zero_recompute(
     assert calls == [4, 5, 6, 7]
     assert third["diagnostics"]["attempted_prefixes"] == 0
     assert third["diagnostics"]["status"] == "complete"
+
+
+def test_stock_observation_survives_trim_and_rule_change_without_granting_anchor(monkeypatch):
+    _bundle, rows, event = _fixture()
+    monkeypatch.setattr(fractal_bsp, "fractal_signal_verified", lambda value: True)
+    old_rows = [{**rows[0], "time": _stamp(-1), "closed_at": _stamp(-1)}, *rows[:4]]
+    old, _ = l0_signal_state.reconcile_confirmed_signal_state(
+        None, [event], rows=old_rows, signal_revision="old", strategy_revision="old",
+        observed_at=_stamp(4),
+    )
+    observations = l0_signal_state.first_class_observations(old, rows=rows)
+    assert len(observations) == 1
+    assert not l0_signal_state.first_class_anchors_for_prefix(
+        old, rows=rows, signal_revision="new", strategy_revision="new", replay=False,
+    )
+    shifted_event = {**event, "event_id": "reindexed", "confirmation_time": _stamp(10)}
+    shifted_event["critical_leg"] = {"segment_idx": 20, "root_l0_segment_indices": [100]}
+    proposal, annotations = l0_signal_state.reconcile_confirmed_signal_state(
+        old, [shifted_event], rows=rows, signal_revision="new", strategy_revision="new",
+        observed_at=_stamp(11), prior_first_class_observations=observations,
+    )
+    annotation = annotations["reindexed"]
+    assert annotation["first_observed_market_time"] == _stamp(3)
+    assert annotation["first_observed_at"] == _stamp(4)
+    assert annotation["evidence_confirmation_time"] == _stamp(10)
+    assert annotation["signal_price"] == old_rows[-1]["close"]
+    assert annotation["signal_bar_index"] == 3
+    assert proposal["first_class_observations"] == observations
+    assert proposal["first_class_history"]["reindexed"]["first_signal_time"] == _stamp(10)
+    changed = [*rows, {**rows[-1], "time": _stamp(11), "closed_at": _stamp(11), "low": 7.99}]
+    assert not fractal_history.verified_first_class_anchors(
+        proposal["first_class_history"], rows=changed, prefix_verified=True,
+    )
+
+
+def test_stock_cursor_binds_order_and_causal_input_and_skips_audit_rejection(monkeypatch):
+    bundle, rows, event = _fixture()
+    calls = []
+    key = fractal_history.first_class_observation_key(event)
+
+    def replay(**kwargs):
+        assert kwargs["cold_full_initialization"] is True
+        calls.append(kwargs["rows"][-1]["closed_at"])
+        if calls[-1] == _stamp(5):
+            raise fractal_anchor_replay._PrefixAuditRejected("known structure rejection")
+        return []
+
+    monkeypatch.setattr(fractal_anchor_replay, "_replay_first_events", replay)
+
+    def recover(current, previous=None):
+        return fractal_anchor_replay.recover_first_class_history(
+            bundle=bundle, rows=current, symbol="300001.SZ", base_level="5M",
+            previous_history={}, previous_replay=previous, prefix_verified=False,
+            max_prefixes=1, cold_full_initialization=True, strategy_revision="stock-rule",
+            previous_observations={key: {"first_observed_market_time": _stamp(5)}},
+        )
+
+    first = recover(rows)
+    target = first["diagnostics"]["targets"][0]
+    assert target["status"] == "pending"
+    assert target["audit_rejected_prefixes"] == 1
+    assert target["no_match_prefixes"] == 0
+    assert target["next_prefix_cutoff"] == _stamp(3)
+    assert not first["diagnostics"]["errors"]
+
+    after_return = deepcopy(rows)
+    after_return[-1]["volume"] += 1
+    second = recover(after_return, first["replay"])
+    assert second["diagnostics"]["targets"][0]["no_match_prefixes"] == 1
+    assert second["diagnostics"]["targets"][0]["next_prefix_cutoff"] == _stamp(4)
+
+    before_return = deepcopy(after_return)
+    before_return[0]["volume"] += 1
+    third = recover(before_return, second["replay"])
+    assert third["diagnostics"]["targets"][0]["cursor_reset"] is True
+    assert calls == [_stamp(5), _stamp(3), _stamp(5)]
+
+
+@pytest.mark.parametrize("retry_prior_error", [False, True])
+def test_stock_shortened_budget_defers_and_retries_same_prefix(monkeypatch, retry_prior_error):
+    bundle, rows, _event = _fixture()
+    now = [0.0]
+    calls = []
+    budget = 20 if retry_prior_error else 10
+
+    def replay(**kwargs):
+        calls.append((kwargs["rows"][-1]["closed_at"], kwargs["timeout_seconds"]))
+        if retry_prior_error and len(calls) == 1:
+            raise RuntimeError("operational failure on first run")
+        now[0] += budget - 3
+        if kwargs["timeout_seconds"] < budget:
+            raise TimeoutError("partial budget")
+        return []
+
+    monkeypatch.setattr(fractal_anchor_replay.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(fractal_anchor_replay, "_replay_first_events", replay)
+    args = dict(bundle=bundle, rows=rows, symbol="300001.SZ", base_level="5M",
+                previous_history={}, prefix_verified=False, cold_full_initialization=True,
+                strategy_revision="stock-rule", budget_seconds=budget, max_prefixes=8)
+    previous = None
+    if retry_prior_error:
+        failed = fractal_anchor_replay.recover_first_class_history(**args, previous_replay=None)
+        assert failed["diagnostics"]["status"] == "error"
+        previous = failed["replay"]
+        monkeypatch.setenv("CHAN_BSP_ANCHOR_RETRY_ERRORS", "1")
+    first = fractal_anchor_replay.recover_first_class_history(**args, previous_replay=previous)
+    monkeypatch.delenv("CHAN_BSP_ANCHOR_RETRY_ERRORS", raising=False)
+    assert first["diagnostics"]["status"] == "pending"
+    assert first["diagnostics"]["errors"] == []
+    assert first["diagnostics"]["targets"][0]["next_prefix_cutoff"] == _stamp(4)
+    second = fractal_anchor_replay.recover_first_class_history(**args, previous_replay=first["replay"])
+    assert second["diagnostics"]["targets"][0]["next_prefix_cutoff"] == _stamp(5)
+    start = int(retry_prior_error)
+    assert calls[start:start + 3] == [(_stamp(3), budget), (_stamp(4), 3), (_stamp(4), budget)]
 
 
 def test_strategy_epoch_change_discards_pending_cursor(

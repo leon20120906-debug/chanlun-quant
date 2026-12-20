@@ -50,9 +50,7 @@ if str(DELIVERY_SRC) not in sys.path:
     sys.path.insert(0, str(DELIVERY_SRC))
 
 
-DEFAULT_INPUT = Path(
-    r"D:\trading\chan.py_ver7\rust_core\artifacts\mt5_sync\XAUUSD_KL_TYPE_K_1M\XAUUSD_KL_TYPE_K_1M_L0.json"
-)
+DEFAULT_INPUT = Path(os.environ.get("MT5_FILES_DIR") or ROOT / "artifacts" / "mt5_sync_v24" / "XAUUSD_KL_TYPE_K_1M") / "XAUUSD_KL_TYPE_K_1M_L0.json"
 DEFAULT_MANUAL = ROOT / "rengong" / "xauusd_l0_manual_partition_1500 (2).json"
 DEFAULT_CONFLICT = ROOT / "rengong" / "xauusd_l0_center_conflict_manual_review.json"
 DEFAULT_INDEPENDENCE = (

@@ -1,11 +1,10 @@
-"""Compatibility shim — implementation lives in scripts/audit/analyze_bsp_manual_review.py.
-
-Supports both ``python scripts/analyze_bsp_manual_review.py`` and ``from analyze_bsp_manual_review import ...`` used by tests.
-"""
+"""Import-only compatibility for offline tests. The command is retired."""
 from __future__ import annotations
 
+if __name__ == "__main__":
+    raise SystemExit("历史买卖点和旧版分析入口已停用。当前分析请使用 V70。")
+
 import importlib.util
-import runpy
 import sys
 from pathlib import Path
 
@@ -19,6 +18,3 @@ for _key, _value in vars(_MOD).items():
     if _key in {"__name__", "__file__", "__package__", "__loader__", "__spec__", "__cached__", "__builtins__"}:
         continue
     globals()[_key] = _value
-
-if __name__ == "__main__":
-    runpy.run_path(str(_TARGET), run_name="__main__")

@@ -18,11 +18,11 @@ try {
     $parent = $processes | Where-Object ProcessId -eq $runner.ParentProcessId | Select-Object -First 1
     $earliest = if ($parent) { $parent.CreationDate.AddSeconds(-2) } else { $runner.CreationDate.AddSeconds(-5) }
     $latest = $runner.CreationDate.AddSeconds(2)
-    $logFile = Get-ChildItem -LiteralPath $LogDir -Filter 'v24_launch_*.log' -File |
-        Where-Object { $_.CreationTime -ge $earliest -and $_.CreationTime -le $latest } |
+    $logFile = Get-ChildItem -LiteralPath $LogDir -Filter '*_launch_*.log' -File |
+        Where-Object { $_.Name -match '^(mt5|v24)_launch_' -and $_.CreationTime -ge $earliest -and $_.CreationTime -le $latest } |
         Sort-Object CreationTime -Descending | Select-Object -First 1
     if (-not $logFile) { throw '已找到运行进程，但未找到它的启动日志。' }
-    Write-Host "已有 V24 同步实例在运行，PID=$($runner.ProcessId)。"
+    Write-Host "已有 MT5 同步实例在运行，PID=$($runner.ProcessId)。"
     Write-Host '当前窗口显示已有实例的实时日志；关闭本窗口不会停止后台同步。'
     Write-Host "日志：$($logFile.FullName)"
     Write-Host '------------------------------------------------------------'

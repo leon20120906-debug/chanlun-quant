@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import copy
+import ctypes
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
 import chan_recursive_engine.pipeline.official_same_level_delivery as official_module
+from chan_recursive_engine.pipeline import publication_transaction as transaction_module
 from chan_recursive_engine.pipeline.official_same_level_delivery import publish_official_same_level_bundle
 from chan_recursive_engine.pipeline.same_level_delivery import (
     _display_revision,
@@ -19,6 +24,58 @@ from chan_recursive_engine.pipeline.same_level_sidepath_contracts import validat
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SOURCE = REPO_ROOT / "artifacts" / "l0_trend_visualization" / "l0_four_center_dedup_containment_midpoint_trends_500.json"
 LEVELS = ("L0", "L1", "L2", "L3", "L4")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process identity probe")
+def test_windows_publication_owner_probe_distinguishes_dead_from_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    ) as child:
+        live = transaction_module._windows_process_identity(child.pid)
+        assert live["alive"] is True
+        assert live["creation_token"]
+        assert live["probe"] == "windows_api"
+        child.terminate()
+        child.wait(timeout=10)
+
+    completed = subprocess.run(
+        [sys.executable, "-c", "import os; print(os.getpid())"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    dead_pid = int(completed.stdout.strip())
+    dead = transaction_module._windows_process_identity(dead_pid)
+    assert dead == {
+        "alive": False,
+        "creation_token": None,
+        "probe": "open_process:87",
+    }
+
+    class _OpenProcessFailure:
+        argtypes = None
+        restype = None
+
+        def __call__(self, *_args: object) -> None:
+            return None
+
+    class _Kernel32Failure:
+        def __init__(self) -> None:
+            self.OpenProcess = _OpenProcessFailure()
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: _Kernel32Failure())
+    for error in (5, 6):
+        monkeypatch.setattr(ctypes, "get_last_error", lambda error=error: error)
+        unknown = transaction_module._windows_process_identity(dead_pid)
+        assert unknown == {
+            "alive": None,
+            "creation_token": None,
+            "probe": f"open_process:{error}",
+        }
 
 
 def _segments(count: int) -> list[dict]:

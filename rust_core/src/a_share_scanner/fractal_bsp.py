@@ -651,13 +651,13 @@ def _v40_current_structure_proof(
                         zd, zg = float(center["zd"]), float(center["zg"])
                         return_extreme = float(return_leg.get(
                             "low", min(float(return_leg["p1"]), float(return_leg["p2"]))))
-                        valid = float(departure["p2"]) > zg and return_extreme >= zg
+                        valid = float(departure["p2"]) > zg and return_extreme > zg
                     elif leave_direction == "down" and return_direction == "up":
                         side, direction = "sell", "up"
                         zd, zg = float(center["zd"]), float(center["zg"])
                         return_extreme = float(return_leg.get(
                             "high", max(float(return_leg["p1"]), float(return_leg["p2"]))))
-                        valid = float(departure["p2"]) < zd and return_extreme <= zd
+                        valid = float(departure["p2"]) < zd and return_extreme < zd
                     else:
                         continue
                     if not valid:
@@ -1106,10 +1106,10 @@ def _structure_proof_verified(
                 return False
             if expected_direction == "down":
                 valid = (departure.get("direction") == "up"
-                         and float(departure["p2"]) > zg and ret >= zg)
+                         and float(departure["p2"]) > zg and ret > zg)
             else:
                 valid = (departure.get("direction") == "down"
-                         and float(departure["p2"]) < zd and ret <= zd)
+                         and float(departure["p2"]) < zd and ret < zd)
             if not valid:
                 return False
             cross_owner = structure.get("cross_owner_return")

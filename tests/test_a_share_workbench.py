@@ -49,15 +49,21 @@ def test_snapshot_current_closed_offline_reuse_and_failure(tmp_path, monkeypatch
     monkeypatch.setattr(scanner, "fetch_symbol_klines", lambda **kwargs: pytest.fail("offline network access"))
     import a_share_scanner.workbench_report as report
     monkeypatch.setattr(report, "render_stock_report", lambda value: str(value["ok"]))
-    for _ in range(2):
+    path = Path(config["output_root"]) / "stocks/sh_600000/latest.json"
+    for attempt in range(2):
         # A historical cutoff must remain offline even if a caller requests
         # refresh, otherwise saving that range truncates the shared cache.
         scan = wb.run_workbench_scan(["600000"], config, refresh=True, as_of="2026-09-24 09:42:00")
         assert scan["success_count"] == 1
+        if attempt == 0:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            cached["live_bsp_snapshot"] = {"rules_revision": "old", "stage": "TRIGGERED"}
+            path.write_text(json.dumps(cached), encoding="utf-8")
     assert len(calls) == 1
     assert len(calls[0]["klines"]) == 2
-    path = Path(config["output_root"]) / "stocks/sh_600000/latest.json"
     snapshot = json.loads(path.read_text(encoding="utf-8"))
+    from chan_bsp.live_generator import RULES_REVISION
+    assert snapshot["live_bsp_snapshot"]["rules_revision"] == RULES_REVISION
     assert snapshot["rule_version"] == wb.l0_whole_priority.RULE_VERSION
     assert snapshot["data_source"]["mode"] == "offline_cache"
     assert snapshot["online"]["confirmed"] == []

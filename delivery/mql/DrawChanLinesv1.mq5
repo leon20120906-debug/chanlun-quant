@@ -3,6 +3,7 @@
 //+------------------------------------------------------------------+
 #property strict
 #property indicator_chart_window
+#property indicator_plots 0
 
 input string JsonFileName1 = "{SYMBOL}_KL_TYPE_K_1M_L0.json";
 input string Prefix1       = "seg_l0_";
@@ -25,20 +26,7 @@ input ENUM_LINE_STYLE LineStyle3 = STYLE_SOLID;
 input ENUM_LINE_STYLE IncompleteLineStyle = STYLE_DASH;
 input int    IncompleteLineWidth = 1;
 
-const bool   ShowBspSignals        = false; // hard-retired; old BSP reader cannot be enabled
-input string BspFlowFileName       = "{SYMBOL}_KL_TYPE_K_1M_bsp_flow.json";
-input string BspPrefix             = "bsp_";
-input int    BspDisplayCaseCount   = 5;
-input bool   ShowBspEnterSignals   = true;
-input bool   ShowBspPrepareSignals = true;
-input bool   ShowBspWaitSignals    = false;
-input color  BspBuyColor           = clrRed;
-input color  BspSellColor          = clrLime;
-input color  BspPrepareColor       = clrDeepSkyBlue;
-input int    BspArrowSize          = 2;
-input int    BspTextFontSize       = 8;
-input int    BspArrowOffsetPoints  = 80;
-input int    BspTextOffsetPoints   = 140;
+const string RetiredBspPrefix = "bsp_";
 
 input bool   ShowL1Centers          = false;
 input string L1CenterFileName       = "{SYMBOL}_KL_TYPE_K_1M_L1_centers.json";
@@ -56,7 +44,7 @@ input int    RefreshSeconds = 1800;
 string g_lastRevision1 = "";
 string g_lastRevision2 = "";
 string g_lastRevision3 = "";
-string g_lastBspSignature = "";
+bool g_retiredBspCleared = false;
 string g_lastL1CenterSignature = "";
 string BuildMetaObjectName(string actualPrefix, string slotName)
 {
@@ -171,8 +159,6 @@ bool ReadJsonFileText(string fileName, string &json)
          || StringFind(json, "\"final_segments\"") >= 0
          || StringFind(json, "\"final_l1_segments\"") >= 0
          || StringFind(json, "\"final_l2_segments\"") >= 0
-         || StringFind(json, "\"recent_cases\"") >= 0
-         || StringFind(json, "\"selected_case\"") >= 0
          || StringFind(json, "\"centers\"") >= 0)
          return true;
    }
@@ -429,42 +415,6 @@ string ResolveSlotJsonFileName(const string slotName, const string templateText)
    return ResolveFallbackJsonFileName(resolved);
 }
 
-// 将各种格式的时间字符串转换为 datetime
-
-string ResolveBspFlowJsonFileName()
-{
-   string resolved = ResolveJsonFileName(BspFlowFileName);
-   if(FileIsExist(resolved))
-      return resolved;
-
-   string alt = resolved;
-   string levelToken = ResolveLevelToken();
-   if(levelToken != "KL_TYPE_K_1M" && StringFind(alt, levelToken) >= 0)
-   {
-      StringReplace(alt, levelToken, "KL_TYPE_K_1M");
-      if(FileIsExist(alt))
-         return alt;
-   }
-
-   alt = ResolveSlotJsonFileName("L0", JsonFileName1);
-   if(StringFind(alt, "_L0_full.json") >= 0)
-   {
-      StringReplace(alt, "_L0_full.json", "_bsp_flow.json");
-      if(FileIsExist(alt))
-         return alt;
-   }
-
-   alt = ResolveSlotJsonFileName("L0", JsonFileName1);
-   if(StringFind(alt, "_L0.json") >= 0)
-   {
-      StringReplace(alt, "_L0.json", "_bsp_flow.json");
-      if(FileIsExist(alt))
-         return alt;
-   }
-
-   return resolved;
-}
-
 string ResolveL1CenterJsonFileName()
 {
    string resolved = ResolveJsonFileName(L1CenterFileName);
@@ -498,6 +448,8 @@ string ResolveL1CenterJsonFileName()
 
    return resolved;
 }
+
+// 将各种格式的时间字符串转换为 datetime
 
 datetime ParseDateTime(string timeStr)
 {
@@ -583,45 +535,6 @@ void SetObjectPoint(string objName, int pointIndex, datetime pointTime, double p
 {
    ObjectSetInteger(0, objName, OBJPROP_TIME, pointIndex, pointTime);
    ObjectSetDouble(0, objName, OBJPROP_PRICE, pointIndex, pointPrice);
-}
-
-bool SetObjectPointIfDifferent(string objName, int pointIndex, datetime pointTime, double pointPrice)
-{
-   datetime currentTime = GetObjectPointTime(objName, pointIndex);
-   double currentPrice = GetObjectPointPrice(objName, pointIndex);
-   if(currentTime == pointTime && SamePrice(currentPrice, pointPrice))
-      return false;
-
-   SetObjectPoint(objName, pointIndex, pointTime, pointPrice);
-   return true;
-}
-
-bool IsDecimalDigits(string text)
-{
-   if(StringLen(text) == 0)
-      return false;
-
-   for(int i = 0; i < StringLen(text); i++)
-   {
-      int ch = StringGetCharacter(text, i);
-      if(ch < 48 || ch > 57)
-         return false;
-   }
-   return true;
-}
-
-int IndexedObjectSuffix(string objName, string head)
-{
-   if(StringLen(objName) <= StringLen(head))
-      return -1;
-   if(StringFind(objName, head) != 0)
-      return -1;
-
-   string suffix = StringSubstr(objName, StringLen(head));
-   if(!IsDecimalDigits(suffix))
-      return -1;
-
-   return (int)StringToInteger(suffix);
 }
 
 bool DrawSegmentsFromJsonSlot(
@@ -799,368 +712,26 @@ bool DrawSegmentsFromJsonSlot(
 }
 
 
-bool ShouldRenderBspAction(string action)
+bool ClearRetiredBspObjectsOnce()
 {
-   action = Trim(action);
-   if(action == "enter")
-      return ShowBspEnterSignals;
-   if(action == "prepare")
-      return ShowBspPrepareSignals;
-   if(action == "wait")
-      return ShowBspWaitSignals;
-   return false;
-}
-
-string ResolveBspSide(string side, string eventType)
-{
-   side = Trim(side);
-   if(side == "buy" || side == "sell")
-      return side;
-   if(StringFind(eventType, "buy") >= 0)
-      return "buy";
-   if(StringFind(eventType, "sell") >= 0)
-      return "sell";
-   return "";
-}
-
-color ResolveBspColor(string side, string action)
-{
-   if(side == "buy")
-      return BspBuyColor;
-   if(side == "sell")
-      return BspSellColor;
-   if(action == "prepare")
-      return BspPrepareColor;
-   return clrWhite;
-}
-
-string BspActionLabel(string action)
-{
-   if(action == "enter")
-      return "进";
-   if(action == "prepare")
-      return "备";
-   if(action == "wait")
-      return "等";
-   return action;
-}
-
-string BspSideLabel(string side)
-{
-   if(side == "buy")
-      return "买";
-   if(side == "sell")
-      return "卖";
-   return side;
-}
-
-string BspEventTypeLabel(string eventType)
-{
-   eventType = Trim(eventType);
-   if(eventType == "third_buy")
-      return "三买";
-   if(eventType == "third_sell")
-      return "三卖";
-   if(eventType == "second_buy")
-      return "二买";
-   if(eventType == "second_sell")
-      return "二卖";
-   if(eventType == "first_buy_divergence")
-      return "一买背";
-   if(eventType == "first_sell_divergence")
-      return "一卖背";
-   if(eventType == "center_below_zd_buy")
-      return "中枢下买";
-   if(eventType == "center_above_zg_sell")
-      return "中枢上卖";
-   return eventType;
-}
-
-string BspL0Label(string l0Name)
-{
-   l0Name = Trim(l0Name);
-   if(StringFind(l0Name, "seg") == 0)
-      return StringSubstr(l0Name, 3);
-   return l0Name;
-}
-
-bool SetIntegerPropertyIfDifferent(string objName, ENUM_OBJECT_PROPERTY_INTEGER propertyId, long value)
-{
-   long currentValue = ObjectGetInteger(0, objName, propertyId);
-   if(currentValue == value)
+   if(g_retiredBspCleared)
       return false;
-   ObjectSetInteger(0, objName, propertyId, value);
-   return true;
-}
 
-bool SetStringPropertyIfDifferent(string objName, ENUM_OBJECT_PROPERTY_STRING propertyId, string value)
-{
-   string currentValue = ObjectGetString(0, objName, propertyId);
-   if(currentValue == value)
-      return false;
-   ObjectSetString(0, objName, propertyId, value);
-   return true;
-}
-
-void UpsertBspArrow(
-   string arrowName,
-   datetime anchorTime,
-   double arrowPrice,
-   int arrowCode,
-   color markerColor,
-   int &newObjects,
-   int &updatedObjects,
-   int &skippedObjects)
-{
-   if(ObjectFind(0, arrowName) < 0)
-   {
-      if(!ObjectCreate(0, arrowName, OBJ_ARROW, 0, anchorTime, arrowPrice))
-      {
-         PrintFormat("[BSP] 创建箭头失败: %s, err=%d", arrowName, GetLastError());
-         return;
-      }
-
-      ObjectSetInteger(0, arrowName, OBJPROP_ARROWCODE, arrowCode);
-      ObjectSetInteger(0, arrowName, OBJPROP_COLOR, markerColor);
-      ObjectSetInteger(0, arrowName, OBJPROP_WIDTH, BspArrowSize);
-      ObjectSetInteger(0, arrowName, OBJPROP_SELECTABLE, false);
-      ObjectSetInteger(0, arrowName, OBJPROP_HIDDEN, false);
-      newObjects++;
-      return;
-   }
-
-   bool changed = false;
-   changed = SetObjectPointIfDifferent(arrowName, 0, anchorTime, arrowPrice) || changed;
-   changed = SetIntegerPropertyIfDifferent(arrowName, OBJPROP_ARROWCODE, arrowCode) || changed;
-   changed = SetIntegerPropertyIfDifferent(arrowName, OBJPROP_COLOR, markerColor) || changed;
-   changed = SetIntegerPropertyIfDifferent(arrowName, OBJPROP_WIDTH, BspArrowSize) || changed;
-   changed = SetIntegerPropertyIfDifferent(arrowName, OBJPROP_SELECTABLE, false) || changed;
-   changed = SetIntegerPropertyIfDifferent(arrowName, OBJPROP_HIDDEN, false) || changed;
-
-   if(changed)
-      updatedObjects++;
-   else
-      skippedObjects++;
-}
-
-void UpsertBspText(
-   string textName,
-   datetime anchorTime,
-   double textPrice,
-   string labelText,
-   color markerColor,
-   int &newObjects,
-   int &updatedObjects,
-   int &skippedObjects)
-{
-   if(ObjectFind(0, textName) < 0)
-   {
-      if(!ObjectCreate(0, textName, OBJ_TEXT, 0, anchorTime, textPrice))
-      {
-         PrintFormat("[BSP] 创建文字失败: %s, err=%d", textName, GetLastError());
-         return;
-      }
-
-      ObjectSetString(0, textName, OBJPROP_TEXT, labelText);
-      ObjectSetString(0, textName, OBJPROP_FONT, "Arial");
-      ObjectSetInteger(0, textName, OBJPROP_FONTSIZE, BspTextFontSize);
-      ObjectSetInteger(0, textName, OBJPROP_COLOR, markerColor);
-      ObjectSetInteger(0, textName, OBJPROP_SELECTABLE, false);
-      ObjectSetInteger(0, textName, OBJPROP_HIDDEN, false);
-      newObjects++;
-      return;
-   }
-
-   bool changed = false;
-   changed = SetObjectPointIfDifferent(textName, 0, anchorTime, textPrice) || changed;
-   changed = SetStringPropertyIfDifferent(textName, OBJPROP_TEXT, labelText) || changed;
-   changed = SetStringPropertyIfDifferent(textName, OBJPROP_FONT, "Arial") || changed;
-   changed = SetIntegerPropertyIfDifferent(textName, OBJPROP_FONTSIZE, BspTextFontSize) || changed;
-   changed = SetIntegerPropertyIfDifferent(textName, OBJPROP_COLOR, markerColor) || changed;
-   changed = SetIntegerPropertyIfDifferent(textName, OBJPROP_SELECTABLE, false) || changed;
-   changed = SetIntegerPropertyIfDifferent(textName, OBJPROP_HIDDEN, false) || changed;
-
-   if(changed)
-      updatedObjects++;
-   else
-      skippedObjects++;
-}
-
-int DeleteStaleBspObjects(string actualPrefix, int renderedSignalCount)
-{
+   string actualPrefix = BuildSlotPrefix(RetiredBspPrefix, "BSP");
    int deleted = 0;
-   string arrowHead = actualPrefix + "arrow_";
-   string textHead = actualPrefix + "text_";
-
    int total = ObjectsTotal(0);
    for(int i = total - 1; i >= 0; i--)
    {
       string objName = ObjectName(0, i);
-      int objectIndex = IndexedObjectSuffix(objName, arrowHead);
-      if(objectIndex < 0)
-         objectIndex = IndexedObjectSuffix(objName, textHead);
-
-      if(objectIndex >= renderedSignalCount)
+      if(StringLen(objName) >= StringLen(actualPrefix) && StringFind(objName, actualPrefix) == 0)
       {
-         ObjectDelete(0, objName);
-         deleted++;
+         if(ObjectDelete(0, objName))
+            deleted++;
       }
    }
-   return deleted;
-}
 
-int DrawBspEventObjectsFromArray(
-   string inner,
-   string actualPrefix,
-   int renderedSignalCount,
-   int &newObjects,
-   int &updatedObjects,
-   int &skippedObjects)
-{
-   int p = 0;
-   while(true)
-   {
-      int ostart = StringFind(inner, "{", p);
-      if(ostart < 0)
-         break;
-      int oend = FindMatchingJsonChar(inner, ostart, 123, 125);
-      if(oend < 0)
-         break;
-      string obj = StringSubstr(inner, ostart + 1, oend - ostart - 1);
-      p = oend + 1;
-
-      string action = Trim(GetJsonValue(obj, "entry_action"));
-      if(!ShouldRenderBspAction(action))
-         continue;
-
-      string eventType = Trim(GetJsonValue(obj, "event_type"));
-      string side = ResolveBspSide(GetJsonValue(obj, "event_side"), eventType);
-      if(side != "buy" && side != "sell")
-         continue;
-
-      string timeText = GetJsonValue(obj, "anchor_time");
-      string priceText = GetJsonValue(obj, "anchor_price");
-      datetime anchorTime = ParseDateTime(timeText);
-      double anchorPrice = (priceText == "" ? 0.0 : StringToDouble(priceText));
-      if(anchorTime == 0 || anchorPrice == 0.0)
-         continue;
-
-      double sideShift = (side == "buy" ? -1.0 : 1.0);
-      double arrowPrice = anchorPrice + sideShift * BspArrowOffsetPoints * _Point;
-      double textPrice = anchorPrice + sideShift * BspTextOffsetPoints * _Point;
-      color markerColor = ResolveBspColor(side, action);
-      int arrowCode = (side == "buy" ? 233 : 234);
-
-      string arrowName = actualPrefix + "arrow_" + IntegerToString(renderedSignalCount);
-      UpsertBspArrow(arrowName, anchorTime, arrowPrice, arrowCode, markerColor, newObjects, updatedObjects, skippedObjects);
-
-      string labelText = BspSideLabel(side) + "·" + BspActionLabel(action) + "·" + BspEventTypeLabel(eventType);
-      string l0Name = GetJsonValue(obj, "anchor_l0_segment_name");
-      if(StringLen(l0Name) > 0)
-         labelText += "·" + BspL0Label(l0Name);
-
-      string textName = actualPrefix + "text_" + IntegerToString(renderedSignalCount);
-      UpsertBspText(textName, anchorTime, textPrice, labelText, markerColor, newObjects, updatedObjects, skippedObjects);
-
-      renderedSignalCount++;
-   }
-   return renderedSignalCount;
-}
-
-int DrawBspRecentCaseObjects(
-   string casesInner,
-   string actualPrefix,
-   int renderedSignalCount,
-   int &newObjects,
-   int &updatedObjects,
-   int &skippedObjects)
-{
-   int p = 0;
-   int consumedCases = 0;
-   int maxCases = MathMax(1, BspDisplayCaseCount);
-   while(consumedCases < maxCases)
-   {
-      int ostart = StringFind(casesInner, "{", p);
-      if(ostart < 0)
-         break;
-      int oend = FindMatchingJsonChar(casesInner, ostart, 123, 125);
-      if(oend < 0)
-         break;
-      string caseObj = StringSubstr(casesInner, ostart + 1, oend - ostart - 1);
-      p = oend + 1;
-      consumedCases++;
-
-      string eventInner = ExtractJsonArrayByKey(caseObj, "l0_event_analysis");
-      if(StringLen(eventInner) > 0)
-         renderedSignalCount = DrawBspEventObjectsFromArray(eventInner, actualPrefix, renderedSignalCount, newObjects, updatedObjects, skippedObjects);
-   }
-   return renderedSignalCount;
-}
-
-bool DrawBspSignalsFromJson()
-{
-   string actualPrefix = BuildSlotPrefix(BspPrefix, "BSP");
-   if(!ShowBspSignals)
-   {
-      DeleteOldPrefixedObjects(actualPrefix);
-      g_lastBspSignature = "";
-      return true;
-   }
-
-   string fileName = ResolveBspFlowJsonFileName();
-   if(StringLen(fileName) == 0)
-      return false;
-
-   string json = "";
-   if(!ReadJsonFileText(fileName, json))
-   {
-      PrintFormat("[BSP] bsp flow JSON open failed: %s", fileName);
-      return false;
-   }
-
-   json = Trim(json);
-   if(StringLen(json) == 0)
-   {
-      PrintFormat("[BSP] bsp flow JSON is empty: %s", fileName);
-      return false;
-   }
-
-   string signature = fileName + "|" + IntegerToString(StringLen(json)) + "|" + IntegerToString(SimpleTextChecksum(json));
-   if(signature == g_lastBspSignature)
-      return false;
-
-   string status = GetJsonValue(json, "status");
-   if(status != "ok")
-   {
-      DeleteOldPrefixedObjects(actualPrefix);
-      g_lastBspSignature = signature;
-      PrintFormat("[BSP] bsp flow status=%s file=%s", status, fileName);
-      return true;
-   }
-
-   int renderedSignals = 0;
-   int newObjects = 0;
-   int updatedObjects = 0;
-   int skippedObjects = 0;
-   string recentCases = ExtractJsonArrayByKey(json, "recent_cases");
-   if(StringLen(recentCases) > 0)
-      renderedSignals = DrawBspRecentCaseObjects(recentCases, actualPrefix, renderedSignals, newObjects, updatedObjects, skippedObjects);
-   else
-   {
-      string selectedCase = ExtractJsonObjectByKey(json, "selected_case");
-      string inner = "";
-      if(StringLen(selectedCase) > 0)
-         inner = ExtractJsonArrayByKey(selectedCase, "l0_event_analysis");
-      if(StringLen(inner) == 0)
-         inner = ExtractJsonArrayByKey(json, "l0_event_analysis");
-      renderedSignals = DrawBspEventObjectsFromArray(inner, actualPrefix, renderedSignals, newObjects, updatedObjects, skippedObjects);
-   }
-
-   int deletedObjects = DeleteStaleBspObjects(actualPrefix, renderedSignals);
-   g_lastBspSignature = signature;
-   PrintFormat("[BSP] rendered %d signals from %s (new=%d updated=%d skipped=%d deleted=%d)",
-               renderedSignals, fileName, newObjects, updatedObjects, skippedObjects, deletedObjects);
-   return true;
+   g_retiredBspCleared = true;
+   return deleted > 0;
 }
 
 int DrawL1CenterObjectsFromArray(string inner, string actualPrefix)
@@ -1298,7 +869,7 @@ bool DrawAllSegments()
    refreshed = DrawSegmentsFromJsonSlot("L1", JsonFileName2, Prefix2, DefaultColor2, LineWidth2, LineStyle2, g_lastRevision2) || refreshed;
    refreshed = DrawSegmentsFromJsonSlot("L2", JsonFileName3, Prefix3, DefaultColor3, LineWidth3, LineStyle3, g_lastRevision3) || refreshed;
    refreshed = DrawL1CentersFromJson() || refreshed;
-   refreshed = DrawBspSignalsFromJson() || refreshed;
+   refreshed = ClearRetiredBspObjectsOnce() || refreshed;
 
    ChartSetInteger(0, CHART_EVENT_OBJECT_CREATE, true);
    ChartSetInteger(0, CHART_EVENT_OBJECT_DELETE, true);

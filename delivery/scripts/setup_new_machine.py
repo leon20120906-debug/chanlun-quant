@@ -50,16 +50,16 @@ def _copy_indicator(indicator_dir: Path) -> list[Path]:
     copied: list[Path] = []
     for name in (
         "ChanMt5Common.mqh",
+        "ChanFractalBsp.mqh",
+        "ChanBspBoard.mqh",
+        "ChanBspFocus.mqh",
+        "DrawChanLinesv1_v2.mq5",
+        "DrawChanBspChart.mq5",
+        "DrawChanBspChart.ex5",
         "DrawChanSegments.mq5",
         "DrawChanSegments.ex5",
         "DrawChanCenters.mq5",
         "DrawChanCenters.ex5",
-        "DrawChanSignals.mq5",
-        "DrawChanSignals.ex5",
-        "DrawChanBspSignals.mq5",
-        "DrawChanBspSignals.ex5",
-        "DrawChanEaSignal.mq5",
-        "DrawChanEaSignal.ex5",
         "DrawChanSidepathL0L4.mq5",
         "DrawChanSidepathL0L4.ex5",
         "DrawChanSidepathCentersL0L4.mq5",
@@ -77,7 +77,7 @@ def _copy_indicator(indicator_dir: Path) -> list[Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Install V51 sidepath indicators; authoritative setup is delegated to the repository root.")
+    parser = argparse.ArgumentParser(description="Install V71 R4F sidepath indicators; authoritative setup is delegated to the repository root.")
     parser.add_argument("--config", type=Path, default=ROOT / "rust_core" / "config" / "mt5_sync.defaults.json")
     parser.add_argument("--local-config", type=Path, default=ROOT / "rust_core" / "config" / "mt5_sync.local.json")
     parser.add_argument("--mt5-files-dir", type=str, default="")

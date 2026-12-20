@@ -14,6 +14,7 @@ import json
 import math
 import sys
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -47,9 +48,7 @@ SYMBOL = "XAUUSD"
 BASE_LEVEL = "L0"
 ALGORITHM_REVISION = "three-walk-structure-role-review-v1"
 
-INPUT_PATH = Path(
-    r"C:\Users\lenovo\AppData\Roaming\MetaQuotes\Terminal\9D63A70C6FC86A19F92608348F3E6BB8\MQL5\Files\XAUUSD_KL_TYPE_K_1M_L0.json"
-)
+INPUT_PATH = Path(os.environ.get("MT5_FILES_DIR") or ROOT / "artifacts" / "mt5_sync_v24" / "XAUUSD_KL_TYPE_K_1M") / "XAUUSD_KL_TYPE_K_1M_L0.json"
 REPHASE_REPORT_PATH = (
     ROOT
     / "output"

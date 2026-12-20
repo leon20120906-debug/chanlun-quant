@@ -6,6 +6,7 @@ source atoms, completion proofs and projection rules are not edited.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .deferred_completion_selection import (
@@ -121,8 +122,27 @@ def try_cold_completed_block_refinement(
     *, child: Mapping[str, Any], parent: Mapping[str, Any],
     frontier: Mapping[str, Any], symbol: str,
     classify_level: Callable[..., dict[str, Any]],
+    materialize_child: Callable[..., Mapping[str, Any]] | None = None,
+    query_parent: Callable[..., Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """Try original-proof subpaths; retain both original entries on failure."""
+    """Try original-proof subpaths; retain both original entries on failure.
+
+    Optional callbacks decouple staged execution from whole-level
+    classification without changing candidate enumeration or ranking:
+
+    * ``materialize_child`` receives ``rows``, ``symbol``, ``level_name`` and
+      ``selection_prefix``.  It returns ``status='resolved'`` with ``entry``
+      (and optionally ``frontier``), ``status='rejected'``, or
+      ``status='needs_dependencies'``.
+    * ``query_parent`` receives ``rows``, ``symbol``, ``level_name``,
+      ``candidate_child`` and ``baseline_parent``.  It uses the same statuses
+      and returns ``entry`` for ``resolved``.
+
+    ``needs_dependencies`` is propagated immediately because a missing parent
+    dependency makes exhaustive best-candidate ranking incomplete; it is never
+    recorded as a failed candidate or an empty parent graph.  With no callbacks
+    both paths retain the shipped ``classify_level`` behavior.
+    """
     rows = list(child["payload"].get("segments") or [])
     level = str(child["level"])
     report: dict[str, Any] = {
@@ -167,9 +187,60 @@ def try_cold_completed_block_refinement(
             }
             # This context constrains only selection in the rebuilt real graph.
             # Failure of an original gate is a rejected trial, never a bypass.
+            child_frontier: dict[str, Any] = {}
             try:
-                with use_completion_selection_prefix(level, prefix):
-                    alternate_child = classify_level(rows, symbol=symbol, level_name=level)
+                if materialize_child is None:
+                    with (
+                        capture_completion_frontier(level, child_frontier),
+                        use_completion_selection_prefix(level, prefix),
+                    ):
+                        alternate_child = classify_level(
+                            rows, symbol=symbol, level_name=level
+                        )
+                else:
+                    child_result = materialize_child(
+                        rows=rows,
+                        symbol=symbol,
+                        level_name=level,
+                        selection_prefix=tuple(prefix),
+                    )
+                    child_status = str(child_result.get("status") or "")
+                    if child_status == "needs_dependencies":
+                        attempt.update(
+                            status="needs_dependencies",
+                            reason=str(
+                                child_result.get("reason")
+                                or "child_materialization_needs_dependencies"
+                            ),
+                        )
+                        report["attempts"].append(attempt)
+                        report.update(
+                            status="needs_dependencies",
+                            reason=attempt["reason"],
+                            needs_dependencies=deepcopy(
+                                child_result.get("dependencies") or []
+                            ),
+                        )
+                        return None, report
+                    if child_status == "rejected":
+                        attempt.update(
+                            rejected_by_original_selection_gate=str(
+                                child_result.get("reason")
+                                or "child_materialization_rejected"
+                            )
+                        )
+                        report["attempts"].append(attempt)
+                        continue
+                    if child_status not in {"resolved", "failed"} or not isinstance(
+                        child_result.get("entry"), Mapping
+                    ):
+                        raise RuntimeError(
+                            "invalid deferred child materialization callback result"
+                        )
+                    alternate_child = child_result["entry"]
+                    callback_frontier = child_result.get("frontier")
+                    if isinstance(callback_frontier, Mapping):
+                        child_frontier.update(callback_frontier)
             except RuntimeError as error:
                 if not _known_selection_rejection(error):
                     raise
@@ -188,10 +259,60 @@ def try_cold_completed_block_refinement(
                 continue
             parent_frontier: dict[str, Any] = {}
             try:
-                with capture_completion_frontier(str(parent["level"]), parent_frontier):
-                    alternate_parent = classify_level(
-                        next_rows, symbol=symbol, level_name=str(parent["level"]),
+                if query_parent is None:
+                    with capture_completion_frontier(
+                        str(parent["level"]), parent_frontier
+                    ):
+                        alternate_parent = classify_level(
+                            next_rows,
+                            symbol=symbol,
+                            level_name=str(parent["level"]),
+                        )
+                else:
+                    parent_result = query_parent(
+                        rows=next_rows,
+                        symbol=symbol,
+                        level_name=str(parent["level"]),
+                        candidate_child=alternate_child,
+                        baseline_parent=parent,
                     )
+                    parent_status = str(parent_result.get("status") or "")
+                    if parent_status == "needs_dependencies":
+                        attempt.update(
+                            status="needs_dependencies",
+                            reason=str(
+                                parent_result.get("reason")
+                                or "parent_query_needs_dependencies"
+                            ),
+                        )
+                        report["attempts"].append(attempt)
+                        report.update(
+                            status="needs_dependencies",
+                            reason=attempt["reason"],
+                            needs_dependencies=deepcopy(
+                                parent_result.get("dependencies") or []
+                            ),
+                        )
+                        return None, report
+                    if parent_status == "rejected":
+                        attempt.update(
+                            rejected_by_original_selection_gate=str(
+                                parent_result.get("reason")
+                                or "parent_query_rejected"
+                            )
+                        )
+                        report["attempts"].append(attempt)
+                        continue
+                    if parent_status not in {"resolved", "failed"} or not isinstance(
+                        parent_result.get("entry"), Mapping
+                    ):
+                        raise RuntimeError(
+                            "invalid deferred parent query callback result"
+                        )
+                    alternate_parent = parent_result["entry"]
+                    callback_frontier = parent_result.get("frontier")
+                    if isinstance(callback_frontier, Mapping):
+                        parent_frontier.update(callback_frontier)
             except RuntimeError as error:
                 if not _known_selection_rejection(error):
                     raise
@@ -208,6 +329,7 @@ def try_cold_completed_block_refinement(
             report["physical_origin_comparison_fallback_count"] += int(fallback)
             if preferred:
                 best = {"child": alternate_child, "parent": alternate_parent,
+                        "child_frontier": child_frontier,
                         "parent_frontier": parent_frontier}
                 best_attempt = dict(attempt, prefix=[list(edge) for edge in prefix])
     if best is not None and best_attempt is not None:

@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  windows-v51-smoke:
+  windows-v71-smoke:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,7 +20,19 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -c constraints-windows-py311.txt -e './delivery[dev]'
-      - name: Offline V51 clone verification
+      - name: Offline V71 R4F clone verification
         run: python scripts/verify_clone.py --require-tracked --smoke-output-dir artifacts/clone-smoke
+      - name: Offline MT5 display and notification contracts
+        env:
+          CHAN_MT5_R4F: "1"
+          CHAN_L0_RULESET: ver9
+          CHAN_L0_ENDPOINT_POLICY: legacy_compatible
+        run: >-
+          python -m pytest -q
+          rust_core/tests/test_forming_centers.py
+          rust_core/tests/test_bsp_dashboard.py
+          rust_core/tests/test_mt5_link_health.py
+          rust_core/tests/test_mt5_line_retention.py
+          tests/ver9/test_r4f_l1_observation.py
       - name: Build required Rust binaries from lock file
         run: cargo build --manifest-path rust_core/Cargo.toml -p chan-core-tools --bins --release --locked --target-dir rust_core/target

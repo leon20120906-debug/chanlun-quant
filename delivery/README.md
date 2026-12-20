@@ -1,6 +1,6 @@
-# V51 Python 交付核心
+# V71 R4F Python 交付核心
 
-`src/chan_recursive_engine` 是正式 L0→L4 sidepath 规则、递归、审计、契约与交付边界，当前精确规则为 `ver9_legal_whole_priority_v51_cold_recursive_legal_refinement`。生产调用方只应导入 `chan_recursive_engine.production_api`，不能直接依赖 `pipeline` 私有实现。
+`src/chan_recursive_engine` 是正式 L0→L4 sidepath 规则、递归、审计、契约与交付边界，固定 18 品种启动时的规则为 `ver9_v71_r4f_guarded_chronological`。生产调用方只应导入 `chan_recursive_engine.production_api`，不能直接依赖 `pipeline` 私有实现。
 
 在仓库根目录安装：
 

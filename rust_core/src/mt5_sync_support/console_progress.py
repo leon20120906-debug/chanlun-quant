@@ -383,10 +383,20 @@ def _failure_reason(result: Mapping[str, Any], raw_reason: str) -> str:
     """Return a bounded Chinese category; detailed errors stay in the log."""
     raw = str(result.get("error") or result.get("reason") or raw_reason or "")
     lowered = raw.lower()
+    timeout_phase = str(result.get("timeout_phase") or "").lower()
+    if (
+        result.get("broker_fatal")
+        or result.get("broker_timeout")
+        or timeout_phase in {"fetch", "stage_read", "broker_start", "broker_bootstrap"}
+        or ("broker" in lowered and timeout_phase != "analysis" and not result.get("timed_out"))
+    ):
+        return "行情服务异常，详见日志"
     if result.get("timed_out") or result.get("timeout_phase") or "timeout" in lowered:
         return "分析超时，详见日志"
     if result.get("broker_fatal") or "broker" in lowered:
         return "行情服务异常，详见日志"
+    if "pending_only_stitch_validation_failed:" in lowered:
+        return "尾部衔接校验失败，详见日志"
     if any(token in lowered for token in ("configuration", "duplicate", "output_identity")):
         return "配置冲突，详见日志"
     if "coverage" in lowered or "source_cover" in lowered:
@@ -397,6 +407,15 @@ def _failure_reason(result: Mapping[str, Any], raw_reason: str) -> str:
     if code and len(code) <= 60 and re.fullmatch(r"[A-Za-z0-9_.:-]+", code):
         return f"分析失败，详见日志（{code}）"
     return "分析失败，详见日志"
+
+
+def _is_waiting_result(result: Mapping[str, Any]) -> bool:
+    return str(result.get("status") or "").lower() == "waiting" or bool(result.get("waiting"))
+
+
+def _waiting_reason(result: Mapping[str, Any], raw_reason: str) -> str:
+    reason = str(result.get("waiting_reason") or result.get("reason") or raw_reason or "").strip()
+    return reason or "行情前沿证据不足，本轮保留为待定"
 
 
 def format_panel(snapshot: Mapping[str, Any], *, width: int = 100) -> str:
@@ -421,10 +440,11 @@ def format_panel(snapshot: Mapping[str, Any], *, width: int = 100) -> str:
         lines.append(f"本轮状态：{phase}")
     lines.append(f"本轮模式：{snapshot.get('cycle_mode_label') or '模式判定中'}")
     lines.append(
-        "已结束 {finished}/{total}：成功{success} 失败{failed}｜正在运行{running}｜排队{queued}".format(
+        "已结束 {finished}/{total}：成功{success} 待定{waiting} 失败{failed}｜正在运行{running}｜排队{queued}".format(
             finished=_safe_int(counts.get("finished")),
             total=_safe_int(counts.get("total")),
             success=_safe_int(counts.get("success")),
+            waiting=_safe_int(counts.get("waiting")),
             failed=_safe_int(counts.get("failed")),
             running=_safe_int(counts.get("running")),
             queued=_safe_int(counts.get("queued")),
@@ -435,7 +455,9 @@ def format_panel(snapshot: Mapping[str, Any], *, width: int = 100) -> str:
     if bool(snapshot.get("ended_with_failure")):
         lines.append("预计剩余：本轮已结束，未全部成功")
     elif bool(snapshot.get("finished")):
-        lines.append("预计剩余：已完成")
+        waiting_count = _safe_int(counts.get("waiting"))
+        suffix = f"（{waiting_count}个待定）" if waiting_count else ""
+        lines.append(f"预计剩余：已完成{suffix}")
     elif eta.get("known"):
         low = _safe_float(eta.get("low"))
         high = max(low, _safe_float(eta.get("high")))
@@ -474,12 +496,21 @@ def format_panel(snapshot: Mapping[str, Any], *, width: int = 100) -> str:
             reason = str(row.get("reason") or "未知错误")
             lines.append(f"{identity}：{reason}")
 
+    waitings = list(snapshot.get("waitings") or [])
+    if waitings:
+        lines.append("")
+        lines.append("待定任务")
+        for row in waitings[-3:]:
+            identity = f"{row.get('symbol', '?')}/{row.get('base_level', '?')}"
+            reason = str(row.get("reason") or "行情前沿证据不足，本轮保留为待定")
+            lines.append(f"{identity}：{reason}")
+
     recent = list(snapshot.get("recent") or [])
     if recent:
         lines.append("")
         lines.append("最近完成")
         for row in recent[-3:]:
-            status = "成功" if row.get("success") else "失败"
+            status = "成功" if row.get("success") else ("待定" if row.get("waiting") else "失败")
             mode = str(row.get("mode_label") or "")
             mode_suffix = f"，{mode}" if mode and row.get("success") else ""
             lines.append(
@@ -614,6 +645,7 @@ class ConsoleProgress:
         self._tty = bool(self._safe_isatty(self._console))
         self._vt = False  # Live display uses carriage-return overwrite, not ANSI screen clearing.
         self._shown_failures: set[str] = set()
+        self._shown_waitings: set[str] = set()
         self._summary_written = False
 
     @staticmethod
@@ -884,18 +916,54 @@ class ConsoleProgress:
             self._all_jobs_finished_monotonic = now
         return True
 
+    def reconcile_results(self, manifest: Mapping[str, Any]) -> None:
+        """Refresh terminal job payloads from the cycle's final authoritative results."""
+        try:
+            final_results = manifest.get("results") if isinstance(manifest, Mapping) else None
+            if not isinstance(final_results, list):
+                return
+            changed = False
+            with self._lock:
+                for result in final_results:
+                    if not isinstance(result, Mapping):
+                        continue
+                    job = self._jobs.get(str(result.get("job_id") or ""))
+                    final_result = dict(result)
+                    if job is not None and job.state == "finished" and job.result != final_result:
+                        job.result = final_result
+                        changed = True
+                if changed:
+                    self._dirty = True
+        except Exception:
+            return
+
     def finish(self, manifest: dict) -> None:
         try:
             payload = dict(manifest) if isinstance(manifest, Mapping) else {}
+            self.reconcile_results(payload)
             failed = _safe_int(payload.get("failed"), 0)
             contract_errors = bool(payload.get("mt5_json_contract_errors"))
             success = failed == 0 and not contract_errors
+            waiting_jobs = payload.get("waiting_jobs")
+            manifest_waiting = max(
+                _safe_int(payload.get("waiting"), 0),
+                len(waiting_jobs) if isinstance(waiting_jobs, list) else 0,
+            )
+            with self._lock:
+                observed_waiting = sum(
+                    1 for job in self._jobs.values() if _is_waiting_result(job.result)
+                )
+            waiting = max(manifest_waiting, observed_waiting)
             now = time.monotonic()
             if success:
                 self._persist_history(now)
             with self._lock:
                 self._finished = success
-                self._phase = "整轮检查完成" if success else "整轮检查结束：存在失败"
+                self._phase = (
+                    f"本轮完成，{waiting}个待定"
+                    if success and waiting
+                    else ("整轮检查完成" if success else "整轮检查结束：存在失败")
+                )
                 self._phase_is_error = not success
                 self._dirty = True
             self._render_once(force=True)
@@ -965,13 +1033,15 @@ class ConsoleProgress:
                 if job is None:
                     continue
                 result_status = str(job.result.get("status") or "").lower()
-                success = job.state == "finished" and result_status == "ok"
+                waiting = job.state == "finished" and _is_waiting_result(job.result)
+                success = job.state == "finished" and result_status == "ok" and not waiting
                 jobs.append({
                     "job_id": job.job_id,
                     "symbol": job.symbol,
                     "base_level": job.base_level,
                     "state": job.state,
                     "success": success,
+                    "waiting": waiting,
                     "worker_pid": job.worker_pid,
                     "started_monotonic": job.started_monotonic,
                     "elapsed": job.elapsed,
@@ -988,9 +1058,13 @@ class ConsoleProgress:
                     "process_alive": job.process_alive,
                     "mode": job.mode,
                     "reason": (
-                        _failure_reason(job.result, job.reason)
-                        if job.state == "finished" and not success else job.reason
+                        _waiting_reason(job.result, job.reason)
+                        if waiting else (
+                            _failure_reason(job.result, job.reason)
+                            if job.state == "finished" and not success else job.reason
+                        )
                     ),
+                    "waiting_evidence_path": str(job.result.get("waiting_evidence_path") or ""),
                     "rule_change_rebaseline": job.rule_change_rebaseline,
                     "analysis_bars": job.analysis_bars,
                     "finished_at": job.finished_at,
@@ -1015,7 +1089,8 @@ class ConsoleProgress:
         # calculations.
         finished_rows = [job for job in jobs if job["state"] == "finished"]
         success_count = sum(1 for job in finished_rows if job["success"])
-        failed_count = len(finished_rows) - success_count
+        waiting_count = sum(1 for job in finished_rows if job["waiting"])
+        failed_count = len(finished_rows) - success_count - waiting_count
         running_count = sum(1 for job in jobs if job["state"] == "running")
         total = max(_safe_int(state["expected_total"]), len(jobs))
         queued_count = max(0, total - len(finished_rows) - running_count)
@@ -1063,7 +1138,8 @@ class ConsoleProgress:
                 rule_change=bool(job.get("rule_change_rebaseline")),
             )
         finished_rows.sort(key=lambda job: _safe_int(job.get("finished_order")))
-        failures = [job for job in finished_rows if not job["success"]]
+        failures = [job for job in finished_rows if not job["success"] and not job["waiting"]]
+        waitings = [job for job in finished_rows if job["waiting"]]
         return {
             "cycle_index": self.cycle_index,
             "base_levels": list(self.base_levels),
@@ -1077,6 +1153,7 @@ class ConsoleProgress:
                 "total": total,
                 "finished": len(finished_rows),
                 "success": success_count,
+                "waiting": waiting_count,
                 "failed": failed_count,
                 "running": running_count,
                 "queued": queued_count,
@@ -1085,6 +1162,7 @@ class ConsoleProgress:
             "analysis_timeout": self.analysis_timeout,
             "active": [job for job in jobs if job["state"] == "running"][: self.max_workers],
             "failures": failures,
+            "waitings": waitings,
             "recent": finished_rows[-3:],
             "eta": eta,
             "finished": state["finished"],
@@ -1116,14 +1194,17 @@ class ConsoleProgress:
             if snap["ended_with_failure"]:
                 estimate = "已结束，未全部成功"
             elif snap["finished"]:
-                estimate = "整轮完成"
+                estimate = (
+                    f"本轮完成，{count['waiting']}个待定"
+                    if count["waiting"] else "整轮完成"
+                )
             elif eta.get("known"):
                 estimate = (f"剩{format_duration(eta['low'])}～{format_duration(eta['high'])}"
                             f" 约{eta.get('finish_high', '?')}结束")
             else:
                 estimate = "剩余待估"
             line = (f"MT5 第{self.cycle_index}轮 {count['finished']}/{count['total']} "
-                    f"成功{count['success']} 失败{count['failed']} "
+                    f"成功{count['success']} 待定{count['waiting']} 失败{count['failed']} "
                     f"运行{count['running']} 排队{count['queued']} "
                     f"已用{format_duration(snap['cycle_elapsed'])} | {estimate}")
             active = snap.get("active") or []
@@ -1142,6 +1223,15 @@ class ConsoleProgress:
                     if self._tty:
                         self._console.write("\r" + " " * width + "\r")
                     message = f"失败 {failure['symbol']}：{failure['reason']}"
+                    self._console.write(truncate_display(message, width) + "\n")
+                for waiting in snap.get("waitings") or []:
+                    key = str(waiting["job_id"])
+                    if key in self._shown_waitings:
+                        continue
+                    self._shown_waitings.add(key)
+                    if self._tty:
+                        self._console.write("\r" + " " * width + "\r")
+                    message = f"待定 {waiting['symbol']}：{waiting['reason']}"
                     self._console.write(truncate_display(message, width) + "\n")
                 if self._tty:
                     text = truncate_display(line, width)

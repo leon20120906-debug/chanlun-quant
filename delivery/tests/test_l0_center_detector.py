@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+import os
 from pathlib import Path
 
 import pytest
@@ -2577,9 +2578,7 @@ def test_real_500_recursive_projector_skips_blocked_walks_stably() -> None:
 
 
 def test_real_mt5_window_5326_5340_member_ddgg_overlap_is_blocked_before_l1() -> None:
-    source_path = Path(
-        r"C:\Users\lenovo\AppData\Roaming\MetaQuotes\Terminal\9D63A70C6FC86A19F92608348F3E6BB8\MQL5\Files\XAUUSD_KL_TYPE_K_1M_L0.json"
-    )
+    source_path = Path(os.environ.get("MT5_FILES_DIR") or Path(__file__).resolve().parents[2] / "artifacts" / "mt5_sync_v24" / "XAUUSD_KL_TYPE_K_1M") / "XAUUSD_KL_TYPE_K_1M_L0.json"
     if not source_path.exists():
         pytest.skip("real MT5 L0 source is not available in this environment")
     source = json.loads(source_path.read_text(encoding="utf-8-sig"))
@@ -2642,9 +2641,7 @@ def test_real_mt5_window_5326_5340_member_ddgg_overlap_is_blocked_before_l1() ->
 
 def test_complete_walk_internal_center_roles_match_manual_five_red_ranges() -> None:
     """The audit-only role pass must keep connectors/leaves out of DD/GG."""
-    source_path = Path(
-        r"C:\Users\lenovo\AppData\Roaming\MetaQuotes\Terminal\9D63A70C6FC86A19F92608348F3E6BB8\MQL5\Files\XAUUSD_KL_TYPE_K_1M_L0.json"
-    )
+    source_path = Path(os.environ.get("MT5_FILES_DIR") or Path(__file__).resolve().parents[2] / "artifacts" / "mt5_sync_v24" / "XAUUSD_KL_TYPE_K_1M") / "XAUUSD_KL_TYPE_K_1M_L0.json"
     manual_path = REPO_ROOT / "rengong" / "xauusd_l0_three_walk_dispute_annotations_v2.json"
     if not source_path.exists() or not manual_path.exists():
         pytest.skip("real L0 source and role annotations are required")
@@ -2725,9 +2722,7 @@ def test_complete_walk_internal_center_roles_match_manual_five_red_ranges() -> N
 
 
 def test_complete_walk_internal_center_roles_ignore_provenance_metadata() -> None:
-    source_path = Path(
-        r"C:\Users\lenovo\AppData\Roaming\MetaQuotes\Terminal\9D63A70C6FC86A19F92608348F3E6BB8\MQL5\Files\XAUUSD_KL_TYPE_K_1M_L0.json"
-    )
+    source_path = Path(os.environ.get("MT5_FILES_DIR") or Path(__file__).resolve().parents[2] / "artifacts" / "mt5_sync_v24" / "XAUUSD_KL_TYPE_K_1M") / "XAUUSD_KL_TYPE_K_1M_L0.json"
     if not source_path.exists():
         pytest.skip("real MT5 L0 source is not available in this environment")
 

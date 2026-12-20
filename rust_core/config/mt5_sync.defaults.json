@@ -46,7 +46,6 @@
   "mt5_display_l1_recent_count": 0,
   "mt5_display_l2_recent_count": 0,
   "mt5_display_center_recent_count": 20,
-  "mt5_display_bsp_recent_count": 5,
   "higher_level_engine": "sidepath",
   "signal_push_enabled": false,
   "signal_push_config_path": "config/mt5_signal_push.json",

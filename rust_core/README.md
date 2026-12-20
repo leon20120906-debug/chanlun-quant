@@ -1,6 +1,6 @@
 # Rust L0 引擎与 Python 运行适配器
 
-本目录属于 ver9/V51 完整工程。Python 权威递归规则在 `../delivery/src`；MT5 和 A 股适配器在 `src/`。完整运行步骤见 [工程 README](../README.md)。
+本目录属于 ver9/V71 R4F 完整工程。Python 权威递归规则在 `../delivery/src`；MT5 和 A 股适配器在 `src/`。完整运行步骤见 [工程 README](../README.md)。
 
 ## 构建正式命令行工具
 

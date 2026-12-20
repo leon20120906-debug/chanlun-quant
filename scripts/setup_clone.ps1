@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-<# Bootstrap a fresh V51 clone without contacting MT5 or moving user files. #>
+<# Bootstrap a fresh V71 R4F clone without contacting MT5 or moving user files. #>
 [CmdletBinding()]
 param(
     [switch]$BuildRust,
@@ -46,7 +46,7 @@ function Copy-Template([string]$SourceRelative, [string]$DestinationRelative) {
     }
 }
 
-Write-Host "==> V51 repository: $RepoRoot"
+Write-Host "==> V71 R4F repository: $RepoRoot"
 foreach ($directory in @('var','output','artifacts','var/a_share/cache','var/a_share/state','var/a_share/runtime','delivery/data/a_share/kline_cache')) { Ensure-Dir $directory }
 Copy-Template 'rust_core/config/mt5_sync.local.template.json' 'rust_core/config/mt5_sync.local.json'
 Copy-Template 'rust_core/config/a_share_production.local.template.json' 'rust_core/config/a_share_production.local.json'
@@ -91,6 +91,6 @@ if ($BuildRust) {
 }
 Invoke-Native $venvPython (@($pythonPrefix) + @((Join-Path $RepoRoot 'scripts\verify_clone.py')))
 Write-Host ''
-Write-Host 'V51 bootstrap complete. No broker connection or MT5 synchronization was started.'
+Write-Host 'V71 R4F bootstrap complete. No broker connection or MT5 synchronization was started.'
 Write-Host 'Fixed 18-symbol preflight: set MT5_PREFLIGHT_ONLY=1, then run_mt5_sync_18_once.cmd'
 Write-Host 'Install/compile indicators only after reviewing delivery\mql and docs\QUICKSTART.md.'

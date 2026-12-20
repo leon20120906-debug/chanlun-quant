@@ -55,23 +55,3 @@ def test_first_class_anchor_survives_display_withdrawal_and_rejects_epoch_or_pri
                           'closed_at':'2026-10-09 10:05:00', 'low':89}]
     assert not l0_signal_state.first_class_anchors_for_prefix(second, **{**options, 'rows':broken_rows})
 
-def test_followup_state_keeps_its_structural_invalidation_boundary(monkeypatch):
-    from test_stock_fractal_signal_integration import _fixture, _patch_producer
-    from a_share_scanner import l0_signal_state
-    from mt5_sync_support.fractal_bsp import _price_breach_time
-    _bundle, rows, raw = _fixture()
-    _patch_producer(monkeypatch, raw)
-    raw.update(bsp_code='3B', bsp_family='third', event_price=90,
-               invalidation={'price':85, 'operator':'<'})
-    first, _ = l0_signal_state.reconcile_confirmed_signal_state(
-        {}, [raw], rows=rows, signal_revision='same-rule', strategy_revision='same-strategy',
-        observed_at='first')
-    rows.append({**rows[-1], 'time':'2026-10-09 10:00:00', 'closed_at':'2026-10-09 10:00:00', 'low':89})
-    second, _ = l0_signal_state.reconcile_confirmed_signal_state(
-        first, [], rows=rows, signal_revision='same-rule', strategy_revision='same-strategy', observed_at='later')
-    record = second['records'][raw['event_id']]
-    assert record['invalidation']['price'] == 85
-    assert record['state'] == 'WITHDRAWN'
-    assert _price_breach_time(record, rows) is None
-    rows.append({**rows[-1], 'time':'2026-10-09 10:05:00', 'closed_at':'2026-10-09 10:05:00', 'low':84})
-    assert _price_breach_time(record, rows) == rows[-1]['closed_at']

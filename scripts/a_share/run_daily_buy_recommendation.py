@@ -1,6 +1,9 @@
 """Local, trading-day A-share 1B/3B daily entry using the existing scanner."""
 from __future__ import annotations
 
+if __name__ == "__main__":
+    raise SystemExit("A股分析与推送已停用。")
+
 import argparse
 import json
 import os
@@ -100,7 +103,7 @@ def main(argv: list[str] | None = None) -> int:
         if requested_date > clock.date() or (requested_date == clock.date() and clock.time() < time(15, 0)):
             raise ValueError('该交易日尚未收盘')
         config = resolve_daily_config(config_path=args.config, output_dir=None)
-        if (config.get('base_level') != '5M' or config.get('recommendation_level') != 'L0'
+        if (config.get('base_level') != '5M' or config.get('recommendation_level') not in {'L0', 'L1'}
                 or set(config.get('include_bsp_codes') or []) != {'1B', '3B'}
                 or set(config.get('include_sides') or []) != {'buy'} or config.get('watch_n') != 0
                 or not config.get('limit_per_bsp_code') or (config.get('historical_ledger') or {}).get('enabled')):
@@ -186,7 +189,3 @@ def main(argv: list[str] | None = None) -> int:
             _write_json(state/'last_run.json', failure)
         print(json.dumps(failure, ensure_ascii=False))
         return 1
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())

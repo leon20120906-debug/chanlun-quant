@@ -15,7 +15,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import nullcontext
 from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -31,6 +33,10 @@ _DEFAULT_MAX_PREFIXES = 8
 _DEFAULT_BUDGET_SECONDS = 10.0
 _MAX_PREFIXES_LIMIT = 64
 _BUDGET_SECONDS_LIMIT = 300.0
+
+
+class _PrefixAuditRejected(RuntimeError):
+    """A computed closed prefix failed the official structure contract."""
 
 
 def anchor_replay_runtime_options(
@@ -391,8 +397,50 @@ def _eligible_prefix_counts(
     return counts
 
 
+def _stock_prefix_plan(
+    rows: Sequence[Mapping[str, Any]], counts: list[int], candidate: Mapping[str, Any],
+    observations: Mapping[str, Any],
+) -> str:
+    from .l0_signal_state import _prefix_digest
+
+    # The full input up to the last eligible cutoff is what the workers use.
+    # Changes after that cutoff do not invalidate progress on this target.
+    source_digest = _prefix_digest(rows, counts[-1] if counts else 0)
+    key = fractal_history.first_class_geometry_key(
+        candidate["symbol"], candidate["base_level"], candidate["bsp_code"], candidate["anchor"],
+    )
+    observed = parse_datetime((observations.get(key) or {}).get("first_observed_market_time"))
+    for position, count in enumerate(counts):
+        if observed is not None and observed == parse_datetime(_prefix_cutoff(rows, count)):
+            counts.insert(0, counts.pop(position))
+            break
+    return canonical_revision({"source_prefix_digest": source_digest, "prefix_counts": counts})
+
+
+def _prefix_cutoff(rows: Sequence[Mapping[str, Any]], count: int | None) -> str | None:
+    if count is None:
+        return None
+    return str(rows[count - 1].get("closed_at") or rows[count - 1].get("time"))
+
+
 def _default_rust_bin() -> Path:
     return Path(__file__).resolve().parents[2] / "target" / "release" / "seg_runner.exe"
+
+
+@lru_cache(maxsize=8)
+def _rust_sha256(path: Path, file_version: tuple[int, ...]) -> str:
+    from .production_runtime import sha256_file
+
+    return sha256_file(path)
+
+
+def stock_rust_revision(rust_bin: str | Path | None) -> str | None:
+    path = (Path(rust_bin) if rust_bin is not None else _default_rust_bin()).resolve()
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return _rust_sha256(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
 
 
 def _run_replay_pipeline(
@@ -402,12 +450,16 @@ def _run_replay_pipeline(
     base_level: str,
     rust_bin: str | Path | None,
     timeout_seconds: int,
+    cold_full_initialization: bool = False,
 ) -> list[dict[str, Any]]:
     """Child-only implementation of one complete historical prefix replay."""
     from chan_recursive_engine.production_api import (
         build_official_sidepath_snapshot,
+        prepare_official_same_level_bundle,
         prepare_validated_official_sidepath_bundle,
+        validate_l0_to_l4_sidepath_bundle,
     )
+    from chan_recursive_engine.pipeline.v26_tail_scope import use_cold_full_initialization
     from mt5_sync_support.runtime import run_rust_l0
     from .fractal_bsp import derive_fractal_bsp_events, fractal_signal_verified
 
@@ -423,23 +475,33 @@ def _run_replay_pipeline(
             str(binary),
             base_level=str(base_level).upper(),
             timeout_seconds=max(1, int(timeout_seconds)),
+            reconcile_stale_segments=cold_full_initialization,
         )
     segments = rust_payload.get("segments") or []
     if not isinstance(segments, list) or not segments:
         raise RuntimeError("historical_anchor_rust_l0_returned_no_segments")
-    raw_bundle = build_official_sidepath_snapshot(
-        segments, symbol=str(symbol), base_level=str(base_level).upper()
+    build_context = (
+        use_cold_full_initialization(enabled=True) if cold_full_initialization else nullcontext()
     )
-    prepared = prepare_validated_official_sidepath_bundle(raw_bundle)
-    validation = prepared.get("validation") or {}
-    if validation.get("passed") is not True:
-        errors = list(validation.get("errors") or [])
-        raise RuntimeError(
-            "historical_anchor_sidepath_contract_failed: "
-            + "; ".join(str(value) for value in errors[:3])
-        )
+    try:
+        with build_context:
+            raw_bundle = build_official_sidepath_snapshot(
+                segments, symbol=str(symbol), base_level=str(base_level).upper()
+            )
+    except RuntimeError as exc:
+        if cold_full_initialization and str(exc).startswith("single_chain_formal_source_internal_gap:"):
+            raise _PrefixAuditRejected(str(exc)) from exc
+        raise
+    if cold_full_initialization:
+        bundle = prepare_official_same_level_bundle(raw_bundle)
+        validation = validate_l0_to_l4_sidepath_bundle(bundle)
+        if validation.get("passed") is not True:
+            errors = "; ".join(str(value) for value in (validation.get("errors") or [])[:3])
+            raise _PrefixAuditRejected(f"historical_anchor_sidepath_contract_failed: {errors}")
+    else:
+        bundle = prepare_validated_official_sidepath_bundle(raw_bundle)["bundle"]
     payload = derive_fractal_bsp_events(
-        bundle=prepared["bundle"],
+        bundle=bundle,
         rust_payload=rust_payload,
         klines=prefix,
         symbol=str(symbol),
@@ -464,6 +526,7 @@ def _worker_main(input_path: Path, output_path: Path) -> int:
             base_level=str(payload["base_level"]),
             rust_bin=payload.get("rust_bin"),
             timeout_seconds=max(1, int(payload["timeout_seconds"])),
+            cold_full_initialization=payload.get("cold_full_initialization") is True,
         )
         result = {"ok": True, "events": events}
     except Exception as exc:
@@ -512,6 +575,7 @@ def _replay_first_events(
     base_level: str,
     rust_bin: str | Path | None,
     timeout_seconds: int,
+    cold_full_initialization: bool = False,
 ) -> list[dict[str, Any]]:
     """Run one full prefix in a killable private Python process tree."""
     timeout = max(1, int(timeout_seconds))
@@ -526,6 +590,7 @@ def _replay_first_events(
                     "base_level": str(base_level).upper(),
                     "rust_bin": str(rust_bin) if rust_bin is not None else None,
                     "timeout_seconds": timeout,
+                    "cold_full_initialization": cold_full_initialization,
                 },
                 ensure_ascii=False,
                 default=str,
@@ -571,6 +636,8 @@ def _replay_first_events(
             )
         result = json.loads(output_path.read_text(encoding="utf-8"))
         if result.get("ok") is not True:
+            if cold_full_initialization and result.get("error_type") == "_PrefixAuditRejected":
+                raise _PrefixAuditRejected(str(result.get("message")))
             raise RuntimeError(
                 "historical_anchor_worker_error: "
                 f"{result.get('error_type')}: {result.get('message')}"
@@ -628,6 +695,9 @@ def recover_first_class_history(
     rust_bin: str | Path | None = None,
     max_prefixes: int | None = None,
     budget_seconds: float | None = None,
+    cold_full_initialization: bool = False,
+    strategy_revision: str = "",
+    previous_observations: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Recover causally proven historical 1B/1S anchors for current 2B/2S.
 
@@ -647,9 +717,15 @@ def recover_first_class_history(
         symbol=symbol,
         base_level=base_level,
     )
+    if cold_full_initialization:
+        epoch_revision = canonical_revision({
+            "base": epoch_revision,
+            "stock_cold_snapshot": True,
+            "strategy_revision": strategy_revision,
+        })
     prior_replay = previous_replay if isinstance(previous_replay, Mapping) else {}
     same_epoch = bool(
-        prefix_verified
+        (prefix_verified or cold_full_initialization)
         and prior_replay.get("schema_version") == SCHEMA
         and prior_replay.get("epoch_revision") == epoch_revision
     )
@@ -734,6 +810,21 @@ def recover_first_class_history(
             continue
 
         counts = _eligible_prefix_counts(market_rows, candidate)
+        if cold_full_initialization:
+            plan_revision = _stock_prefix_plan(market_rows, counts, candidate, previous_observations or {})
+            next_count = prior.get("next_prefix_count")
+            valid_cursor = (
+                prior.get("status") == "complete" and next_count is None
+                and prior.get("next_prefix_cutoff") is None
+            ) or (
+                prior.get("status") in {"pending", "error"}
+                and type(next_count) is int and next_count in counts
+                and prior.get("next_prefix_cutoff") == _prefix_cutoff(market_rows, next_count)
+            )
+            if prior.get("prefix_plan_revision") != plan_revision or not valid_cursor:
+                if prior.get("status") in {"pending", "error", "complete"}:
+                    target_diag["cursor_reset"] = True
+                prior = {}
         if prior.get("status") == "complete":
             target = deepcopy(dict(prior))
             target["identity"] = deepcopy(candidate)
@@ -768,7 +859,12 @@ def recover_first_class_history(
             next_count = int(next_count) if next_count is not None else (counts[0] if counts else None)
         except (TypeError, ValueError, OverflowError):
             next_count = counts[0] if counts else None
-        position = next((i for i, count in enumerate(counts) if count >= next_count), len(counts)) if next_count is not None else len(counts)
+        position = len(counts)
+        if next_count is not None:
+            if cold_full_initialization:
+                position = counts.index(next_count)
+            else:
+                position = next((i for i, count in enumerate(counts) if count >= next_count), len(counts))
         target = {
             "identity": deepcopy(candidate),
             "status": "pending",
@@ -776,6 +872,13 @@ def recover_first_class_history(
             "attempted_prefixes": int(prior.get("attempted_prefixes") or 0),
             "error_retry_count": prior_error_retry_count,
         }
+        if cold_full_initialization:
+            target.update(
+                prefix_plan_revision=plan_revision,
+                no_match_prefixes=int(prior.get("no_match_prefixes") or 0),
+                audit_rejected_prefixes=int(prior.get("audit_rejected_prefixes") or 0),
+                last_prefix_rejection=deepcopy(prior.get("last_prefix_rejection")),
+            )
         if retained_errors:
             target["errors"] = deepcopy(retained_errors)
             target["prior_errors"] = deepcopy(retained_errors)
@@ -783,10 +886,13 @@ def recover_first_class_history(
         recovered = False
         retry_started = False
         while position < len(counts):
+            remaining_seconds = allowed_seconds - (time.monotonic() - started)
             if (
                 diagnostics["attempted_prefixes"] >= allowed_attempts
                 or target_diag["attempted_prefixes"] >= target_attempt_quota
-                or time.monotonic() - started >= allowed_seconds
+                or remaining_seconds <= 0
+                or (cold_full_initialization and remaining_seconds <= 1
+                    and diagnostics["attempted_prefixes"] > 0)
             ):
                 break
             count = counts[position]
@@ -797,16 +903,31 @@ def recover_first_class_history(
             if retrying_error and not retry_started:
                 target["error_retry_count"] = prior_error_retry_count + 1
                 retry_started = True
+            remaining = max(1, int(math.ceil(remaining_seconds)))
             try:
-                remaining = max(1, int(math.ceil(allowed_seconds - (time.monotonic() - started))))
                 events = _replay_first_events(
                     rows=prefix,
                     symbol=str(symbol),
                     base_level=str(base_level).upper(),
                     rust_bin=rust_bin,
                     timeout_seconds=remaining,
+                    cold_full_initialization=cold_full_initialization,
                 )
+            except _PrefixAuditRejected as exc:
+                target["audit_rejected_prefixes"] += 1
+                target["last_prefix_rejection"] = {
+                    "prefix_count": count, "prefix_cutoff": _prefix_cutoff(market_rows, count),
+                    "message": str(exc),
+                }
             except Exception as exc:  # operational evidence is retained for caller diagnostics
+                if (cold_full_initialization and isinstance(exc, TimeoutError)
+                        and diagnostics["attempted_prefixes"] > 1
+                        and remaining < math.ceil(allowed_seconds)):
+                    target_diag["deferred_reason"] = "insufficient_remaining_worker_budget"
+                    if retrying_error and count == next_count:
+                        target["error_retry_count"] = prior_error_retry_count
+                        retry_started = False
+                    break
                 error = {
                     "target_id": target_id,
                     "prefix_count": count,
@@ -822,28 +943,28 @@ def recover_first_class_history(
                 target["prior_errors"] = deepcopy(retained_errors)
                 target["last_error"] = deepcopy(error)
                 break
-            matching = [
-                event
-                for event in events
-                if _event_matches_candidate(event, candidate, prefix=prefix)
-            ]
-            if len(matching) == 1:
-                rebuilt = _recovered_record(
-                    matching[0], prefix=prefix, rows=market_rows, candidate=candidate
-                )
-                if rebuilt is not None:
-                    event_id, record = rebuilt
-                    history[event_id] = record
-                    target.update(
-                        status="recovered",
-                        next_prefix_count=None,
-                        recovered_event_id=event_id,
-                        recovered_prefix_count=count,
+            else:
+                matching = [event for event in events
+                            if _event_matches_candidate(event, candidate, prefix=prefix)]
+                if len(matching) == 1:
+                    rebuilt = _recovered_record(
+                        matching[0], prefix=prefix, rows=market_rows, candidate=candidate
                     )
-                    target_diag["status"] = "recovered"
-                    diagnostics["recovered"] += 1
-                    recovered = True
-                    break
+                    if rebuilt is not None:
+                        event_id, record = rebuilt
+                        history[event_id] = record
+                        target.update(
+                            status="recovered",
+                            next_prefix_count=None,
+                            recovered_event_id=event_id,
+                            recovered_prefix_count=count,
+                        )
+                        target_diag["status"] = "recovered"
+                        diagnostics["recovered"] += 1
+                        recovered = True
+                        break
+                if cold_full_initialization:
+                    target["no_match_prefixes"] += 1
             position += 1
             target["next_prefix_count"] = counts[position] if position < len(counts) else None
         if retrying_error and not retry_started:
@@ -862,9 +983,18 @@ def recover_first_class_history(
                 target_diag["status"] = "pending"
         elif target["status"] == "error":
             target_diag["status"] = "error"
+        if cold_full_initialization:
+            target["next_prefix_cutoff"] = _prefix_cutoff(market_rows, target["next_prefix_count"])
         replay["targets"][target_id] = target
         diagnostics["targets"].append(target_diag)
 
+    if cold_full_initialization:
+        for target_diag in diagnostics["targets"]:
+            target = replay["targets"][target_diag["target_id"]]
+            for key in ("next_prefix_cutoff", "no_match_prefixes", "audit_rejected_prefixes",
+                        "last_prefix_rejection"):
+                if key in target:
+                    target_diag[key] = target[key]
     statuses = {str(row.get("status")) for row in replay["targets"].values()}
     if "error" in statuses:
         diagnostics["status"] = "error"

@@ -1,4 +1,4 @@
-"""Immutable revision evidence for the local A-share V51 daily run."""
+"""Immutable revision evidence for the current local A-share daily run."""
 from __future__ import annotations
 
 import hashlib
@@ -10,6 +10,7 @@ from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from chan_bsp.events import BSP_RULES_REVISION
+from chan_recursive_engine._release import EXPECTED_RULE_VERSION, RELEASE_LABEL
 from chan_recursive_engine.pipeline import l0_whole_priority
 from chan_recursive_engine.pipeline.same_level_delivery import (
     sidepath_algorithm_revision,
@@ -20,9 +21,6 @@ from . import l0_signals
 
 
 SCHEMA_VERSION = "a_share_v40_run_revision_v1"
-EXPECTED_RULE_VERSION = (
-    "ver9_legal_whole_priority_v51_cold_recursive_legal_refinement"
-)
 EXPECTED_RULESET = "ver9"
 EXPECTED_ENDPOINT_POLICY = "legacy_compatible"
 EXPECTED_INCREMENTAL_SCOPE = "off"
@@ -31,7 +29,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 class RunRevisionMismatch(RuntimeError):
-    """The run did not remain on the captured V51 code/config revision."""
+    """The run did not remain on the captured code/config revision."""
 
 
 def _sha256_file(path: Path) -> str:
@@ -113,7 +111,7 @@ def _identity_revision(evidence: Mapping[str, Any]) -> str:
 
 
 def capture_run_revision(*, config_path: str | Path) -> dict[str, Any]:
-    """Capture the exact V41 rule, signal adapter, entry code, and config."""
+    """Capture the current rule, signal adapter, entry code, and config."""
     config = Path(config_path).resolve()
     if not config.is_file():
         raise FileNotFoundError(f"run revision config missing: {config}")
@@ -171,10 +169,10 @@ def load_run_revision_evidence(path: str | Path) -> dict[str, Any]:
     evidence_path = Path(path).resolve()
     payload = json.loads(evidence_path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict) or payload.get("schema_version") != SCHEMA_VERSION:
-        raise RunRevisionMismatch("invalid V40 run revision evidence schema")
+        raise RunRevisionMismatch(f"invalid {RELEASE_LABEL} run revision evidence schema")
     expected_id = _identity_revision(payload)
     if str(payload.get("run_revision_id") or "") != expected_id:
-        raise RunRevisionMismatch("V40 run revision evidence digest mismatch")
+        raise RunRevisionMismatch(f"{RELEASE_LABEL} run revision evidence digest mismatch")
     return dict(payload)
 
 
@@ -191,7 +189,7 @@ def validate_current_run_revision(
             if _identity_payload(expected).get(key) != _identity_payload(current).get(key)
         ]
         raise RunRevisionMismatch(
-            "V40 run revision changed during scan: " + ",".join(changed or ["unknown"])
+            f"{RELEASE_LABEL} run revision changed during scan: " + ",".join(changed or ["unknown"])
         )
     return current
 

@@ -1,0 +1,29 @@
+{
+  "schema_version": "multisymbol_saved_evidence_tools_v1",
+  "purpose": "Saved-output invariants and exact PERF7/PERF8 outcome comparison; no engine or trading actions",
+  "production_modified": false,
+  "comparison_policy_changed": false,
+  "files": {
+    "compare_full_outputs.py": "515e1788fc7a09780f953fe9a892af9cd87cad50b9d9e30cc185f0dc70c42e0d",
+    "comparison_policy.json": "b22595831054b597511836ad6271bc584cc0c4556650d067c11db32ffefb1636",
+    "verify_full_output.py": "ecd45d16de688297b65cd32dc4bdff12ae2437629c1efc6b8b7721472430275b",
+    "compare_failed_outputs_diagnostic.py": "e842cb1194035992fc4521ae4ba0ff0ab5ee411875d257c3dc48c73b63ef392c",
+    "compare_completed_outputs_diagnostic.py": "ecfa1ed0488cdb0c63d295bf4ca815b70ff4f32e65e329ab9486186ffb369fa2",
+    "test_diagnostic_receipts.py": "e624b39847a09c3b37ffdcc4a2a7ad74df43d246f1a583a0f70d0a92fa3a01b1"
+  },
+  "source_references": [
+    "review/de40_perf8_20261120/acceptance/compare_full_outputs.py",
+    "review/de40_perf8_20261120/acceptance/comparison_policy.json",
+    "review/de40_full_20261119/acceptance/de40_v66_perf3_20261119/verify_full_output.py"
+  ],
+  "verifier_scope": "Saved-output invariant checks and recorded audit/contract binding, not a fresh structural-rule audit or first-knowable OHLC replay",
+  "comparison_scope": "All saved outcome fields, types, ordered arrays; same previously reviewed 1309 narrow runtime and source-fingerprint exclusions, all business fields retained",
+  "generic_adaptations": [
+    "Actual input row count and explicit confirmation flags replace DE40 constants",
+    "All leading and trailing unconfirmed roots remain nonformal, exact-once and preserved",
+    "Unblocked recursive exhaustion allowed only with empty previous formal projection; no fabricated nonempty L4",
+    "Independently bind each run to actual market JSON and separately frozen production-source manifests",
+    "Index reuse checks all current completion receipt hashes; saved passing contract binds full saved bundle"
+  ],
+  "separate_failure_diagnostic": "Failure-only entry keeps both original failures. Completed-run diagnostic additionally permits passing counterparts, retains both original statuses, and always outputs passed=false / acceptance_passed=false. Independent input/source binding results are reported separately as true only after actual verification."
+}

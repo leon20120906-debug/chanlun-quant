@@ -16,6 +16,7 @@ import json
 import math
 import sys
 from collections import defaultdict
+import os
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -88,10 +89,7 @@ DEFAULT_OUTPUT = (
     / "l0_l1_review_current_rules"
     / "xauusd_l0_three_walk_role_gate_asof5020_20260901.json"
 )
-DEFAULT_ROOT_L0 = Path(
-    "C:\\Users\\lenovo\\AppData\\Roaming\\MetaQuotes\\Terminal\\"
-    "9D63A70C6FC86A19F92608348F3E6BB8\\MQL5\\Files\\XAUUSD_KL_TYPE_K_1M_L0.json"
-)
+DEFAULT_ROOT_L0 = Path(os.environ.get("MT5_FILES_DIR") or ROOT / "artifacts" / "mt5_sync_v24" / "XAUUSD_KL_TYPE_K_1M") / "XAUUSD_KL_TYPE_K_1M_L0.json"
 
 _ALLOWED_LEGACY_STRUCTURE_ISSUES = frozenset(
     {"center_dd_gg_overlap", "center_segment_count_gte_9"}

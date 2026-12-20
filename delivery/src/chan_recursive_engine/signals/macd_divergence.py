@@ -3,6 +3,7 @@ from __future__ import annotations
 from bisect import bisect_right
 import hashlib
 import json
+import math
 import re
 from typing import Any, Mapping, Sequence
 
@@ -78,13 +79,14 @@ def build_segment_macd_metrics_by_idx(
         time_keys = shared_time_index
     else:
         time_keys = [row["time_key"] for row in rows]
-    result: dict[int, dict[str, float]] = {}
+    result: dict[int, dict[str, Any]] = {}
     for pos, raw in enumerate(segments):
         segment = dict(raw)
         start = parse_time_key(segment.get("t1"))
         end = parse_time_key(segment.get("t2"))
         if start is None or end is None:
             continue
+        chronological = end > start
         if end < start:
             start, end = end, start
         left = bisect_right(time_keys, start)
@@ -94,20 +96,25 @@ def build_segment_macd_metrics_by_idx(
         if shared_time_index is not None:
             # Keep the shared row store intact; only scalar metric vectors are
             # materialised for this segment.
-            segment_rows = None
-            segment_indices = range(left, right)
-            macd_values = [float(rows[index].get("macd") or 0.0) for index in segment_indices]
-            dif_values = [float(rows[index].get("dif") or 0.0) for index in range(left, right)]
-            dea_values = [float(rows[index].get("dea") or 0.0) for index in range(left, right)]
-            bar_count = right - left
+            segment_rows = (rows[index] for index in range(left, right))
         else:
             segment_rows = rows[left:right]
-            if not segment_rows:
-                continue
-            macd_values = [float(row.get("macd") or 0.0) for row in segment_rows]
-            dif_values = [float(row.get("dif") or 0.0) for row in segment_rows]
-            dea_values = [float(row.get("dea") or 0.0) for row in segment_rows]
-            bar_count = len(segment_rows)
+        macd_values = []
+        dif_values = []
+        dea_values = []
+        line_values_complete = True
+        for row in segment_rows:
+            macd_values.append(float(row.get("macd") or 0.0))
+            dif_raw, dea_raw = row.get("dif"), row.get("dea")
+            dif, dea = float(dif_raw or 0.0), float(dea_raw or 0.0)
+            dif_values.append(dif)
+            dea_values.append(dea)
+            if line_values_complete and (
+                dif_raw in (None, "") or dea_raw in (None, "")
+                or isinstance(dif_raw, bool) or isinstance(dea_raw, bool)
+                or not math.isfinite(dif) or not math.isfinite(dea)
+            ):
+                line_values_complete = False
         positive_area = sum(max(value, 0.0) for value in macd_values)
         negative_area = sum(abs(min(value, 0.0)) for value in macd_values)
         positive_peaks = [value for value in macd_values if value > 0]
@@ -117,7 +124,7 @@ def build_segment_macd_metrics_by_idx(
             "positive_area": float(positive_area),
             "negative_area": float(negative_area),
             "direction_area": float(positive_area if direction == "up" else negative_area),
-            "bar_count": float(bar_count),
+            "bar_count": float(right - left),
             "macd_positive_peak": float(max(positive_peaks, default=0.0)),
             "macd_negative_peak_abs": float(max(negative_peaks, default=0.0)),
             "dif_high": float(max(dif_values)),
@@ -131,6 +138,11 @@ def build_segment_macd_metrics_by_idx(
                 int(value) for value in (segment.get("source_root_l0_segment_indices") or [])
             ],
             "macd_revision": macd_revision,
+            "macd_interval_source_complete": (
+                chronological and left > 0
+                and time_keys[left - 1] == start and time_keys[right - 1] == end
+            ),
+            "macd_interval_line_values_complete": line_values_complete,
         }
     return result
 

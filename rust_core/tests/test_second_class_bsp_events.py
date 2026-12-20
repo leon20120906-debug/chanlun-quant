@@ -12,7 +12,7 @@ for path in (SRC, TESTS):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from test_first_class_bsp_events import _bind_metrics, _downtrend_fixture, _run as _run_first, _segment
+from test_first_class_bsp_events import _bind_metrics, _center_metrics, _downtrend_fixture, _run as _run_first, _segment
 
 
 def _fixture(side="buy"):
@@ -27,6 +27,7 @@ def _fixture(side="buy"):
             zd, zg = center["zd"], center["zg"]
             center.update({"zd": 200 - zg, "zg": 200 - zd, "parent_direction": "up"})
         metrics = {"L2": {
+            **_center_metrics(4, 5, 6),
             3: {"positive_area": 10.0, "macd_positive_peak": 4.0, "dif_high": 5.0, "dea_high": 4.0, "bar_count": 30},
             7: {"positive_area": 4.0, "macd_positive_peak": 2.0, "dif_high": 2.0, "dea_high": 1.5, "bar_count": 24},
         }}

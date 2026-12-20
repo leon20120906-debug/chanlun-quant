@@ -108,6 +108,96 @@ where
         self.confirmed_len_cache.get()
     }
 
+    fn recorded_feature_indices_are_sure(
+        ctx: &AnalysisContext,
+        stroke_indices: &[usize],
+        last_evidence_stroke_idx: Option<usize>,
+    ) -> bool {
+        let Some(last_idx) = last_evidence_stroke_idx else {
+            return false;
+        };
+        !stroke_indices.is_empty()
+            && stroke_indices
+                .iter()
+                .chain(std::iter::once(&last_idx))
+                .all(|idx| {
+                    T::get_element_list(ctx)
+                        .get(*idx)
+                        .is_some_and(Element::is_sure)
+                })
+    }
+
+    /// Roll back the earliest internal normal segment whose original feature
+    /// evidence was complete except for then-unconfirmed strokes that are all
+    /// confirmed in the current full input. The caller must run the native
+    /// segment calculation after this rollback; this method never promotes a
+    /// segment by assigning `is_sure` directly.
+    pub(crate) fn rollback_stale_normal_confirmation_suffix(
+        &mut self,
+        ctx: &mut AnalysisContext,
+    ) -> Option<usize> {
+        let candidate = {
+            let segs = T::get_seg_list(ctx);
+            segs.iter().enumerate().find_map(|(seg_idx, seg)| {
+                if seg_idx == 0
+                    || seg_idx + 1 >= segs.len()
+                    || seg.reason != SegReason::Normal
+                    || seg.is_sure
+                    || !segs[seg_idx - 1].is_sure
+                    || seg.end_element_id.saturating_sub(seg.start_element_id) < 2
+                {
+                    return None;
+                }
+                let evidence = seg.feature_sequence_evidence.as_ref()?;
+                if evidence.can_be_end != Some(true)
+                    || evidence.all_strokes_sure
+                    || !evidence.third_stroke_sure
+                    || !evidence.actual_break_satisfied
+                    || evidence.third_stroke_idx.is_none()
+                    || evidence.elements.iter().any(Option::is_none)
+                    || !Self::recorded_feature_indices_are_sure(
+                        ctx,
+                        &evidence.stroke_indices,
+                        evidence.last_evidence_stroke_idx,
+                    )
+                {
+                    return None;
+                }
+                let reversal_evidence_is_complete = evidence.reversal_evidence.iter().all(|node| {
+                    node.can_be_end == Some(true)
+                        && node.all_strokes_sure
+                        && node.third_stroke_sure
+                        && node.actual_break_satisfied
+                        && node.third_stroke_idx.is_some()
+                        && node.elements.iter().all(Option::is_some)
+                        && Self::recorded_feature_indices_are_sure(
+                            ctx,
+                            &node.stroke_indices,
+                            node.last_evidence_stroke_idx,
+                        )
+                });
+                reversal_evidence_is_complete.then_some((seg_idx, seg.start_element_id))
+            })
+        };
+        let (seg_idx, start_element_id) = candidate?;
+
+        for element in T::get_element_list_mut(ctx)
+            .iter_mut()
+            .skip(start_element_id)
+        {
+            element.set_seg_idx(None);
+            element.set_parent_seg_idx(None);
+        }
+        let segs = T::get_seg_list_mut(ctx);
+        segs.truncate(seg_idx);
+        if let Some(last_retained) = segs.last_mut() {
+            last_retained.set_next_idx(None);
+        }
+        self.rebuild_seg_ids(ctx);
+        self.mark_confirmed_len_dirty();
+        Some(start_element_id)
+    }
+
     /// 初始化缠论线段列表
     /// Python: def do_init(self):
     ///         # 删除末尾不确定的线段

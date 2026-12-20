@@ -94,6 +94,8 @@ def build_live_nesting_observations(*, bundle, terminal_source, klines, l0_metri
         result.update(status='ok',reason='',native_source_revision='sha256:'+_digest(terminal_source),as_of_close_time=cutoff.strftime('%Y-%m-%d %H:%M:%S'))
         centers=[]
         for center in [*(bundle.get('centers_by_level') or {}).get('L1',[]), *(bundle.get('watch_centers_by_level') or {}).get('L1',[])]:
+            if center.get('watch_reason') == 'r4f_common_watch_only':
+                continue
             ids=[int(i) for i in (center.get('core_segment_indices') or center.get('segment_indices') or [])]
             if len(ids)<3 or any(i not in l1 or l1[i].get('is_sure') is not True for i in ids):continue
             members=[l1[i] for i in ids]
@@ -137,7 +139,7 @@ def build_live_nesting_observations(*, bundle, terminal_source, klines, l0_metri
             completed_returns=[r for r in l1.values() if _dir(r)==direction and r.get('is_sure') is True and _roots(r)
                    and min(_roots(r))>end_root and max(_roots(r))<max(_roots(c))]
             first_return=not completed_returns
-            if not (min(_low(r) for r in returned)>=zg if side=='buy' else max(_high(r) for r in returned)<=zd):continue
+            if not (min(_low(r) for r in returned)>zg if side=='buy' else max(_high(r) for r in returned)<zd):continue
             if not (float(c['p2'])<float(a['p2']) if side=='buy' else float(c['p2'])>float(a['p2'])):continue
             union=[i for r in returned for i in _roots(r)]
             if not union or union!=list(range(union[0],union[-1]+1)):continue
@@ -249,7 +251,7 @@ def observe_live_nesting_positioning(*, payload, clock, previous_state=None, kli
         if any((_low(r)<issued['pivot_price'] if issued['side']=='buy' else _high(r)>issued['pivot_price']) for r in new_rows):
             transition(record,'INVALIDATED','positioning_extreme_broken');continue
         if (issued['bsp_code'] in {'3B','3S'} and any(
-                (_low(r)<issued['center']['zg'] if issued['side']=='buy' else _high(r)>issued['center']['zd']) for r in new_rows)):
+                (_low(r)<=issued['center']['zg'] if issued['side']=='buy' else _high(r)>=issued['center']['zd']) for r in new_rows)):
             transition(record,'INVALIDATED','center_boundary_broken');continue
         if sum(_time(r.get('time') or r.get('time_key'))>_time(issued['pivot_time']) for r in klines)>48:
             transition(record,'EXPIRED','candidate_age_exceeded_48_closed_bars');continue

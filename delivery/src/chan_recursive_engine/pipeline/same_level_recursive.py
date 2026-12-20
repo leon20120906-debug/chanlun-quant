@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from typing import Any, Mapping, Sequence
 from time import perf_counter
@@ -29,10 +31,16 @@ from .formal_walk_confirmation import (
     physical_suffix_pending_chain,
     source_is_sure,
 )
+from .source_segment_contract import (
+    SOURCE_REJECTIONS as _V60_OBSERVATION_SOURCE_REJECTIONS,
+)
 
 
 MIN_RECURSIVE_LEVEL = 1
 MAX_RECURSIVE_LEVEL = 4
+MT5_L2_OUTPUT_SCOPE = "mt5_l2"
+MT5_L2_SEGMENT_LEVELS = ("L0", "L1", "L2")
+MT5_L2_CENTER_LEVELS = ("L1", "L2")
 ANALYSIS_CHAIN = "single_authoritative_chain_v1"
 # Guard expansion is a proof aid, not a historical replay loop.  If a few
 # complete confirmed predecessors cannot reproduce the persisted seam, the
@@ -48,6 +56,11 @@ _NON_STRUCTURAL_L0_AUDIT_DIAGNOSTICS = frozenset(
     }
 )
 _UNKNOWN_L0_SEGMENT_INDEX = "unknown_input_segment_index"
+_V60_OBSERVATION_EXPLICIT_FIELDS = "_v60_observation_explicit_source_fields"
+_OBSERVATION_INTERNAL_SOURCE_TOKEN = object()
+_OBSERVATION_INTERNAL_SOURCE_BINDING: ContextVar[str | None] = ContextVar(
+    "observation_internal_source_binding", default=None,
+)
 
 _RECURSIVE_RULES = {
     "analysis_chain": ANALYSIS_CHAIN,
@@ -57,6 +70,62 @@ _RECURSIVE_RULES = {
     "boundary_pending": "unconfirmed boundary fragments stop_projection_and_never_become_higher_level_segments",
     "no_reverse_mutation": "frozen_lower_level_units_never_change;caller_verified_cold_full_may_retry_already_legal_completed_block_refinements_before_commit",
 }
+
+
+def output_scope_max_level(output_scope: str | None) -> int:
+    """Return the projection target, one level above the last classifier."""
+    if output_scope is None:
+        return MAX_RECURSIVE_LEVEL
+    if output_scope == MT5_L2_OUTPUT_SCOPE:
+        return len(MT5_L2_SEGMENT_LEVELS)
+    raise ValueError(f"unknown sidepath output scope: {output_scope!r}")
+
+
+def _observation_source_binding(
+    source_segments: Sequence[Mapping[str, Any]],
+) -> str:
+    payload = [dict(row) for row in source_segments]
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def _reject_external_observation_marker(
+    source_segments: Sequence[Mapping[str, Any]],
+) -> None:
+    binding = _OBSERVATION_INTERNAL_SOURCE_BINDING.get()
+    if binding is not None:
+        if binding != _observation_source_binding(source_segments):
+            raise ValueError("observation_internal_source_binding_mismatch")
+        return
+    marked_positions = [
+        position
+        for position, row in enumerate(source_segments, start=1)
+        if isinstance(row, Mapping) and _V60_OBSERVATION_EXPLICIT_FIELDS in row
+    ]
+    if not marked_positions:
+        return
+    raise ValueError(
+        f"observation_source_private_field_forbidden:row={marked_positions[0]}"
+    )
+
+
+@contextmanager
+def _allow_internal_observation_source(
+    source_segments: Sequence[Mapping[str, Any]],
+    *,
+    authority: object,
+):
+    if authority is not _OBSERVATION_INTERNAL_SOURCE_TOKEN:
+        raise RuntimeError("observation_internal_source_authority_invalid")
+    token = _OBSERVATION_INTERNAL_SOURCE_BINDING.set(
+        _observation_source_binding(source_segments)
+    )
+    try:
+        yield
+    finally:
+        _OBSERVATION_INTERNAL_SOURCE_BINDING.reset(token)
 
 
 def _direction_token(direction: str) -> str:
@@ -98,6 +167,19 @@ def canonicalize_root_l0_segments(
         # missing=>True default into the canonical row.
         source_is_sure(source)
         row = dict(source)
+        existing_explicit_fields = source.get(_V60_OBSERVATION_EXPLICIT_FIELDS)
+        if existing_explicit_fields is None:
+            row[_V60_OBSERVATION_EXPLICIT_FIELDS] = sorted(
+                str(key) for key in source.keys()
+            )
+        elif isinstance(existing_explicit_fields, (list, tuple)) and all(
+            isinstance(key, str) for key in existing_explicit_fields
+        ):
+            row[_V60_OBSERVATION_EXPLICIT_FIELDS] = sorted(
+                set(existing_explicit_fields)
+            )
+        else:
+            raise ValueError("observation_source_explicit_field_contract_invalid")
         existing_roots = [
             int(value)
             for value in row.get("source_root_l0_segment_indices") or []
@@ -166,7 +248,7 @@ def _l1_bsp_tail_confirms_predecessor(
     v16_confirm_idx = walk.get(
         "l1_bsp_terminal_confirmation_by_next_confirmed_seg"
     )
-    from .l0_whole_priority import selected_l0_ruleset
+    from .l0_whole_priority import selected_endpoint_policy, selected_l0_ruleset
 
     pending_indices = [
         int(value) for value in (pending or {}).get("segment_indices") or []
@@ -380,6 +462,24 @@ def _project_confirmed_walks_to_next_level_with_snapshot(
             int(row.get("final_unit_id", 0)),
         )
     )
+    unresolved_prefix_units = [
+        row
+        for row in ordered_final_units
+        if str(row.get("unit_type") or "") == "unresolved_prefix"
+    ]
+    formal_extreme_compound_valid = False
+    if unresolved_prefix_units:
+        from .formal_extreme_pending import audit_formal_extreme_pending
+
+        compound_audit = audit_formal_extreme_pending(level_payload, input_segments)
+        formal_extreme_compound_valid = bool(
+            (level_payload.get("formal_extreme_pending") or {}).get("status")
+            == "applied"
+            and compound_audit.get("status") == "pass"
+            and int(compound_audit.get("fail_count") or 0) == 0
+        )
+        if not formal_extreme_compound_valid:
+            raise RuntimeError("formal_extreme_pending_projection_contract_invalid")
     if uniform_rules:
         pending_units = [row for row in ordered_final_units if row.get("unit_type") == "boundary_pending"]
         invalid_pending = len(pending_units) > 1 or any(
@@ -473,6 +573,12 @@ def _project_confirmed_walks_to_next_level_with_snapshot(
                     for row in level_payload.get("third_bsp_boundary_protections") or []
                     if isinstance(row, Mapping)
                 ],
+                "formal_extreme_pending": deepcopy(
+                    level_payload.get("formal_extreme_pending") or {}
+                ),
+                "formal_extreme_pending_audit": deepcopy(
+                    level_payload.get("formal_extreme_pending_audit") or {}
+                ),
             }
         )
         if projection_audit_sink is not None:
@@ -580,6 +686,10 @@ def _project_confirmed_walks_to_next_level_with_snapshot(
         and int(row.get("start_seg_idx", -1)) > min_input_idx
         and int(row.get("end_seg_idx", -1)) < max_input_idx
         and int(row.get("final_unit_id", -1)) not in suffix_blocked_predecessor_ids
+        and not (
+            str(row.get("unit_type") or "") == "unresolved_prefix"
+            and formal_extreme_compound_valid
+        )
     ]
     if middle_projection_hard_gap:
         # A confirmed L1 sequence cannot skip an unresolved interior L0
@@ -598,6 +708,20 @@ def _project_confirmed_walks_to_next_level_with_snapshot(
     ]
     walks.sort(key=lambda row: (int(row["start_seg_idx"]), int(row["end_seg_idx"]), int(row.get("final_unit_id", 0))))
 
+    from .local_window_rebuild import active_l0_window_rebuild, freeze_rebuild_data, reuse_projection
+
+    window_reuse = active_l0_window_rebuild() if str(input_level).upper() == "L0" else None
+    projection_mode = ""
+    if (
+        window_reuse is not None
+        and window_reuse.walks
+        and uniform_rules
+        and projection_audit.get("fail_count") == 0
+    ):
+        projection_mode = window_reuse.bind(
+            "projection", (input_level, output_level, input_segments)
+        )
+
     for walk in walks:
         source_indices = [int(value) for value in walk.get("segment_indices") or [] if int(value) in by_idx]
         if not source_indices:
@@ -611,6 +735,17 @@ def _project_confirmed_walks_to_next_level_with_snapshot(
             uniform_rules=uniform_rules,
             input_level=input_level,
         )
+        if projection_mode and not right_suffix_pending and right_pending_unit is None:
+            identity = (
+                int(walk["start_seg_idx"]), int(walk["end_seg_idx"]), int(walk["final_unit_id"])
+            )
+            if projection_mode == "reuse":
+                saved_row = reuse_projection(window_reuse, identity, walk, len(projected) + 1)
+                if saved_row is not None:
+                    projected.append(saved_row)
+                    continue
+        if window_reuse is not None:
+            window_reuse.count("projection", "built", len(source_indices))
         confirmation, lifecycle_fields = _projection_lifecycle_fields(
             walk,
             source_rows,
@@ -692,6 +827,10 @@ def _project_confirmed_walks_to_next_level_with_snapshot(
             projected_row["created_by_repair_event_id"] = repair_event_ids[0]
         if len(repair_types) == 1:
             projected_row["created_by_repair_type"] = repair_types[0]
+        if projection_mode == "capture" and not right_suffix_pending and right_pending_unit is None:
+            frozen_row = freeze_rebuild_data(projected_row)
+            if frozen_row is not None:
+                window_reuse.projections[identity] = (deepcopy(walk), local_idx, frozen_row)
         projected.append(projected_row)
     return projected, (
         None
@@ -728,6 +867,11 @@ def _refresh_l1_final_unit_views(
         dict(row)
         for row in units
         if str(row.get("unit_type") or "") == "boundary_pending"
+    ]
+    payload["final_unresolved_prefix_units"] = [
+        dict(row)
+        for row in units
+        if str(row.get("unit_type") or "") == "unresolved_prefix"
     ]
 
 
@@ -803,12 +947,47 @@ def _validate_recursive_level(
     residuals = [
         row
         for row in units
-        if str(row.get("unit_type") or "") not in {"walk", "boundary_pending"}
+        if str(row.get("unit_type") or "") not in {
+            "walk", "boundary_pending", "unresolved_prefix"
+        }
         and row not in historical_prefix_excluded
     ]
     pending_positions = [
         pos for pos, row in enumerate(units) if str(row.get("unit_type") or "") == "boundary_pending"
     ]
+    unresolved_prefix_positions = [
+        pos
+        for pos, row in enumerate(units)
+        if str(row.get("unit_type") or "") == "unresolved_prefix"
+    ]
+    compound_unresolved_tail_valid = bool(
+        len(unresolved_prefix_positions) <= 1
+        and (
+            not unresolved_prefix_positions
+            or (
+                len(pending_positions) == 1
+                and unresolved_prefix_positions[0] == len(units) - 2
+                and pending_positions[0] == len(units) - 1
+                and int(units[-2].get("end_seg_idx", -1)) + 1
+                == int(units[-1].get("start_seg_idx", -1))
+            )
+        )
+    )
+    if unresolved_prefix_positions:
+        from .formal_extreme_pending import audit_formal_extreme_pending
+
+        compound_audit = audit_formal_extreme_pending(
+            level_payload, input_segments
+        )
+        compound_unresolved_tail_valid = bool(
+            compound_unresolved_tail_valid
+            and (level_payload.get("formal_extreme_pending") or {}).get(
+                "status"
+            )
+            == "applied"
+            and compound_audit.get("status") == "pass"
+            and int(compound_audit.get("fail_count") or 0) == 0
+        )
     walk_positions = [pos for pos, row in enumerate(units) if str(row.get("unit_type") or "") == "walk"]
     first_walk_pos = min(walk_positions, default=len(units))
     last_walk_pos = max(walk_positions, default=-1)
@@ -867,6 +1046,10 @@ def _validate_recursive_level(
         and int(row.get("start_seg_idx", -1)) > min_input_idx
         and int(row.get("end_seg_idx", -1)) < max_input_idx
         and int(row.get("final_unit_id", -1)) not in suffix_blocked_predecessor_ids
+        and not (
+            str(row.get("unit_type") or "") == "unresolved_prefix"
+            and compound_unresolved_tail_valid
+        )
     ]
     hard_gap_ids = [int(row.get("final_unit_id", -1)) for row in hard_gap_rows]
     suffix_pending_starts = [
@@ -937,6 +1120,8 @@ def _validate_recursive_level(
     )
     return {
         "no_internal_residual": not residuals,
+        "compound_unresolved_tail_valid": compound_unresolved_tail_valid,
+        "unresolved_prefix_count": len(unresolved_prefix_positions),
         "boundary_pending_only_at_edges": (
             len(pending_positions) <= 1 and all(pos == len(units) - 1 for pos in pending_positions)
             if uniform_rules else not internal_pending_positions
@@ -1485,6 +1670,147 @@ def _quarantine_v9_exposed_suffix_singleton(
     return result
 
 
+from .search_runtime import checkpointed_classifier
+
+
+def _attach_v60_extreme_observation(
+    payload: Mapping[str, Any],
+    source: Sequence[Mapping[str, Any]],
+    *,
+    level_name: str,
+) -> dict[str, Any]:
+    """Attach a source-replayable view without changing the formal partition."""
+    from .l0_whole_priority import (
+        is_uniform_whole_priority,
+        selected_endpoint_policy,
+        selected_l0_ruleset,
+    )
+
+    result = dict(payload)
+    if (
+        str(level_name).upper() not in {"L0", "L1", "L2", "L3"}
+        or selected_l0_ruleset() != "ver9"
+        or selected_endpoint_policy() != "legacy_compatible"
+        or not is_uniform_whole_priority(result)
+    ):
+        return result
+
+    formal_split = result.get("formal_extreme_pending") or {}
+    if formal_split.get("status") == "applied":
+        result["provisional_extreme_observation"] = {
+            "policy": "superseded_by_authoritative_formal_extreme_pending",
+            "status": "superseded_by_formal_split",
+            "coordinate_lane": "watch",
+            "formal_completion": False,
+            "formal_projection": False,
+            "frozen": False,
+            "freeze_eligible": False,
+            "formal_partition_unchanged": False,
+            "native_parent_range": deepcopy(formal_split.get("parent_range")),
+            "unresolved_prefix_range": deepcopy(
+                formal_split.get("unresolved_prefix_range")
+            ),
+            "formal_pending_range": deepcopy(
+                formal_split.get("formal_pending_range")
+            ),
+            "trigger_seg_idx": formal_split.get("trigger_seg_idx"),
+        }
+        result["provisional_extreme_observation_audit"] = {
+            "fail_count": int(
+                (result.get("formal_extreme_pending_audit") or {}).get(
+                    "fail_count"
+                )
+                or 0
+            ),
+            "issues": list(
+                (result.get("formal_extreme_pending_audit") or {}).get(
+                    "issues"
+                )
+                or []
+            ),
+            "source_replayed": True,
+            "status": "delegated_to_formal_extreme_pending_audit",
+        }
+        return result
+
+    from .provisional_extreme_observation import (
+        POLICY,
+        audit_extreme_observation,
+        build_extreme_observation,
+    )
+
+    try:
+        required = {"p1", "p2", "low", "high", "t1", "t2", "direction", "is_sure"}
+        for row in source:
+            explicit = row.get(_V60_OBSERVATION_EXPLICIT_FIELDS)
+            if explicit is not None and not required.issubset({str(key) for key in explicit}):
+                raise ValueError("observation_source_missing_explicit_field")
+        observation = build_extreme_observation(result, source)
+    except ValueError as exc:
+        reason = str(exc)
+        if reason not in _V60_OBSERVATION_SOURCE_REJECTIONS:
+            raise
+        observation = {
+            "policy": POLICY,
+            "base_level": result.get("base_level") or str(level_name).upper(),
+            "level": str(level_name).upper(),
+            "coordinate_lane": "watch",
+            "coordinate_space": "current_level_global_segment_indices",
+            "source_scope": "complete_current_level_input",
+            "source_range": (
+                [int(source[0]["idx"]), int(source[-1]["idx"])] if source else None
+            ),
+            "source_revision": "sha256:" + hashlib.sha256(
+                json.dumps(
+                    [
+                        {
+                            key: row.get(key)
+                            for key in (
+                                "idx", "p1", "p2", "low", "high",
+                                "t1", "t2", "direction", "is_sure",
+                            )
+                        }
+                        for row in source
+                    ],
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    default=str,
+                ).encode("utf-8")
+            ).hexdigest(),
+            "status": "rejected_source_contract",
+            "reason": reason,
+            "revisable": True,
+            "formal_completion": False,
+            "formal_projection": False,
+            "frozen": False,
+            "freeze_eligible": False,
+            "formal_partition_unchanged": True,
+            "left_candidate": None,
+            "right_observation": None,
+            "latest_extreme": None,
+            "unconfirmed_suffix": None,
+            "observation_scope": "selected_formal_pending_only",
+            "trigger_seg_idx": None,
+            "rejections": [reason],
+        }
+        audit = {
+            "fail_count": 0,
+            "issues": [],
+            "source_replayed": False,
+            "status": "source_contract_rejected",
+            "reason": reason,
+        }
+    else:
+        audit = audit_extreme_observation(result, source, observation)
+        if int(audit.get("fail_count") or 0) != 0:
+            raise RuntimeError("v60_extreme_observation_audit_failed")
+        audit = dict(audit, status="replayed")
+    result["provisional_extreme_observation"] = observation
+    result["provisional_extreme_observation_audit"] = audit
+    return result
+
+
+@checkpointed_classifier
 def _classify_recursive_level(
     current_segments: Sequence[Mapping[str, Any]],
     *,
@@ -1496,12 +1822,46 @@ def _classify_recursive_level(
     next_level_name = f"L{int(str(level_name).lstrip('L') or 0) + 1}"
     level_started = perf_counter()
     classifier_started = perf_counter()
-    base_payload = classify_l0_same_level_walks(
-        current_segments,
-        symbol=symbol,
-        base_level=level_name,
-        fixed_classification_head=fixed_classification_head,
+    from .l1_window_dependencies import use_l1_role_lane
+    from .prepared_level_replay import active_prepared_level_replay, replay_identity
+    from .seeded_candidate_rebuild import use_seeded_level_pass
+    from .upper_source_replay import bind_upper_source_replay
+
+    bound_source = bind_upper_source_replay(
+        current_segments, symbol=symbol, level=level_name, fixed_head=fixed_classification_head,
     )
+    source_receipt = None
+    with use_l1_role_lane(level_name, "classifier"), use_seeded_level_pass(
+        level=level_name, symbol=symbol, fixed_head=fixed_classification_head,
+    ) as seeded_pass:
+        base_payload = None
+        replay = active_prepared_level_replay()
+        if replay is not None and level_name in replay.levels and not fixed_classification_head:
+            from .deferred_completion_selection import active_completion_selection_prefix
+
+            prefix = active_completion_selection_prefix(level_name)
+            if prefix is not None:
+                base_payload = replay.materialize(
+                    level_name, replay_identity(current_segments, symbol=symbol, level=level_name), prefix,
+                )
+        if base_payload is None and bound_source is not None:
+            base_payload = bound_source.load(current_segments)
+        if base_payload is None and seeded_pass is not None and seeded_pass.candidate:
+            from .l0_whole_priority import resume_l1_whole_priority, resume_upper_whole_priority
+
+            resume = resume_l1_whole_priority if level_name == "L1" else resume_upper_whole_priority
+            base_payload = resume(current_segments, symbol=symbol, base_level=level_name)
+            if base_payload is not None and bound_source is not None:
+                source_receipt = bound_source.freeze(base_payload)
+        if base_payload is None:
+            base_payload = classify_l0_same_level_walks(
+                current_segments,
+                symbol=symbol,
+                base_level=level_name,
+                fixed_classification_head=fixed_classification_head,
+            )
+            if bound_source is not None:
+                source_receipt = bound_source.freeze(base_payload)
     classifier_ms = (perf_counter() - classifier_started) * 1000.0
     repair_started = perf_counter()
     fallback = repair_final_same_level_walks(base_payload)
@@ -1528,6 +1888,11 @@ def _classify_recursive_level(
         payload["final_units"] = _quarantine_v9_exposed_suffix_singleton(
             payload["final_units"], current_segments,
         )
+    # V63 preserves the native forming tail as one authoritative unit.
+    # A local extreme plus a confirmed reverse atom is diagnostic geometry,
+    # not a new partition boundary. Existing completion and hard-structure
+    # decisions have already run in the classifier; the observation attached
+    # below remains separate from final_units and formal projection.
     payload["fallback_repair"] = {
         key: fallback[key]
         for key in (
@@ -1550,18 +1915,43 @@ def _classify_recursive_level(
     if projection_final_units is not None or payload.get("final_units") is not None:
         payload["final_units"] = projection_final_units
     _refresh_l1_final_unit_views(payload, input_level=level_name)
+    payload = _attach_v60_extreme_observation(
+        payload,
+        current_segments,
+        level_name=level_name,
+    )
     formal_next_segments = _formal_next_segments(next_segments)
     projection_ms = (perf_counter() - projection_started) * 1000.0
+    validation = _validate_recursive_level(
+        level_payload=payload, input_segments=current_segments, next_segments=formal_next_segments,
+    )
+    if validation.get("unresolved_prefix_count") and not validation.get(
+        "compound_unresolved_tail_valid"
+    ):
+        raise RuntimeError("formal_extreme_pending_recursive_contract_invalid")
+    if (source_receipt is not None or seeded_pass is not None) and (
+        fallback["before_audit"].get("fail_count") == 0
+        and fallback["after_audit"].get("fail_count") == 0
+        and validation["confirmed_plus_pending_exactly_covers_input"]
+        and validation["l1_projection_sequence_valid"]
+        and validation["projected_count_matches_final_walks"]
+    ):
+        if source_receipt is not None:
+            bound_source.commit(source_receipt)
+        if seeded_pass is not None and uniform_rules and not fallback["repairs"] and all(
+            validation[name] for name in (
+                "no_internal_residual", "pending_only_at_physical_right", "no_internal_pending_gap",
+                "no_even_confirmed_unit", "no_same_direction_adjacent_walk",
+                "projected_direction_matches_source_walk", "only_edge_nonprojectable_walks",
+            )
+        ):
+            seeded_pass.accept_native()
     return {
         "level": level_name,
         "next_level": next_level_name,
         "input_segment_count": int(len(current_segments)),
         "output_segment_count": int(len(formal_next_segments)),
-        "validation": _validate_recursive_level(
-            level_payload=payload,
-            input_segments=current_segments,
-            next_segments=formal_next_segments,
-        ),
+        "validation": validation,
         "payload": payload,
         "next_segments": next_segments,
         "formal_next_segments": formal_next_segments,
@@ -2086,18 +2476,52 @@ def classify_same_level_recursive(
     only boundary-pending residue, recursion stops honestly; it does not create
     a synthetic higher-level segment.
     """
+    _reject_external_observation_marker(l0_segments)
     target_level = int(max_level)
     if not MIN_RECURSIVE_LEVEL <= target_level <= MAX_RECURSIVE_LEVEL:
         raise ValueError(
             f"max_level must be between L{MIN_RECURSIVE_LEVEL} and L{MAX_RECURSIVE_LEVEL}; "
             "this project intentionally does not materialize L5 or above"
         )
+    # Validate local-selection evidence before canonicalization can supply
+    # compatibility defaults for a legacy caller's missing envelope fields.
+    # Such input remains valid for the native compatibility path, but cannot
+    # authorize V54's source-sensitive local search.
+    from .postfilter_recursive import _validate_physical_l0_input
+
+    local_input_error = ""
+    try:
+        _validate_physical_l0_input(l0_segments)
+    except ValueError as exc:
+        if not str(exc).startswith("postfilter_invalid_physical_l0_input:"):
+            raise
+        local_input_error = str(exc)
     canonical_l0 = canonicalize_root_l0_segments(l0_segments)
-    return _classify_same_level_recursive_pass(
+    from .._release import R4F_ENABLED
+    if R4F_ENABLED:
+        from .r4f.production import build_report
+        return build_report(canonical_l0, symbol=symbol, target_level=target_level)
+    from .scoped_candidate_runtime import use_scoped_candidate_runtime
+
+    with use_scoped_candidate_runtime(
         canonical_l0,
         symbol=symbol,
-        target_level=target_level,
-    )
+        max_level=target_level,
+        explicit_input=not local_input_error,
+    ) as rebuild_runtime:
+        result = _classify_same_level_recursive_pass(
+            canonical_l0,
+            symbol=symbol,
+            target_level=target_level,
+            local_input_error=local_input_error,
+        )
+    result["candidate_rebuild_runtime"] = rebuild_runtime
+    quality_selection = result.get("quality_selection")
+    if isinstance(quality_selection, dict):
+        quality_selection.setdefault("problem_driven_execution", {})[
+            "candidate_rebuild_runtime"
+        ] = rebuild_runtime
+    return result
 
 
 def _classify_same_level_recursive_pass(
@@ -2105,8 +2529,100 @@ def _classify_same_level_recursive_pass(
     *,
     symbol: str,
     target_level: int,
+    local_input_error: str = "",
 ) -> dict[str, Any]:
-    from .l0_whole_priority import is_uniform_whole_priority
+    from .l0_whole_priority import (
+        is_uniform_whole_priority,
+        selected_endpoint_policy,
+        selected_l0_ruleset,
+    )
+    from .joint_endpoint_selection import joint_cold_full_selection_allowed
+
+    verified_local_scope = bool(
+        selected_l0_ruleset() == "ver9"
+        and selected_endpoint_policy() == "legacy_compatible"
+        and joint_cold_full_selection_allowed(canonical_l0, "L0")
+    )
+    local_scope_input_error = str(local_input_error or "")
+    if verified_local_scope:
+        from .postfilter_recursive import (
+            _validate_physical_l0_input,
+            classify_postfilter_recursive,
+        )
+
+        if not local_scope_input_error:
+            try:
+                _validate_physical_l0_input(canonical_l0)
+            except ValueError as exc:
+                if not str(exc).startswith("postfilter_invalid_physical_l0_input:"):
+                    raise
+                local_scope_input_error = str(exc)
+        if not local_scope_input_error:
+            from .staged_dependencies import use_staged_dependencies
+            from .staged_finalization import run_staged_finalization
+
+            with use_staged_dependencies(symbol=symbol, emit=lambda event: None, max_level=target_level) as dependencies:
+                selected = run_staged_finalization(
+                    canonical_l0, symbol=symbol, through_level=target_level - 1,
+                    upper_evidence=dependencies,
+                )
+            quality_selection = dict(selected.get("quality_selection") or {})
+
+            levels = list(selected.get("levels") or [])
+            deferred_refinements = [
+                dict(report.get("direct_lower_completed_block_refinement") or {})
+                for report in selected.get("level_reports") or []
+                if (report.get("direct_lower_completed_block_refinement") or {}).get(
+                    "triggered"
+                )
+            ]
+            return {
+                "schema_version": "same_level_recursive_l0_to_l4_v2",
+                "symbol": str(symbol),
+                "requested_max_level": int(target_level),
+                "rules": dict(_RECURSIVE_RULES),
+                "levels": levels,
+                "deferred_completion_refinements": deferred_refinements,
+                "local_hard_failure_repairs": [
+                    {
+                        "level": str(report.get("level") or ""),
+                        "postfilter": dict(report.get("postfilter") or {}),
+                        "repair": dict(report.get("repair") or {}),
+                        "direct_lower_completed_block_refinement": dict(
+                            report.get("direct_lower_completed_block_refinement")
+                            or {}
+                        ),
+                    }
+                    for report in selected.get("level_reports") or []
+                ],
+                "joint_endpoint_selection": {
+                    "schema_version": "joint_endpoint_selection_v1",
+                    "status": "not_run",
+                    "reason": "replaced_by_v54_problem_driven_local_selection",
+                },
+                "local_endpoint_selection": quality_selection,
+                "quality_selection": quality_selection,
+                "staged_finalization": selected.get("staged_finalization"),
+                "endpoint_quality_diagnostic_before": selected.get(
+                    "diagnostic_before"
+                ),
+                "endpoint_quality_diagnostic_after": selected.get(
+                    "diagnostic_after"
+                ),
+                "endpoint_quality_problem_ledger": list(
+                    selected.get("problem_ledger") or []
+                ),
+                "formal_outputs": list(selected.get("formal_outputs") or []),
+                "blocked": bool(selected.get("blocked")),
+                "status": str(selected.get("status") or "blocked"),
+                "highest_materialized_level": (
+                    f"L{len(levels)}"
+                    if levels and levels[-1].get("output_segment_count")
+                    else str(levels[-1].get("level") or "L0")
+                    if levels
+                    else "L0"
+                ),
+            }
 
     current_level = 0
     current_segments = [dict(row) for row in canonical_l0]
@@ -2146,6 +2662,9 @@ def _classify_same_level_recursive_pass(
             deferred_refinements.append(evidence)
             if recovery is not None:
                 levels[-1] = recovery["child"]
+                frontiers[str(levels[-1]["level"])] = recovery[
+                    "child_frontier"
+                ]
                 entry = recovery["parent"]
                 frontiers[level_name] = recovery["parent_frontier"]
         levels.append(entry)
@@ -2162,6 +2681,29 @@ def _classify_same_level_recursive_pass(
         current_segments = next_segments
         current_level += 1
 
+    joint_endpoint_selection: dict[str, Any] = {
+        "schema_version": "joint_endpoint_selection_v1",
+        "status": "not_run",
+        "reason": "not_verified_unpartitioned_full_history_scope",
+    }
+    cold_short_levels = [
+        str(entry["level"])
+        for entry in levels
+        if ((entry["payload"].get("whole_priority_diagnostics") or {}).get(
+            "cold_short_pending_initialization"
+        ) or {}).get("activated") is True
+    ]
+    if cold_short_levels:
+        joint_endpoint_selection.update(
+            reason="v52_cold_short_pending_initialization_preserved",
+            cold_short_levels=cold_short_levels,
+        )
+    elif verified_local_scope and local_scope_input_error:
+        joint_endpoint_selection.update(
+            reason="v54_local_selection_input_not_explicit_preserved_native",
+            input_error=local_scope_input_error,
+        )
+
     return {
         "schema_version": "same_level_recursive_l0_to_l4_v2",
         "symbol": str(symbol),
@@ -2169,6 +2711,29 @@ def _classify_same_level_recursive_pass(
         "rules": dict(_RECURSIVE_RULES),
         "levels": levels,
         "deferred_completion_refinements": deferred_refinements,
+        "joint_endpoint_selection": joint_endpoint_selection,
+        "local_endpoint_selection": {
+            "schema_version": "problem_driven_local_endpoint_selection_v1",
+            "status": "not_run",
+            "reason": (
+                "input_not_explicit_preserved_native"
+                if local_scope_input_error
+                else "not_verified_unpartitioned_full_history_scope"
+            ),
+            "global_R2_invoked": False,
+            "global_R3_invoked": False,
+        },
+        "quality_selection": {
+            "schema_version": "problem_driven_local_endpoint_selection_v1",
+            "status": "not_run",
+            "reason": (
+                "input_not_explicit_preserved_native"
+                if local_scope_input_error
+                else "not_verified_unpartitioned_full_history_scope"
+            ),
+            "global_R2_invoked": False,
+            "global_R3_invoked": False,
+        },
         "highest_materialized_level": f"L{len(levels)}" if levels and levels[-1]["output_segment_count"] else levels[-1]["level"] if levels else "L0",
     }
 
@@ -2691,6 +3256,12 @@ def _state_level_from_entry(
         "residual": residual,
         "audit": dict((payload.get("fallback_repair") or {}).get("after_audit") or {}),
         "fallback_repair": dict(payload.get("fallback_repair") or {}),
+        "provisional_extreme_observation": deepcopy(
+            payload.get("provisional_extreme_observation")
+        ),
+        "provisional_extreme_observation_audit": deepcopy(
+            payload.get("provisional_extreme_observation_audit")
+        ),
         "next_segments": [dict(row) for row in entry.get("next_segments") or [] if isinstance(row, Mapping)],
         "formal_next_segments": formal_next_segments,
         "root_provenance": roots,
@@ -2755,6 +3326,10 @@ def _build_next_state(
                     if isinstance(row, dict):
                         row["root_range"] = [_ROOT_INDEX_BASE, len(rows)]
         levels[str(entry.get("level") or "")] = level_state
+    input_prefix_revisions = _state_input_prefix_revisions(
+        rows,
+        preserve_existing_root_provenance=preserve_root_provenance,
+    )
     core: dict[str, Any] = {
         "schema_version": _STATE_SCHEMA_VERSION,
         "analysis_chain": ANALYSIS_CHAIN,
@@ -2767,19 +3342,15 @@ def _build_next_state(
         "symbol": str(symbol),
         "base_level": str(base_level),
         "algorithm_revision": str(algorithm_revision),
-        "input_revision": canonical_input_revision(
-            rows,
-            preserve_existing_root_provenance=preserve_root_provenance,
-        ),
+        "input_revision": _revision(input_prefix_revisions),
         "input_segment_count": len(rows),
-        "input_prefix_revisions": _state_input_prefix_revisions(
-            rows,
-            preserve_existing_root_provenance=preserve_root_provenance,
-        ),
+        "input_prefix_revisions": input_prefix_revisions,
         "highest_materialized_level": report.get("highest_materialized_level"),
         "dependency": dict(dependency or {}),
         "levels": levels,
     }
+    if report.get("output_scope") is not None:
+        core["output_scope"] = report["output_scope"]
     return {**core, "revision": _revision(core)}
 
 
@@ -2790,6 +3361,7 @@ def validate_same_level_state(
     symbol: str = "",
     base_level: str = "",
     algorithm_revision: str = "",
+    output_scope: str | None = None,
 ) -> dict[str, Any]:
     """Validate compact state revisions and append-only input identity."""
     if not isinstance(state, Mapping):
@@ -2798,6 +3370,11 @@ def validate_same_level_state(
         return {"valid": False, "reason": "state_schema_mismatch"}
     if str(state.get("analysis_chain") or "") != ANALYSIS_CHAIN:
         return {"valid": False, "reason": "state_analysis_chain_mismatch"}
+    if state.get("output_scope") != output_scope or (
+        output_scope == MT5_L2_OUTPUT_SCOPE
+        and set(state.get("levels") or {}) - set(MT5_L2_SEGMENT_LEVELS)
+    ):
+        return {"valid": False, "reason": "state_output_scope_mismatch"}
     from .l0_whole_priority import RULE_VERSION, selected_l0_ruleset
     if (
         selected_l0_ruleset() == "ver9"
@@ -3186,6 +3763,14 @@ def _report_from_state(state: Mapping[str, Any]) -> dict[str, Any]:
             "final_units": [dict(row) for row in raw.get("final_units") or []],
             "fallback_repair": dict(raw.get("fallback_repair") or {}),
         }
+        if raw.get("provisional_extreme_observation") is not None:
+            payload["provisional_extreme_observation"] = deepcopy(
+                raw.get("provisional_extreme_observation")
+            )
+        if raw.get("provisional_extreme_observation_audit") is not None:
+            payload["provisional_extreme_observation_audit"] = deepcopy(
+                raw.get("provisional_extreme_observation_audit")
+            )
         if not raw.get("classifier_final_units"):
             payload.pop("classifier_final_units", None)
         if "formal_next_segments" not in raw:
@@ -3216,7 +3801,8 @@ def _report_from_state(state: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "schema_version": "same_level_recursive_l0_to_l4_v2",
         "symbol": str(state.get("symbol") or ""),
-        "requested_max_level": MAX_RECURSIVE_LEVEL,
+        "requested_max_level": output_scope_max_level(state.get("output_scope")),
+        **({"output_scope": state["output_scope"]} if "output_scope" in state else {}),
         "rules": dict(_RECURSIVE_RULES),
         "levels": levels,
         "highest_materialized_level": state.get("highest_materialized_level") or "L0",
@@ -3420,6 +4006,11 @@ def _stitch_level_entry(
     payload["final_units"] = units
     payload["fallback_repair"] = dict(tail_payload.get("fallback_repair") or {})
     payload = _refresh_stitched_fallback_audit(payload)
+    payload = _attach_v60_extreme_observation(
+        payload,
+        input_rows,
+        level_name=level_name,
+    )
     # ``next_segments`` deliberately retains unresolved terminal/watch rows so
     # the public incremental report is structurally equivalent to a cold
     # replay (and diagnostic consumers can still display the pending tail).
@@ -3884,7 +4475,8 @@ def _classify_incremental_report(
     current_input: list[dict[str, Any]] = canonicalize_root_l0_segments(rows)
     stitched_levels: list[dict[str, Any]] = []
     global_l0_payload: dict[str, Any] | None = None
-    for level_number in range(MAX_RECURSIVE_LEVEL):
+    target_level = int(previous_report["requested_max_level"])
+    for level_number in range(target_level):
         level_name = f"L{level_number}"
         level_root_start = int(
             (level_root_starts or {}).get(level_name, root_start)
@@ -4310,7 +4902,8 @@ def _classify_incremental_report(
     return {
         "schema_version": "same_level_recursive_l0_to_l4_v2",
         "symbol": str(previous_report.get("symbol") or symbol),
-        "requested_max_level": MAX_RECURSIVE_LEVEL,
+        "requested_max_level": target_level,
+        **({"output_scope": previous_report["output_scope"]} if "output_scope" in previous_report else {}),
         "levels": stitched_levels,
         "highest_materialized_level": (
             f"L{len(stitched_levels)}"
@@ -4441,14 +5034,24 @@ def classify_same_level_authoritative(
     algorithm_revision: str = "",
     force_full: bool = False,
     incremental_window_start: str | None = None,
+    output_scope: str | None = None,
 ) -> dict[str, Any]:
     """Classify one authoritative bundle with dynamic dependency-closed append updates."""
+    _reject_external_observation_marker(l0_segments)
     from .frozen_pending_incremental import (
         PENDING_ONLY_POLICY,
         classify_frozen_pending_only,
         pending_only_enabled,
     )
     from .v26_tail_scope import rule_change_rebaseline_enabled
+
+    target_level = output_scope_max_level(output_scope)
+
+    def classify_current_report(rows):
+        report = classify_same_level_recursive(rows, symbol=symbol, max_level=target_level)
+        if output_scope is not None:
+            report["output_scope"] = output_scope
+        return report
 
     if rule_change_rebaseline_enabled():
         # The caller has already verified the old formal/WATCH bundle and has
@@ -4473,6 +5076,7 @@ def classify_same_level_authoritative(
             base_level=base_level,
             algorithm_revision=str(algorithm_revision or "unversioned"),
             common_window_start=incremental_window_start,
+            output_scope=output_scope,
         )
     # V9 minimizes cuts over the complete root domain. The V8 tail-stitch
     # proof is not valid for that new objective: recompute the current prefix
@@ -4489,6 +5093,7 @@ def classify_same_level_authoritative(
         symbol=symbol,
         base_level=base_level,
         algorithm_revision=algorithm_revision,
+        output_scope=output_scope,
     )
     can_increment = bool(
         not force_full
@@ -4518,7 +5123,7 @@ def classify_same_level_authoritative(
             "next_state": dict(previous_state),
         }
     if not can_increment:
-        report = classify_same_level_recursive(rows, symbol=symbol, max_level=MAX_RECURSIVE_LEVEL)
+        report = classify_current_report(rows)
         reason = "forced_full" if force_full else str(state_validation.get("reason") or "initial_full")
         update_mode = "forced_full_recompute" if force_full else ("fallback_full" if previous_state else "full_recompute")
         diagnostics.update({"reason": reason, "state_validation": state_validation})
@@ -4534,6 +5139,9 @@ def classify_same_level_authoritative(
             algorithm_revision=algorithm_revision,
             dependency=dependency,
         )
+        from .._release import R4F_ENABLED
+        if R4F_ENABLED:
+            diagnostics.update(reason="r4f_chronological_full", append_stability_claimed=False)
         return {
             "report": _strip_internal_state_provenance(report),
             "update_mode": update_mode,
@@ -4545,7 +5153,7 @@ def classify_same_level_authoritative(
     dependency = _dependency_closure(previous_state, len(rows))
     if dependency is None or int(dependency.get("root_start") or 0) > len(rows):
         diagnostics.update({"reason": "dependency_closure_uncertain", "state_validation": state_validation})
-        report = classify_same_level_recursive(rows, symbol=symbol, max_level=MAX_RECURSIVE_LEVEL)
+        report = classify_current_report(rows)
         next_state = _build_next_state(
             report,
             rows,
@@ -4574,7 +5182,7 @@ def classify_same_level_authoritative(
     )
     if stitched is None:
         diagnostics.update({"reason": "incremental_seam_uncertain", "root_recompute_range": [root_start, len(rows)], "state_validation": state_validation})
-        report = classify_same_level_recursive(rows, symbol=symbol, max_level=MAX_RECURSIVE_LEVEL)
+        report = classify_current_report(rows)
         next_state = _build_next_state(
             report,
             rows,

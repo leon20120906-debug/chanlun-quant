@@ -17,6 +17,8 @@ from .workbench_report import render_stock_report
 def replay_workbench(symbols: Sequence[str], config: Mapping[str, Any], *, bars: int,
                      as_of: str | None = None) -> dict[str, Any]:
     """One warmup prefix plus N subsequent bars; never writes the live state."""
+    if config.get("analysis_enabled") is False:
+        raise RuntimeError("A股回放已停用")
     if bars < 1 or not symbols or isinstance(symbols, str):
         raise ValueError("replay_requires_symbols_and_positive_bar_count")
     cfg = _resolved_config(config)

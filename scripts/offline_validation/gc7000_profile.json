@@ -1,0 +1,42 @@
+{
+  "schema_version": "v66_offline_gc7000_profile_v1",
+  "profile_id": "PERF9_GC7000",
+  "source_revision": "sha256:74a6ac8ce72bb5a4c53e6b3a605ae2a681719ef5361ebae92ff1f9b779dfa713",
+  "scope": "after_imports_and_preflight_through_original_job_finally",
+  "expected_entry_thresholds": [
+    700,
+    10,
+    10
+  ],
+  "active_threshold0": 7000,
+  "preserve_threshold1_and_threshold2": true,
+  "gc_enabled": true,
+  "python_implementation": "CPython",
+  "python_version": "3.12.14",
+  "files": {
+    "runner": {
+      "name": "gc7000_run_symbol_full.py",
+      "sha256": "40f29197784d38a849e2a2d70fa4cce1c96b55af231340cbe382e6a0ebbb1814"
+    },
+    "helper": {
+      "name": "gc7000_runtime_profile.py",
+      "sha256": "5d2320e5793d7885c512938b2bad26b4bd57d26c2b4e872f2f97b82841f2ad45"
+    },
+    "original_runner": {
+      "name": "run_symbol_full.py",
+      "sha256": "5f1572d5a515e3fb3448f2b11e262f5d7bb2e5616a39cc42a2e9e854e8a056d6"
+    },
+    "observer": {
+      "name": "performance_observers.py",
+      "sha256": "0c5f6a739964c5dc5f931fc0882cea34ed5555792709945856180dd76dd384b3"
+    }
+  },
+  "measurement_basis": {
+    "probe_manifest": "performance_gc_config_probe/freeze_manifest.json",
+    "probe_manifest_sha256": "eabc2be113027772a549f872804455bfacf1f0fd66070aa6325cccc050413846",
+    "scope": "Bounded same-script P9 process measurement only; no full-symbol acceptance claimed"
+  },
+  "production_defaults_changed": false,
+  "full_input_acceptance_completed": false,
+  "activation_requires_explicit_offline_runner": true
+}

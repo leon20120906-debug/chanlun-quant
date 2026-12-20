@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import multiprocessing as mp
 import numbers
 import os
@@ -16,6 +17,7 @@ import re
 import shutil
 import subprocess
 import time
+import traceback
 import uuid
 import calendar
 from datetime import datetime, timedelta
@@ -24,10 +26,14 @@ from typing import Any, Mapping, Sequence
 
 BROKER_SCHEMA_VERSION = "mt5_broker_stage_v1"
 BROKER_RESPONSE_SCHEMA_VERSION = "mt5_broker_response_v1"
-DEFAULT_BROKER_START_TIMEOUT = 15.0
+DEFAULT_BROKER_START_TIMEOUT = 75.0
 DEFAULT_BROKER_REQUEST_TIMEOUT = 120.0
 TERMINAL_CALL_FAILED_TEXT = "terminal call failed"
 DEFAULT_BROKER_CLEANUP_TIMEOUT = 3.0
+MAX_MT5_INITIALIZE_TIMEOUT_MS = 60_000
+BROKER_IDENTITY_RESERVE_SECONDS = 1.0
+RUNTIME_RECONNECT_TIMEOUT_SECONDS = 12.0
+RUNTIME_RECONNECT_RETRY_DELAYS = (1.0, 2.0)
 
 
 class Mt5BrokerError(RuntimeError):
@@ -50,11 +56,35 @@ class Mt5BrokerStaleGeneration(Mt5BrokerError):
     """A response belongs to an older broker generation."""
 
 
+class Mt5BrokerConnectionUnavailable(Mt5BrokerError):
+    """The bound terminal is running but its authenticated link is unavailable."""
+
+
 def _safe_component(value: object) -> str:
     raw = str(value or "").strip()
     text = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw)
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
     return f"{text[:140] or 'unknown'}_{digest}"
+
+
+def _append_bootstrap_log(path: str | Path | None, payload: Mapping[str, Any]) -> None:
+    """Best-effort generation-scoped startup evidence; never changes broker state."""
+    if not path:
+        return
+    try:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        row = {
+            "schema_version": "mt5_broker_bootstrap_v1",
+            "recorded_at": datetime.now().isoformat(),
+            **dict(payload),
+        }
+        with target.open("a", encoding="utf-8", buffering=1) as stream:
+            stream.write(json.dumps(row, ensure_ascii=False, sort_keys=True, default=str) + "\n")
+    except Exception:
+        # Bootstrap diagnostics are intentionally non-authoritative.  A log
+        # filesystem failure must not become an MT5 connection failure.
+        pass
 
 
 def _parse_time(value: object) -> datetime | None:
@@ -157,7 +187,185 @@ def _remaining(deadline: float) -> float:
 
 def _is_terminal_call_failed(error: object) -> bool:
     text = str(error or "").lower()
-    return TERMINAL_CALL_FAILED_TEXT in text or "terminal call" in text
+    return (
+        TERMINAL_CALL_FAILED_TEXT in text
+        or "terminal call" in text
+        or _is_mt5_authorization_unavailable(error)
+    )
+
+
+def _mt5_error_parts(error: object) -> tuple[int | None, str]:
+    if isinstance(error, (tuple, list)) and error:
+        try:
+            code = int(error[0])
+        except (TypeError, ValueError):
+            code = None
+        return code, str(error[1] if len(error) > 1 else "")
+    return None, str(error or "")
+
+
+def _is_mt5_authorization_unavailable(error: object) -> bool:
+    """Recognise the observed transport/authentication outage without logging in."""
+    code, message = _mt5_error_parts(error)
+    return code == -6 and "authorization failed" in message.lower()
+
+
+def _terminal_info(mt5: Any) -> Any | None:
+    try:
+        return mt5.terminal_info()
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _bound_terminal_executable(mt5: Any, configured: str | Path) -> Path | None:
+    """Bind AUTO once to the terminal which already passed initialize/identity."""
+    if configured:
+        candidate = Path(configured)
+        return candidate.resolve() if candidate.is_file() else None
+    return _executable_from_info(_terminal_info(mt5))
+
+
+def _executable_from_info(info: Any) -> Path | None:
+    raw = str(getattr(info, "path", "") or "").strip() if info is not None else ""
+    if not raw:
+        return None
+    base = Path(raw)
+    candidates = (
+        (base,) if base.suffix.lower() == ".exe"
+        else (base / "terminal64.exe", base / "terminal.exe")
+    )
+    return next((path.resolve() for path in candidates if path.is_file()), None)
+
+
+def _terminal_connected(mt5: Any, bound_executable: Path | None) -> tuple[bool, object]:
+    info = _terminal_info(mt5)
+    error = mt5.last_error() if info is None else None
+    # A missing connected field is unknown, never a positive health proof.
+    if info is None or getattr(info, "connected", None) is not True:
+        return False, error if error is not None else (None, "terminal_info.connected is not true")
+    if bound_executable is not None:
+        current = _executable_from_info(info)
+        if current is None or os.path.normcase(str(current)) != os.path.normcase(str(bound_executable)):
+            return False, (None, "terminal executable identity changed")
+    return True, (1, "connected")
+
+
+def _account_identity(mt5: Any) -> tuple[int, str] | None:
+    """Keep login/server in memory only, so reconnect cannot switch accounts."""
+    try:
+        info = mt5.account_info()
+        login = int(getattr(info, "login"))
+        server = str(getattr(info, "server") or "")
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+    return (login, server) if login > 0 and server else None
+
+
+def _is_bound_terminal_running(executable: Path) -> bool:
+    """Match one running Windows process by its complete executable path."""
+    if os.name != "nt" or not executable.is_file():
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = (
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    )
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+    invalid = ctypes.c_void_p(-1).value
+    if snapshot == invalid:
+        return False
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    entry = PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(entry)
+    expected = os.path.normcase(str(executable.resolve()))
+    found = False
+    try:
+        more = bool(kernel32.Process32FirstW(snapshot, ctypes.byref(entry)))
+        while more:
+            if entry.szExeFile.lower() == executable.name.lower():
+                handle = kernel32.OpenProcess(0x1000, False, entry.th32ProcessID)
+                if handle:
+                    try:
+                        size = wintypes.DWORD(32768)
+                        buffer = ctypes.create_unicode_buffer(size.value)
+                        if kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+                            if os.path.normcase(str(Path(buffer.value).resolve())) == expected:
+                                found = True
+                                break
+                    finally:
+                        kernel32.CloseHandle(handle)
+            more = bool(kernel32.Process32NextW(snapshot, ctypes.byref(entry)))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return found
+
+
+def _initialize_bound_mt5(
+    mt5: Any,
+    executable: Path,
+    *,
+    deadline: float,
+    account_identity: tuple[int, str],
+    delays: Sequence[float] = RUNTIME_RECONNECT_RETRY_DELAYS,
+) -> int:
+    """Reconnect only to one already-bound, still-running terminal."""
+    attempt = 0
+    while True:
+        attempt += 1
+        if not _is_bound_terminal_running(executable):
+            raise Mt5BrokerConnectionUnavailable(
+                f"bound MT5 terminal is not running: {executable}"
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= BROKER_IDENTITY_RESERVE_SECONDS:
+            raise Mt5BrokerConnectionUnavailable("bound MT5 reconnect deadline expired")
+        timeout_ms = min(
+            MAX_MT5_INITIALIZE_TIMEOUT_MS,
+            max(1, int((remaining - BROKER_IDENTITY_RESERVE_SECONDS) * 1000)),
+        )
+        if mt5.initialize(str(executable), timeout=timeout_ms):
+            connected, error = _terminal_connected(mt5, executable)
+            current_account = _account_identity(mt5)
+            if connected and current_account == account_identity:
+                return attempt
+            if connected:
+                error = (None, "terminal account/server identity changed")
+        else:
+            error = mt5.last_error()
+        try:
+            mt5.shutdown()
+        except Exception:
+            pass
+        if not _is_mt5_authorization_unavailable(error) or attempt > len(delays):
+            raise Mt5BrokerConnectionUnavailable(f"bound MT5 reconnect failed: {error}")
+        delay = float(delays[attempt - 1])
+        if time.monotonic() + delay >= deadline:
+            raise Mt5BrokerConnectionUnavailable(
+                f"bound MT5 reconnect failed before deadline: {error}"
+            )
+        time.sleep(delay)
 
 
 def _raw_value(raw: object, key: str, default: object = None) -> object:
@@ -184,7 +392,12 @@ def _fetch_request_rows(mt5: Any, request: Mapping[str, Any]) -> tuple[list[dict
         raise Mt5BrokerError("invalid broker request range")
     tf = _timeframe(mt5, base_level)
     if not mt5.symbol_select(symbol, True):
-        raise Mt5BrokerError(f"MT5 symbol_select failed for {symbol}: {mt5.last_error()}")
+        error = mt5.last_error()
+        if _is_terminal_call_failed(error):
+            raise Mt5BrokerTerminalCallFailed(
+                f"mt5_link_disconnected: MT5 symbol_select failed for {symbol}: {error}"
+            )
+        raise Mt5BrokerError(f"MT5 symbol_select failed for {symbol}: {error}")
 
     all_raw: list[object] = []
     cursor = start_dt
@@ -258,6 +471,7 @@ def _fetch_request_rows(mt5: Any, request: Mapping[str, Any]) -> tuple[list[dict
             status_cb(
                 {
                     "event": "chunk_done",
+                    "more_chunks": chunk_end < end_dt,
                     "request_id": str(request.get("request_id") or ""),
                     "cycle_id": str(request.get("cycle_id") or ""),
                     "symbol": symbol,
@@ -502,22 +716,207 @@ def _broker_process_entry(
     broker_conn: Any,
     stage_root: str,
     mt5_files_dir: str,
+    mt5_terminal_executable: str,
     generation: int,
+    startup_deadline_monotonic: float | None = None,
+    startup_started_monotonic: float | None = None,
+    bootstrap_log_path: str | None = None,
+    minute_feed_root: str = "",
+    minute_feed_symbols: Sequence[str] = (),
+    minute_feed_session_id: str = "",
 ) -> None:
     """Single-session broker on one generation-scoped duplex pipe."""
+    from mt5_sync_support.link_health import LinkHealth
+
     mt5 = None
+    health = LinkHealth(minute_feed_root, minute_feed_session_id)
+    health_state = "starting"
+    health.update(health_state)
+    bound_terminal: Path | None = None
+    bound_account: tuple[int, str] | None = None
     current_generation = int(generation)
+    started = float(startup_started_monotonic or time.monotonic())
+    deadline = float(
+        startup_deadline_monotonic
+        if startup_deadline_monotonic is not None
+        else started + DEFAULT_BROKER_START_TIMEOUT
+    )
+    log_path = str(
+        bootstrap_log_path
+        or (
+            Path(stage_root)
+            / "_bootstrap"
+            / f"standalone-{os.getpid()}-g{current_generation}.jsonl"
+        )
+    )
+    current_phase = "process_spawn"
+
+    def bootstrap_record(event: str, **fields: Any) -> None:
+        _append_bootstrap_log(log_path, {
+            "event": str(event),
+            "generation": current_generation,
+            "pid": os.getpid(),
+            "phase": current_phase,
+            "elapsed_seconds": round(max(0.0, time.monotonic() - started), 6),
+            **fields,
+        })
+
+    def bootstrap_phase(phase: str) -> None:
+        nonlocal current_phase
+        current_phase = str(phase)
+        payload = {
+            "kind": "bootstrap_phase",
+            "generation": current_generation,
+            "pid": os.getpid(),
+            "phase": current_phase,
+            "elapsed_seconds": round(max(0.0, time.monotonic() - started), 6),
+        }
+        bootstrap_record("phase")
+        _pipe_send(broker_conn, payload)
+
+    def health_update(status: str) -> None:
+        nonlocal health_state
+        health_state = str(status)
+        health.update(health_state)
+
     try:
+        bootstrap_record("process_entry")
+        bootstrap_phase("import_mt5")
         mt5 = _load_mt5()
-        if not mt5.initialize():
-            raise Mt5BrokerError(f"MT5 initialize failed: {mt5.last_error()}")
+        bootstrap_phase("initialize")
+        initialize_budget = (
+            deadline - time.monotonic() - BROKER_IDENTITY_RESERVE_SECONDS
+        )
+        if initialize_budget <= 0:
+            raise Mt5BrokerTimeout(
+                "broker startup deadline expired before MT5 initialize"
+            )
+        initialize_timeout_ms = min(
+            MAX_MT5_INITIALIZE_TIMEOUT_MS,
+            max(1, int(initialize_budget * 1000)),
+        )
+        bootstrap_record(
+            "initialize_call",
+            initialize_timeout_ms=initialize_timeout_ms,
+            terminal_mode="explicit" if mt5_terminal_executable else "auto",
+        )
+        initialized = (
+            mt5.initialize(
+                mt5_terminal_executable,
+                timeout=initialize_timeout_ms,
+            )
+            if mt5_terminal_executable
+            else mt5.initialize(timeout=initialize_timeout_ms)
+        )
+        if not initialized:
+            initialize_error = mt5.last_error()
+            if _is_mt5_authorization_unavailable(initialize_error):
+                health_update("disconnected")
+            raise Mt5BrokerError(f"MT5 initialize failed: {initialize_error}")
+        bootstrap_phase("terminal_identity")
         if mt5_files_dir:
             _validate_terminal_files_dir(mt5, mt5_files_dir)
+        bound_terminal = _bound_terminal_executable(mt5, mt5_terminal_executable)
+        if minute_feed_root and minute_feed_symbols:
+            if bound_terminal is None:
+                raise Mt5BrokerConnectionUnavailable(
+                    "mt5_link_disconnected: verified terminal executable is unavailable"
+                )
+            connected, connection_error = _terminal_connected(mt5, bound_terminal)
+            if not connected:
+                raise Mt5BrokerConnectionUnavailable(
+                    f"mt5_link_disconnected: initial terminal link unavailable: {connection_error}"
+                )
+            bound_account = _account_identity(mt5)
+            if bound_account is None:
+                raise Mt5BrokerConnectionUnavailable(
+                    "mt5_link_disconnected: terminal account/server identity is unavailable"
+                )
+            health_update("connected")
+        if time.monotonic() >= deadline:
+            raise Mt5BrokerTimeout(
+                "broker startup deadline expired during terminal identity validation"
+            )
+        current_phase = "ready"
+        bootstrap_record("ready")
         if not _pipe_send(broker_conn, {"kind": "ready", "generation": current_generation}):
             return
         root = Path(stage_root)
+        minute_feed = None
+        if minute_feed_root and minute_feed_symbols:
+            from mt5_sync_support.minute_feed import MinuteFeedPublisher
+
+            minute_feed = MinuteFeedPublisher(
+                minute_feed_root, minute_feed_symbols,
+                generation=current_generation,
+                session_id=minute_feed_session_id,
+            )
+
+        def ensure_minute_connection(*, during_fetch: bool = False) -> None:
+            if minute_feed is None:
+                return
+            connected, error = _terminal_connected(mt5, bound_terminal)
+            current_account = _account_identity(mt5) if connected else None
+            if connected and current_account == bound_account:
+                health_update("connected")
+                return
+            if connected:
+                error = (None, "terminal account/server identity changed")
+            health_update("disconnected")
+            bootstrap_record("mt5_link_disconnected", error=str(error))
+            if during_fetch:
+                # Never splice chunks from different sessions. The supervisor
+                # can retry the whole request on a new verified generation.
+                raise Mt5BrokerTerminalCallFailed("mt5_link_disconnected: fetch session lost")
+            if bound_terminal is None:
+                health_update("unavailable")
+                raise Mt5BrokerConnectionUnavailable(
+                    "mt5_link_disconnected: no verified terminal executable for reconnect"
+                )
+            health_update("reconnecting")
+            try:
+                mt5.shutdown()
+            except Exception:
+                pass
+            try:
+                attempts = _initialize_bound_mt5(
+                    mt5,
+                    bound_terminal,
+                    deadline=time.monotonic() + RUNTIME_RECONNECT_TIMEOUT_SECONDS,
+                    account_identity=bound_account,
+                )
+                if mt5_files_dir:
+                    _validate_terminal_files_dir(mt5, mt5_files_dir)
+            except BaseException as exc:
+                health_update("unavailable")
+                raise Mt5BrokerConnectionUnavailable(
+                    f"mt5_link_disconnected: reconnect failed: {type(exc).__name__}: {exc}"
+                ) from exc
+            bootstrap_record(
+                "mt5_link_reconnected",
+                attempts=attempts,
+                terminal_executable=str(bound_terminal),
+            )
+            health_update("connected")
+
+        def poll_minute_feed(*, during_fetch: bool = False) -> None:
+            if minute_feed is None or not minute_feed.due():
+                return
+            try:
+                ensure_minute_connection(during_fetch=during_fetch)
+                minute_feed.poll(mt5, yield_to_request=broker_conn.poll)
+                ensure_minute_connection(during_fetch=during_fetch)
+            except Exception as exc:
+                bootstrap_record(
+                    "minute_feed_error", error_type=type(exc).__name__, error=str(exc)
+                )
+                if isinstance(exc, (Mt5BrokerConnectionUnavailable, Mt5BrokerTerminalCallFailed)):
+                    raise
         while True:
             try:
+                if minute_feed is not None and not broker_conn.poll(0.25):
+                    poll_minute_feed()
+                    continue
                 request = broker_conn.recv()
             except (EOFError, OSError, ConnectionError, ValueError):
                 break
@@ -525,6 +924,11 @@ def _broker_process_entry(
                 continue
             if str(request.get("op") or "") == "shutdown":
                 break
+            if minute_feed is not None and request.get("op") == "minute_ping":
+                poll_minute_feed()
+                if not _pipe_send(broker_conn, {"kind": "minute_pong", "generation": current_generation}):
+                    break
+                continue
             if str(request.get("op") or "") != "fetch":
                 continue
             request = dict(request)
@@ -532,6 +936,10 @@ def _broker_process_entry(
             if not _pipe_send(broker_conn, {"kind": "broker_event", "event": "request_start", **identity}):
                 break
             def _status(event: Mapping[str, Any]) -> None:
+                if event.get("event") == "terminal_call_failed":
+                    health_update("disconnected")
+                else:
+                    ensure_minute_connection(during_fetch=True)
                 payload = {"kind": "broker_event", **identity, **dict(event)}
                 payload.update({
                     "generation": current_generation,
@@ -543,6 +951,10 @@ def _broker_process_entry(
                     "attempt": int(request.get("attempt") or 0),
                 })
                 _pipe_send(broker_conn, payload)
+                # A short quote probe must not pay for six minute-history loads
+                # inside its chunk deadline. Poll between longer fetch chunks.
+                if event.get("event") == "chunk_done" and event.get("more_chunks"):
+                    poll_minute_feed(during_fetch=True)
             request["_status_cb"] = _status
             terminal = False
             try:
@@ -553,6 +965,8 @@ def _broker_process_entry(
                 _pipe_send(broker_conn, {"kind": "broker_event", "event": "request_done", **identity, "timings": response.get("timings"), "row_count": response.get("row_count")})
             except BaseException as exc:
                 terminal = isinstance(exc, Mt5BrokerTerminalCallFailed)
+                if terminal:
+                    health_update("disconnected")
                 _pipe_send(broker_conn, {"kind": "broker_event", "event": "error", **identity, "error_type": type(exc).__name__, "error": str(exc), "terminal": terminal})
                 response = _broker_error_response(request, type(exc).__name__, str(exc), generation=current_generation, terminal=terminal)
             response["terminal"] = bool(terminal)
@@ -563,15 +977,31 @@ def _broker_process_entry(
                 # A terminal-call failure invalidates this session.  Never
                 # consume another request on the same generation pipe.
                 break
+            poll_minute_feed()
     except BaseException as exc:
+        if isinstance(exc, Mt5BrokerConnectionUnavailable):
+            health_update("unavailable")
+        error_traceback = traceback.format_exc()
+        bootstrap_record(
+            "error",
+            error_type=type(exc).__name__,
+            error=str(exc),
+            traceback=error_traceback,
+        )
         _pipe_send(broker_conn, {
             "kind": "ready",
             "ready": False,
             "generation": current_generation,
+            "pid": os.getpid(),
+            "phase": current_phase,
             "error_type": type(exc).__name__,
             "error": str(exc),
+            "traceback": error_traceback,
+            "bootstrap_log_path": log_path,
         })
     finally:
+        if health_state not in {"unavailable", "disconnected"}:
+            health_update("stopped")
         try:
             broker_conn.close()
         except Exception:
@@ -581,6 +1011,7 @@ def _broker_process_entry(
                 mt5.shutdown()
             except Exception:
                 pass
+        bootstrap_record("process_exit")
 
 
 def _cleanup_stage_worker(stage_root: str, cycle_id: str, orphan_paths: Sequence[str]) -> None:
@@ -850,18 +1281,37 @@ class Mt5BrokerSupervisor:
         self,
         *,
         mt5_files_dir: str | Path | None = None,
+        mt5_terminal_executable: str | Path | None = None,
         stage_root: str | Path,
         cycle_id: str | None = None,
         request_timeout_seconds: float = DEFAULT_BROKER_REQUEST_TIMEOUT,
         start_timeout_seconds: float = DEFAULT_BROKER_START_TIMEOUT,
         max_slots: int = 3,
+        minute_feed_root: str | Path | None = None,
+        minute_feed_symbols: Sequence[str] = (),
+        minute_feed_session_id: str = "",
     ) -> None:
         del max_slots
         self.mt5_files_dir = str(mt5_files_dir or "")
+        self.mt5_terminal_executable = str(mt5_terminal_executable or "")
         self.stage_root = Path(stage_root)
         self.cycle_id = cycle_id or datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8]
         self.request_timeout_seconds = float(request_timeout_seconds)
         self.start_timeout_seconds = float(start_timeout_seconds)
+        self.minute_feed_root = str(minute_feed_root or "")
+        self.minute_feed_symbols = tuple(
+            dict.fromkeys(str(item) for item in minute_feed_symbols if str(item))
+        )
+        self.minute_feed_session_id = str(minute_feed_session_id or "")
+        if self.minute_feed_root and not self.minute_feed_session_id:
+            raise ValueError("minute feed requires a scheduler session id")
+        if (
+            not math.isfinite(self.start_timeout_seconds)
+            or self.start_timeout_seconds <= 0
+        ):
+            raise ValueError(
+                "broker start_timeout_seconds must be a finite positive value"
+            )
         self._context = mp.get_context("spawn")
         self.process = None
         self.client: Mt5BrokerClient | None = None
@@ -869,6 +1319,14 @@ class Mt5BrokerSupervisor:
         self._generation = 0
         self._broker_parent = None
         self._broker_child = None
+        self.bootstrap_diagnostics: dict[str, Any] = {}
+
+    def _bootstrap_log_path(self) -> Path:
+        return (
+            self.stage_root
+            / "_bootstrap"
+            / f"{_safe_component(self.cycle_id)}-g{self.generation}.jsonl"
+        )
 
     @property
     def generation(self) -> int:
@@ -909,35 +1367,201 @@ class Mt5BrokerSupervisor:
             self.client = None
             self._generation += 1
             self.restart_count = self._generation
+        startup_started = time.monotonic()
+        startup_deadline = startup_started + self.start_timeout_seconds
         self.stage_root.mkdir(parents=True, exist_ok=True)
+        bootstrap_log_path = self._bootstrap_log_path()
+        self.bootstrap_diagnostics = {
+            "status": "starting",
+            "generation": self.generation,
+            "phase": "process_spawn",
+            "pid": None,
+            "elapsed_seconds": 0.0,
+            "exitcode": None,
+            "bootstrap_log_path": str(bootstrap_log_path),
+        }
         parent_conn, child_conn = self._context.Pipe(duplex=True)
         process = self._context.Process(
             target=_broker_process_entry,
-            args=(child_conn, str(self.stage_root), self.mt5_files_dir, self.generation),
+            args=(
+                child_conn,
+                str(self.stage_root),
+                self.mt5_files_dir,
+                self.mt5_terminal_executable,
+                self.generation,
+                startup_deadline,
+                startup_started,
+                str(bootstrap_log_path),
+                self.minute_feed_root,
+                self.minute_feed_symbols,
+                self.minute_feed_session_id,
+            ),
             name=f"mt5-broker-{self.cycle_id}-g{self.generation}",
         )
         try:
             process.start()
-        except Exception:
+        except Exception as exc:
+            elapsed = max(0.0, time.monotonic() - startup_started)
+            self.bootstrap_diagnostics.update({
+                "status": "failed",
+                "elapsed_seconds": round(elapsed, 6),
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+            })
             try:
                 parent_conn.close(); child_conn.close(); process.close()
             except Exception:
                 pass
-            raise
+            raise Mt5BrokerError(
+                "broker process spawn failed: "
+                f"{type(exc).__name__}: {exc} "
+                f"(phase=process_spawn, pid=None, elapsed={elapsed:.3f}s, "
+                f"exitcode=None, log={bootstrap_log_path})"
+            ) from exc
         child_conn.close()
         self.process = process
         self._broker_parent = parent_conn
-        try:
-            if not parent_conn.poll(self.start_timeout_seconds):
+        last_phase = "process_spawn"
+        self.bootstrap_diagnostics["pid"] = getattr(process, "pid", None)
+
+        def process_state() -> tuple[int | None, bool, int | None]:
+            pid = getattr(process, "pid", None)
+            try:
+                alive = bool(process.is_alive())
+            except (OSError, ValueError, AttributeError):
+                alive = False
+            try:
+                exitcode = process.exitcode
+            except (OSError, ValueError, AttributeError):
+                exitcode = None
+            return pid, alive, exitcode
+
+        def capture_diagnostics(
+            status: str,
+            *,
+            phase: str | None = None,
+            error_type: str = "",
+            error: str = "",
+        ) -> None:
+            pid, alive, exitcode = process_state()
+            self.bootstrap_diagnostics = {
+                "status": str(status),
+                "generation": self.generation,
+                "phase": str(phase or last_phase),
+                "pid": pid,
+                "alive": alive,
+                "elapsed_seconds": round(
+                    max(0.0, time.monotonic() - startup_started), 6
+                ),
+                "exitcode": exitcode,
+                "bootstrap_log_path": str(bootstrap_log_path),
+            }
+            if error_type:
+                self.bootstrap_diagnostics["error_type"] = str(error_type)
+            if error:
+                self.bootstrap_diagnostics["error"] = str(error)
+
+        def failure_detail(*, phase: str | None = None) -> str:
+            pid, _alive, exitcode = process_state()
+            elapsed = max(0.0, time.monotonic() - startup_started)
+            return (
+                f"phase={phase or last_phase}, pid={pid}, elapsed={elapsed:.3f}s, "
+                f"exitcode={exitcode}, log={bootstrap_log_path}"
+            )
+
+        payload: Mapping[str, Any] | None = None
+        while payload is None:
+            remaining = startup_deadline - time.monotonic()
+            if remaining <= 0:
+                detail = failure_detail()
+                capture_diagnostics(
+                    "timed_out",
+                    error_type=Mt5BrokerTimeout.__name__,
+                    error="broker start timed out",
+                )
                 self.stop(force=True)
-                raise Mt5BrokerTimeout("broker start timed out")
-            payload = parent_conn.recv()
-        except (EOFError, OSError, ConnectionError, ValueError) as exc:
-            self.stop(force=True)
-            raise Mt5BrokerError(f"broker bootstrap pipe failed: {exc}") from exc
-        if not isinstance(payload, Mapping) or payload.get("kind") != "ready" or payload.get("ready", True) is False:
-            self.stop(force=True)
-            raise Mt5BrokerError(str((payload or {}).get("error") if isinstance(payload, Mapping) else payload))
+                raise Mt5BrokerTimeout(f"broker start timed out ({detail})")
+            try:
+                if parent_conn.poll(min(0.1, remaining)):
+                    item = parent_conn.recv()
+                    if not isinstance(item, Mapping):
+                        detail = failure_detail()
+                        capture_diagnostics(
+                            "failed",
+                            error_type=Mt5BrokerError.__name__,
+                            error="broker bootstrap returned a non-mapping payload",
+                        )
+                        self.stop(force=False)
+                        raise Mt5BrokerError(
+                            f"broker bootstrap returned a non-mapping payload "
+                            f"({detail})"
+                        )
+                    if int(item.get("generation", -1)) != self.generation:
+                        detail = failure_detail(
+                            phase=str(item.get("phase") or last_phase)
+                        )
+                        capture_diagnostics(
+                            "failed",
+                            phase=str(item.get("phase") or last_phase),
+                            error_type=Mt5BrokerError.__name__,
+                            error="broker bootstrap generation mismatch",
+                        )
+                        self.stop(force=False)
+                        raise Mt5BrokerError(
+                            f"broker bootstrap generation mismatch ({detail})"
+                        )
+                    if item.get("kind") == "bootstrap_phase":
+                        last_phase = str(item.get("phase") or last_phase)
+                        capture_diagnostics("starting")
+                        continue
+                    payload = item
+                    break
+            except (EOFError, OSError, ConnectionError, ValueError) as exc:
+                detail = failure_detail()
+                capture_diagnostics(
+                    "failed",
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                )
+                self.stop(force=False)
+                raise Mt5BrokerError(
+                    f"broker bootstrap pipe failed: {type(exc).__name__}: {exc} "
+                    f"({detail})"
+                ) from exc
+            _pid, alive, exitcode = process_state()
+            if not alive:
+                detail = failure_detail()
+                capture_diagnostics(
+                    "failed",
+                    error_type=Mt5BrokerError.__name__,
+                    error="broker process exited before readiness",
+                )
+                self.stop(force=False)
+                raise Mt5BrokerError(
+                    "broker process exited before readiness "
+                    f"({detail}, observed_exitcode={exitcode})"
+                )
+
+        if payload.get("kind") != "ready" or payload.get("ready", True) is False:
+            last_phase = str(payload.get("phase") or last_phase)
+            error_type = str(payload.get("error_type") or "Mt5BrokerError")
+            error = str(payload.get("error") or "broker bootstrap rejected readiness")
+            detail = failure_detail()
+            capture_diagnostics(
+                "failed",
+                phase=last_phase,
+                error_type=error_type,
+                error=error,
+            )
+            # The child has already entered its finally/shutdown path.  Give
+            # the SDK a bounded grace period instead of immediately killing
+            # the process that just reported a structured startup failure.
+            self.stop(force=False)
+            raise Mt5BrokerError(
+                f"broker bootstrap failed: {error_type}: {error} ({detail})"
+            )
+        last_phase = "ready"
+        capture_diagnostics("ready")
         self.client = Mt5BrokerClient(
             stage_root=self.stage_root,
             cycle_id=self.cycle_id,
@@ -1151,6 +1775,7 @@ __all__ = [
     "BROKER_RESPONSE_SCHEMA_VERSION",
     "BROKER_SCHEMA_VERSION",
     "Mt5BrokerClient",
+    "Mt5BrokerConnectionUnavailable",
     "Mt5BrokerError",
     "Mt5BrokerStageError",
     "Mt5BrokerTerminalCallFailed",

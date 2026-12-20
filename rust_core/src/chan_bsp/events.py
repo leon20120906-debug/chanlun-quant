@@ -7,10 +7,9 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Sequence
 
 
-# v13 invalidates advisory state whose first/second-class evidence predates
-# complete V33 A/C binding, all-member DD/GG gates, or the second-class anchor
-# hard gate.  The orchestrator's mandatory warmup handles persisted old state.
-BSP_RULES_REVISION = "chan-l1-bsp-complete-ac-ddgg-second-anchor-v13"
+# v14 requires bound center MACD evidence and uses a shared trade identity
+# for matching second/third BSPs. Existing online states take the warmup path.
+BSP_RULES_REVISION = "chan-l1-bsp-complete-ac-ddgg-second-anchor-v14"
 
 
 def _canonical(value: Any) -> str:

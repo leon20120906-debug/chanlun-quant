@@ -391,15 +391,33 @@ def test_official_snapshot_analysis_uses_current_rust_and_contract_chain(
     tmp_path,
 ) -> None:
     calls: list[str] = []
+    expect_cold = True
 
-    def fake_rust(rows, csv_path, rust_bin, base_level, timeout_seconds):
+    def fake_rust(
+        rows,
+        csv_path,
+        rust_bin,
+        base_level,
+        timeout_seconds,
+        *,
+        reconcile_stale_segments=False,
+    ):
         calls.append("rust_l0")
         assert Path(rust_bin).name == "seg_runner.exe"
         assert base_level == "5M"
+        assert reconcile_stale_segments is expect_cold
         return {"segments": [{"idx": 1}, {"idx": 2}, {"idx": 3}]}
 
     def fake_build(l0, *, symbol, base_level):
         calls.append("build_l0_to_l4")
+        from chan_recursive_engine.pipeline.v26_tail_scope import resolve_tail_scope
+
+        scope = resolve_tail_scope(l0, "L0")
+        if expect_cold:
+            assert scope is not None
+            assert scope["scope_evidence"]["cold_full_initialization"] is True
+        else:
+            assert scope is None
         return {"levels": {"L0": {"segments": list(l0)}}}
 
     def fake_prepare(bundle):
@@ -442,6 +460,15 @@ def test_official_snapshot_analysis_uses_current_rust_and_contract_chain(
     monkeypatch.setattr(scanner, "prepare_official_same_level_bundle", fake_prepare)
     monkeypatch.setattr(scanner, "validate_l0_to_l4_sidepath_bundle", fake_validate)
     monkeypatch.setattr(scanner, "build_sidepath_signal_payloads", fake_signals)
+    monkeypatch.setattr(
+        scanner.l0_whole_priority,
+        "rule_configuration",
+        lambda: {
+            "ruleset": "ver9",
+            "endpoint_policy": "legacy_compatible",
+            "rule_version": "fixture-v51",
+        },
+    )
 
     result = scanner.analyze_official_snapshot(
         symbol="sh.600000",
@@ -470,6 +497,54 @@ def test_official_snapshot_analysis_uses_current_rust_and_contract_chain(
     assert result["official_engine"] == "sidepath_same_level"
     assert result["contract_validation"]["bundle_revision"] == "bundle-r1"
     assert result["level_counts"] == {"L0": 3, "L1": 0, "L2": 0, "L3": 0, "L4": 0}
+    assert result["cold_initialization"] == {
+        "enabled": True,
+        "ruleset": "ver9",
+        "endpoint_policy": "legacy_compatible",
+        "rule_version": "fixture-v51",
+    }
+    assert result["source_scope"] == {
+        "scope": "configured_current_input",
+        "first_time": "2026-07-30 14:50:00",
+        "last_time": "2026-07-30 14:50:00",
+        "input_bar_count": 1,
+        "rust_l0_segment_count": 3,
+        "prior_structural_partition_supplied": False,
+        "complete_current_rust_output": True,
+        "instrument_lifetime_claimed": False,
+    }
+    from chan_recursive_engine.pipeline.v26_tail_scope import resolve_tail_scope
+
+    assert resolve_tail_scope([{"idx": 1}], "L0") is None
+
+    expect_cold = False
+    monkeypatch.setattr(
+        scanner.l0_whole_priority,
+        "rule_configuration",
+        lambda: {
+            "ruleset": "strict",
+            "endpoint_policy": "strict",
+            "rule_version": "fixture-strict",
+        },
+    )
+    strict_result = scanner.analyze_official_snapshot(
+        symbol="sh.600000",
+        base_level="5M",
+        klines=[
+            {
+                "time": "2026-07-30 14:50:00",
+                "open": 10.0,
+                "high": 10.3,
+                "low": 9.9,
+                "close": 10.2,
+                "volume": 1000,
+            }
+        ],
+        rust_bin=tmp_path / "seg_runner.exe",
+        rust_timeout_seconds=30,
+    )
+    assert strict_result["cold_initialization"]["enabled"] is False
+    assert resolve_tail_scope([{"idx": 1}], "L0") is None
 
     with pytest.raises(
         scanner.OfficialAnalysisError,

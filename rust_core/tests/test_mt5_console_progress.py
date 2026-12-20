@@ -27,6 +27,32 @@ def _identity(symbol, index=0):
     return {"job_id": f"{symbol}:1M:{index}", "symbol": symbol, "base_level": "1M"}
 
 
+@pytest.mark.parametrize(("result", "expected"), [
+    ({"broker_fatal": True, "error": "broker restart failed: Mt5BrokerTimeout: broker start timed out"}, "行情服务异常，详见日志"),
+    ({"broker_timeout": True, "error": "request timeout"}, "行情服务异常，详见日志"),
+    ({"timeout_phase": "fetch", "timed_out": True}, "行情服务异常，详见日志"),
+    ({"error": "Mt5BrokerTimeout: broker start timed out"}, "行情服务异常，详见日志"),
+    ({"timeout_phase": "analysis", "timed_out": True, "error": "analysis timeout after broker fetch"}, "分析超时，详见日志"),
+    ({"timed_out": True, "error": "analysis time limit exceeded"}, "分析超时，详见日志"),
+])
+def test_broker_failure_reason_distinguishes_connection_and_analysis(result, expected):
+    from mt5_sync_support.console_progress import _failure_reason
+
+    assert _failure_reason(result, "") == expected
+
+
+@pytest.mark.parametrize("level", ["L0", "L1"])
+def test_stitch_failure_with_empty_duplicate_list_is_not_configuration_error(level):
+    from mt5_sync_support.console_progress import _failure_reason
+
+    error = (f"pending_only_stitch_validation_failed:{level}:no_internal_residual:"
+             "{'no_internal_residual': False, 'duplicate_input_segment_indices': []}")
+    assert _failure_reason({"error": error}, "") == "尾部衔接校验失败，详见日志"
+    assert _failure_reason({"error": "configuration_output_identity_conflict"}, "") == (
+        "配置冲突，详见日志"
+    )
+
+
 def test_realtime_counts_terminal_idempotence_and_true_progress_age(tmp_path, monkeypatch):
     panel = _panel(tmp_path)
     render_calls = []
@@ -50,11 +76,122 @@ def test_realtime_counts_terminal_idempotence_and_true_progress_age(tmp_path, mo
     panel.event({"type": "job_finished", **ids[1], "elapsed": 2,
                  "result": {"status": "failed", "error": "pending_only_current_audit_coverage_invalid:L0:2"}})
     state = panel.snapshot()
-    assert state["counts"] == {"total": 3, "finished": 2, "success": 1, "failed": 1, "running": 1, "queued": 0}
+    assert state["counts"] == {"total": 3, "finished": 2, "success": 1, "waiting": 0,
+                               "failed": 1, "running": 1, "queued": 0}
     assert state["jobs"][0]["mode"] == "cache"
     assert not state["finished"]
     assert render_calls == [], "router callbacks must never synchronously render"
     assert state["phase_is_error"]
+
+
+def test_waiting_is_separate_from_success_and_failure(tmp_path):
+    panel = _panel(tmp_path, ("OK", "WAIT", "FAIL"))
+    ids = [_identity(symbol, index) for index, symbol in enumerate(("OK", "WAIT", "FAIL"))]
+    panel.event({"type": "cycle_jobs", "jobs": ids})
+    panel.event({"type": "job_finished", **ids[0], "elapsed": 1,
+                 "result": {"status": "ok", "mode": "incremental"}})
+    panel.event({"type": "job_finished", **ids[1], "elapsed": 2, "result": {
+        "status": "waiting", "waiting": True,
+        "failure_class": "market_frontier_blocked",
+        "waiting_reason": "尾部缺少确认行情，保留已完成历史",
+        "waiting_evidence_path": "evidence/wait.json",
+    }})
+    panel.event({"type": "job_finished", **ids[2], "elapsed": 3,
+                 "result": {"status": "failed", "error": "real_failure"}})
+
+    snapshot = panel.snapshot()
+    assert snapshot["counts"] == {"total": 3, "finished": 3, "success": 1, "waiting": 1,
+                                  "failed": 1, "running": 0, "queued": 0}
+    assert [row["symbol"] for row in snapshot["waitings"]] == ["WAIT"]
+    assert [row["symbol"] for row in snapshot["failures"]] == ["FAIL"]
+    assert snapshot["waitings"][0]["waiting_evidence_path"] == "evidence/wait.json"
+    text = format_panel(snapshot)
+    assert "成功1 待定1 失败1" in text
+    assert "待定任务" in text and "尾部缺少确认行情，保留已完成历史" in text
+
+
+def test_finish_with_waiting_is_normal_and_does_not_record_waiting_timing(tmp_path):
+    panel = _panel(tmp_path, ("OK", "WAIT"))
+    ids = [_identity(symbol, index) for index, symbol in enumerate(("OK", "WAIT"))]
+    panel.event({"type": "cycle_jobs", "jobs": ids})
+    panel.event({"type": "job_finished", **ids[0], "elapsed": 1,
+                 "result": {"status": "ok", "mode": "incremental"}})
+    panel.event({"type": "job_finished", **ids[1], "elapsed": 2,
+                 "result": {"status": "waiting", "waiting": True,
+                            "waiting_reason": "等待下一根闭合行情", "mode": "incremental"}})
+
+    panel.finish({"ok": 1, "waiting": 1, "failed": 0, "waiting_jobs": [{"symbol": "WAIT"}]})
+
+    snapshot = panel.snapshot()
+    assert snapshot["finished"] and not snapshot["ended_with_failure"]
+    assert snapshot["phase"] == "本轮完成，1个待定"
+    assert snapshot["counts"]["success"] == 1 and snapshot["counts"]["waiting"] == 1
+    samples = json.loads(panel.history_path.read_text(encoding="utf-8"))["samples"]
+    assert [row["symbol"] for row in samples if row["kind"] == "job"] == ["OK"]
+    assert "本轮完成，1个待定" in format_panel(snapshot)
+
+
+def test_finish_reconciles_waiting_event_with_final_failed_manifest(tmp_path, monkeypatch):
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    panel = _panel(tmp_path, ("WAIT",))
+    identity = _identity("WAIT")
+    panel.event({"type": "cycle_jobs", "jobs": [identity]})
+    panel.event({"type": "job_finished", **identity, "elapsed": 2, "result": {
+        **identity,
+        "status": "waiting",
+        "waiting": True,
+        "waiting_reason": "等待下一根闭合行情",
+    }})
+    before = panel.snapshot()["jobs"][0]
+    final_result = {
+        **identity,
+        "status": "failed",
+        "waiting": False,
+        "error": "waiting evidence path is invalid",
+        "failure_class": "deterministic_contract",
+    }
+
+    panel.finish({"ok": 0, "waiting": 0, "failed": 1, "results": [final_result]})
+
+    snapshot = panel.snapshot()
+    assert snapshot["counts"] == {"total": 1, "finished": 1, "success": 0, "waiting": 0,
+                                  "failed": 1, "running": 0, "queued": 0}
+    assert not snapshot["waitings"]
+    assert [row["symbol"] for row in snapshot["failures"]] == ["WAIT"]
+    assert snapshot["jobs"][0]["finished_at"] == before["finished_at"]
+    assert snapshot["jobs"][0]["finished_order"] == before["finished_order"]
+    assert "失败 WAIT" in output.getvalue()
+    assert "待定 WAIT" not in output.getvalue()
+
+
+def test_reconcile_results_updates_status_without_finishing_cycle(tmp_path):
+    panel = _panel(tmp_path, ("WAIT",))
+    identity = _identity("WAIT")
+    panel.event({"type": "cycle_jobs", "jobs": [identity]})
+    panel.event({"type": "job_finished", **identity, "elapsed": 2, "result": {
+        **identity,
+        "status": "waiting",
+        "waiting": True,
+        "waiting_reason": "等待下一根闭合行情",
+    }})
+    before = panel.snapshot()
+
+    panel.reconcile_results({"results": [{
+        **identity,
+        "status": "failed",
+        "waiting": False,
+        "error": "waiting evidence path is invalid",
+        "failure_class": "deterministic_contract",
+    }]})
+
+    snapshot = panel.snapshot()
+    assert snapshot["counts"] == {"total": 1, "finished": 1, "success": 0, "waiting": 0,
+                                  "failed": 1, "running": 0, "queued": 0}
+    assert not snapshot["finished"]
+    assert snapshot["phase"] == before["phase"]
+    assert snapshot["jobs"][0]["finished_at"] == before["jobs"][0]["finished_at"]
+    assert snapshot["jobs"][0]["finished_order"] == before["jobs"][0]["finished_order"]
 
 
 def test_eta_separates_modes_rules_and_includes_finalization(tmp_path):

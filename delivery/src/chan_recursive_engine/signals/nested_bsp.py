@@ -6,6 +6,8 @@ This module deliberately consumes the delivered hierarchy.  It does not
 re-detect centres and it never infers source membership from names or times.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -19,6 +21,20 @@ from .macd_divergence import build_segment_macd_metrics_by_idx, compare_leg_macd
 SCHEMA_VERSION = "nested_bsp_result_v1"
 RULE_VERSION = "nested_bsp_v1"
 _KINDS = {"B1", "S1", "B2", "S2", "B3", "S3", "OSC_BUY", "OSC_SELL"}
+
+# A scoped reader can reuse the actual indicators after the analysis returns.
+# A reader never supplies values to either formal calculation.
+_macd_capture: ContextVar[dict | None] = ContextVar("nested_macd_capture", default=None)
+
+
+@contextmanager
+def capture_nested_macd():
+    capture = {}
+    token = _macd_capture.set(capture)
+    try:
+        yield capture
+    finally:
+        _macd_capture.reset(token)
 
 
 def _int(value: Any) -> int | None:
@@ -312,11 +328,15 @@ def _macd_store(
         all_values = [row.get(key) for row in macd_rows for key in ("macd", "dif", "dea")]
         if len(macd_rows) != len(rows) or any(_float(value) is None for value in all_values):
             return {}, {}, ["macd_rows_nonfinite_or_incomplete"]
-        return (
+        result = (
             build_segment_macd_metrics_by_idx(segments=l0, klines=rows, macd_rows=macd_rows),
             build_segment_macd_metrics_by_idx(segments=l1, klines=rows, macd_rows=macd_rows),
             [],
         )
+        capture = _macd_capture.get()
+        if capture is not None:
+            capture.update(periods=periods, rows=macd_rows)
+        return result
     except Exception as exc:  # calculation failure must remain fail-closed
         return {}, {}, [f"macd_calculation_failed:{type(exc).__name__}"]
 

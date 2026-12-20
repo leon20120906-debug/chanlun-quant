@@ -260,6 +260,17 @@ def use_tail_scope(plan: Mapping[str, Any]):
     finally:
         _ACTIVE.reset(token)
 
+def tail_scope_memo_binding() -> tuple[bool, bool, Mapping[str, Any] | None]:
+    """Identify the active classifier scope, without accumulated resolutions."""
+    state = _ACTIVE.get()
+    return _COLD_FULL.get(), _RULE_CHANGE_REBASELINE.get(), state["plan"] if state is not None else None
+
+
+def current_tail_scope_resolution(level: str) -> Mapping[str, Any] | None:
+    state = _ACTIVE.get()
+    return state['resolutions'].get(level) if state is not None else None
+
+
 def retained_source_edge_matches(rows: Sequence[Mapping[str, Any]], edge: Mapping[str, Any], level: str) -> bool:
     """Recheck a retained historical cut against current full source identity."""
     by_idx = {int(row['idx']): row for row in rows}

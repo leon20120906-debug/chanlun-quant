@@ -324,17 +324,18 @@ def test_telegram_message_keeps_chinese_and_official_buy_sell_buckets():
         ],
     )
 
-    assert "沪深A股正式规则买卖点扫描 2026-06-04" in message
+    assert "沪深A股正式规则买点扫描 2026-06-04" in message
     assert "浦发银行" in message
     assert "analysis_lane=historical_morphology" in message
     assert "first_observed_trade_date=2026-05-20" in message
     assert "historical_claim_revision=claim-r1" in message
-    assert "平安银行" in message
+    assert "平安银行" not in message
+    assert "成功：2｜失败：1｜候选：1" in message
     assert "[historical_confirmed_buy | historical confirmed buy]: 1" in message
-    assert "[current_watch_sell | current watch sell]: 1" in message
+    assert "sell" not in message and "卖" not in message
     assert "不含北交所" in message
-    assert "历史二买/二卖按形态确认" in message
-    assert "当下二买/二卖仍须实时一类锚点和区间套确认" in message
+    assert "历史二买按形态确认" in message
+    assert "当下二买仍须实时一类锚点和区间套确认" in message
 
 
 def test_blocked_scan_does_not_publish_normal_daily_reports(

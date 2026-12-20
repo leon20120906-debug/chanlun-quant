@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
-import sys
+import gzip
 import calendar
 import hashlib
+import math
 import os
 import shutil
 import tempfile
@@ -13,7 +14,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from chan_bsp.events import BSP_RULES_REVISION
+from chan_bsp.live_generator.common import RULES_REVISION as BSP_RULES_REVISION
+from mt5_rule_source import activate_mt5_rule_source
+from mt5_sync_support.failure_classification import MARKET_FRONTIER_BLOCKED, classify_failure
+from mt5_sync_support.frontier_waiting import (
+    MarketFrontierWaiting,
+    create_rebaseline_waiting,
+    create_waiting,
+    load_waiting,
+    clear_waiting,
+)
 
 HIGHER_LEVEL_ENGINES = ("sidepath",)
 AUTHORITATIVE_ENGINE_BY_MODE = {
@@ -102,13 +112,9 @@ def canonical_market_input_revision(
 # solely as compatibility aliases for embedding tests and operator scripts;
 # they are fixed mappings, not a legacy-tree discovery mechanism.
 REPO_ROOT = Path(__file__).resolve().parents[3]
-VER5_SRC = REPO_ROOT / "delivery" / "src"
+VER5_SRC = activate_mt5_rule_source(REPO_ROOT)
 if not VER5_SRC.is_dir():
     raise RuntimeError(f"V8 delivery source is missing: {VER5_SRC}")
-source = str(VER5_SRC)
-while source in sys.path:
-    sys.path.remove(source)
-sys.path.insert(0, source)
 
 from chan_bsp.macd_input import (  # noqa: E402
     KlinePrefixView,
@@ -117,6 +123,7 @@ from chan_bsp.macd_input import (  # noqa: E402
 )
 
 from chan_recursive_engine.production_api import (  # noqa: E402
+    MT5_L2_OUTPUT_SCOPE,
     ValidatedSidepathContractProof,
     audit_lifecycle_metadata,
     bind_market_context as bind_market_input_revision,
@@ -124,6 +131,7 @@ from chan_recursive_engine.production_api import (  # noqa: E402
     build_official_sidepath_snapshot as build_l0_to_l4_delivery,
     canonical_input_revision,
     load_current_sidepath_bundle as _load_current_sidepath_bundle,
+    mt5_sidepath_algorithm_revision,
     publish_official_sidepath_bundle as _publish_official_sidepath_bundle,
     run_sidepath_job as run_l0_to_l4_sidepath_job,
     sidepath_algorithm_revision,
@@ -136,12 +144,8 @@ from chan_recursive_engine.pipeline.same_level_recursive import (  # noqa: E402
 from chan_recursive_engine.pipeline.same_level_delivery import sidepath_rule_revision  # noqa: E402
 from mt5_sync_support.closed_bars import select_proven_closed_rows  # noqa: E402
 from mt5_sync_support.kline_cache_store import chunk_merkle_revision  # noqa: E402
-from mt5_sync_support.sidepath_observers import (  # noqa: E402
-    SidepathObserverStage,
-    observe_macd_early_warning_prefix as _observe_macd_early_warning_prefix,
-    observe_macd_prewatch_prefix as _observe_macd_prewatch_prefix,
-    observe_official_bsp_prefix as _observe_official_bsp_prefix,
-)
+from mt5_sync_support.fractal_publication import ANALYSIS_PATH as MT5_L1_ANALYSIS_PATH
+from mt5_sync_support.live_bsp_publication import build_live_publication, live_signal_revision
 from mt5_sync_support.sidepath_transaction import (  # noqa: E402
     SidepathPublicationTransaction,
     assert_recovery_summary_clean,
@@ -150,6 +154,18 @@ from mt5_sync_support.sidepath_transaction import (  # noqa: E402
 )
 from mt5_sync_support.runtime_lock import (  # noqa: E402
     SidepathRuntimeGuard,
+)
+from mt5_sync_support.initialization_recovery import (  # noqa: E402
+    CACHE_ONLY_NO_FORMAL,
+    DAMAGED_FORMAL_HISTORY,
+    NO_CACHE_NO_FORMAL,
+    VALID_FORMAL_BASELINE,
+    VALID_FORMAL_NO_L2,
+    append_initialization_event,
+    formal_evidence_inventory,
+    formal_evidence_paths,
+    open_initialization_failure_id,
+    recover_initialization_failures,
 )
 from chan_recursive_engine.production_api import (  # noqa: E402
     OFFICIAL_ENGINE as SIDEPATH_OFFICIAL_ENGINE,
@@ -234,14 +250,9 @@ def _compact_signal_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
     return view
 
 
-def _build_mt5_fractal_signals(**kwargs):
-    from mt5_sync_support.fractal_bsp import build_mt5_fractal_signals
-    return build_mt5_fractal_signals(**kwargs)
-
-
 def _fractal_signal_revision() -> str:
-    from mt5_sync_support.fractal_bsp import fractal_signal_revision
-    return fractal_signal_revision()
+    from .native_evidence import publication_evidence_revision
+    return publication_evidence_revision(live_signal_revision())
 
 
 def build_sidepath_signal_payloads(
@@ -252,23 +263,26 @@ def build_sidepath_signal_payloads(
     klines: Sequence[Mapping[str, Any]] | None = None,
     terminal_source: Mapping[str, Any] | None = None,
     l0_segments: Sequence[Mapping[str, Any]] | None = None,
-    fractal_previous_state: Mapping[str, Any] | None = None,
-    _include_mt5_fractal_signals: bool = True,
+    _include_mt5_fractal_signals: bool = False,
     first_class_anchor_ledger: Sequence[Mapping[str, Any]] | None = None,
     l0_trend_turn_anchor_ledger: Sequence[Mapping[str, Any]] | None = None,
+    prior_trade_opportunities: Sequence[Mapping[str, Any]] = (),
     expire_minutes: int = 30,
     macd_rows: Sequence[Mapping[str, Any]] | None = None,
     _closed_prefix_proven: bool = False,
     kline_generation_revision: str = "",
     kline_time_index: Sequence[datetime] | None = None,
     kline_order_revision: str = "",
+    kline_chunk_digests: Sequence[str] | None = None,
     kline_tail_time: datetime | None = None,
     _macd_force_full: bool = False,
     _contract_proof: ValidatedSidepathContractProof | None = None,
     _stage_timing: dict[str, float] | None = None,
     _contract_validation_counter: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Build official BSP audit and the formal MT5 fractal signal channel."""
+    """Build research/stock outer candidates, never MT5 alerts."""
+    if _include_mt5_fractal_signals:
+        raise ValueError("MT5 uses the right-edge live generator only")
     source_klines = klines or ()
     if all(isinstance(row, Mapping) for row in source_klines):
         # Only the internal sidepath adapter may claim the complete closed
@@ -307,7 +321,11 @@ def build_sidepath_signal_payloads(
                 cache_key=make_macd_cache_key(
                     symbol,
                     base_level,
-                    algorithm_revision=sidepath_algorithm_revision(),
+                    algorithm_revision=(
+                        mt5_sidepath_algorithm_revision()
+                        if (bundle.get("manifest") or {}).get("output_scope") == MT5_L2_OUTPUT_SCOPE
+                        else sidepath_algorithm_revision()
+                    ),
                 ),
                 force_full=bool(_macd_force_full),
             )
@@ -351,6 +369,7 @@ def build_sidepath_signal_payloads(
                 l0_trend_turn_anchor_ledger=list(
                     l0_trend_turn_anchor_ledger or []
                 ),
+                prior_trade_opportunities=prior_trade_opportunities,
                 macd_rows=shared_macd_rows,
                 bundle_revision=str(contract_validation.get("bundle_revision") or ""),
             )
@@ -369,23 +388,8 @@ def build_sidepath_signal_payloads(
         }
     if str(bsp_events.get("status") or "") != "ok":
         failures.setdefault("bsp_events", str(bsp_events.get("reason") or "official_bsp_events_unavailable"))
-    # The legacy L1 event/observer contract is independent of the actual L0
-    # fractal signal. Keep its execution bridge untouched; this new public
-    # signal goes directly to the formal MT5 display publication.
-    fractal: dict[str, Any] = {}
-    if _include_mt5_fractal_signals:
-        if contract_validation.get("passed") is not True:
-            raise RuntimeError("fractal_signal_requires_valid_authoritative_bundle")
-        fractal = _build_mt5_fractal_signals(
-            bundle=bundle, terminal_source=terminal_source, klines=kline_rows,
-            l0_segments=list(l0_segments or ()), symbol=symbol, base_level=base_level,
-            previous_state=fractal_previous_state, expire_minutes=expire_minutes,
-        )
-        bsp_events["fractal_bsp_signals"] = list(fractal.get("events") or [])
-        bsp_events["fractal_bsp_diagnostics"] = dict(fractal.get("diagnostics") or {})
     return {
         "bsp_events": bsp_events,
-        "fractal_bsp": fractal,
         "signal_status": "ok" if not failures else "warning",
         "signal_failures": failures,
     }
@@ -413,6 +417,8 @@ def _counts_from_bundle(bundle: Mapping[str, Any] | None) -> dict[str, int]:
     if not isinstance(levels, Mapping):
         return counts
     for level in SUPPORTED_LEVELS:
+        if level in {"L3", "L4"} and (bundle.get("manifest") or {}).get("output_scope") == MT5_L2_OUTPUT_SCOPE:
+            continue  # L3 rows only prove the L2 centers' completed parents.
         payload = levels.get(level) or {}
         if not isinstance(payload, Mapping):
             continue
@@ -434,6 +440,8 @@ def _counts_from_manifest(manifest: Mapping[str, Any] | None, *, l0_count: int =
         if not isinstance(run, Mapping):
             continue
         next_level = str(run.get("next_level") or "").upper()
+        if next_level in {"L3", "L4"} and manifest.get("output_scope") == MT5_L2_OUTPUT_SCOPE:
+            continue
         if next_level in counts:
             counts[next_level] = int(run.get("output_segment_count") or 0)
     return counts
@@ -494,8 +502,10 @@ def _authoritative_same_level_outcome(
     tail_scope_baseline: Mapping[str, Any] | None = None,
     incremental_window_start: str | None = None,
     frozen_baseline_proof: Mapping[str, Any] | None = None,
+    unpublished_baseline_proof: Any | None = None,
+    unpublished_baseline_input_rows: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Production bridge to the shared V8 authoritative recursive entry."""
+    """Use the shared classifier through L2, without drawing its L3 evidence."""
     return build_authoritative_l0_to_l4_outcome(
         l0_segments,
         symbol=symbol,
@@ -503,10 +513,17 @@ def _authoritative_same_level_outcome(
         previous_state=previous_state,
         force_full=force_full,
         tail_scope_baseline=tail_scope_baseline,
+        output_scope=MT5_L2_OUTPUT_SCOPE,
         # Preserve higher_level's established monkeypatch/embedding seam.
         builder=build_l0_to_l4_delivery,
         **({"incremental_window_start": incremental_window_start} if incremental_window_start else {}),
         **({"frozen_baseline_proof": frozen_baseline_proof} if frozen_baseline_proof else {}),
+        **({"unpublished_baseline_proof": unpublished_baseline_proof} if unpublished_baseline_proof else {}),
+        **(
+            {"unpublished_baseline_input_rows": unpublished_baseline_input_rows}
+            if unpublished_baseline_input_rows is not None
+            else {}
+        ),
     )
 
 
@@ -620,6 +637,15 @@ def _select_market_structure_snapshot_for_export(
     )
 
 
+def _retired_mt5_advisory(schema: str, symbol: str, base_level: str) -> dict[str, Any]:
+    return {
+        "schema_version": schema, "scope": {"symbol": symbol.upper(), "base_level": base_level.upper()},
+        "observation_status": "retired", "observation_reason": MT5_L1_ANALYSIS_PATH,
+        "last_clock": {}, "open_predictions": [], "predictions": {}, "journal": [], "alerts": [],
+        "current_advisory": {"alerted": False, "alert": None, "visible_prediction_ids": []},
+    }
+
+
 def _stage_state_path(current_path: Path, stage_dir: Path) -> Path:
     """Copy the prior observer state into a private deferred-commit path."""
     staged = stage_dir / current_path.name
@@ -731,10 +757,8 @@ def _official_local_names(
     return tuple(name for name in names if not _is_full_artifact_name(name))
 
 
-def _stage_live_nesting_display(*, positioning, mt5_dir, stub, publication_journal, symbol=None):
-    """Stage advisory markers in the same durable group, never BSP/EA output."""
-    if not isinstance(positioning, Mapping):
-        return None
+def _stage_retired_nesting_display(*, rule_revision, last_clock, mt5_dir, stub, publication_journal, symbol):
+    """Clear legacy markers in the same transaction as the current display."""
     group = publication_journal.get("transaction_group")
     if not isinstance(group, Mapping):
         raise RuntimeError("live positioning display requires the publication transaction group")
@@ -747,14 +771,10 @@ def _stage_live_nesting_display(*, positioning, mt5_dir, stub, publication_journ
     destination = Path(mt5_dir) / f"{stub}_live_nesting.json"
     payload = {
         "schema_version": "chan_live_nesting_display_v1", "formal_bsp": False,
-        "symbol": str(symbol or stub.rsplit("_KL_TYPE_", 1)[0]),
-        "execution_allowed": False, "rules_revision": positioning.get("rules_revision"),
-        "last_clock": positioning.get("last_clock") or {},
-        "data_clock": (positioning.get("last_clock") or {}).get("as_of_bar_close_time"),
-        "status_reason": positioning.get("observation_reason"),
-        "observation_status": positioning.get("observation_status", "blocked"),
-        "display_markers": list(positioning.get("display_markers") or []),
-        "internal_evaluations": list(positioning.get("internal_evaluations") or []),
+        "symbol": symbol, "execution_allowed": False, "rules_revision": rule_revision,
+        "last_clock": last_clock, "data_clock": last_clock.get("as_of_bar_close_time"),
+        "status_reason": "use_v70_live_bsp", "observation_status": "retired",
+        "display_markers": [], "internal_evaluations": [],
     }
     staged = transaction.stage_json(destination, payload)
     transaction.commit([(staged, destination)])
@@ -769,6 +789,7 @@ def _official_mt5_names(stub: str) -> tuple[str, ...]:
         f"{stub}_generation.json",
         f"{stub}_live_nesting.json",
         f"{stub}_fractal_bsp.json",
+        f"{stub}_bsp_chart.json",
     )
 
 
@@ -935,6 +956,7 @@ def _build_publication_receipt(
     include_full: bool = True,
     generation: str | None = None,
     staged_file_hashes: Mapping[str, Any] | None = None,
+    signal_evidence_pending: bool = False,
 ) -> dict[str, Any] | None:
     roots = {"local": Path(symbol_dir), "mt5": Path(mt5_dir), "state": Path(symbol_dir), "audit": Path(audit_dir)}
     previous_receipt = _load_json_object(_publication_receipt_path(Path(symbol_dir), stub)) or {}
@@ -961,6 +983,7 @@ def _build_publication_receipt(
         ("state", f"{stub}_bsp_macd_early_warning_state.json"),
         ("state", f"{stub}_bsp_prewatch_state.json"),
         ("state", f"{stub}_fractal_bsp_state.json"),
+        ("state", f"{stub}_live_bsp.json"),
         ("state", f"{stub}_market_structure_snapshot.json"),
         *( ("audit", name) for name in audit_required ),
     ]
@@ -989,7 +1012,8 @@ def _build_publication_receipt(
         "schema_version": PUBLICATION_RECEIPT_SCHEMA,
         "file_contract_version": PUBLICATION_FILE_CONTRACT_VERSION,
         "bsp_rules_revision": BSP_RULES_REVISION,
-        "live_internal_rules_revision": _live_internal_revision(),
+        "bsp_analysis_path": MT5_L1_ANALYSIS_PATH,
+        "signal_evidence_pending": signal_evidence_pending,
         "fractal_signal_revision": _fractal_signal_revision(),
         "stub": str(stub),
         "manifest_revision": str(manifest.get("revision") or ""),
@@ -1004,37 +1028,12 @@ def _build_publication_receipt(
     return receipt
 
 
-def _live_internal_revision() -> str:
-    from chan_bsp.online.nesting_positioning import live_nesting_revision
-    return live_nesting_revision()
-
-
 def _bsp_receipt_rules_are_current(receipt: Mapping[str, Any]) -> bool:
     """Expire signals independently of the validated structural baseline."""
-    return (str(receipt.get("bsp_rules_revision") or "") == BSP_RULES_REVISION
-            and receipt.get("live_internal_rules_revision") == _live_internal_revision()
+    return (not receipt.get("signal_evidence_pending")
+            and str(receipt.get("bsp_rules_revision") or "") == BSP_RULES_REVISION
+            and receipt.get("bsp_analysis_path") == MT5_L1_ANALYSIS_PATH
             and receipt.get("fractal_signal_revision") == _fractal_signal_revision())
-
-
-def _fractal_anchor_recovery_pending(state: Mapping[str, Any]) -> bool:
-    from a_share_scanner.fractal_anchor_replay import anchor_replay_runtime_options
-
-    recovery = state.get("first_class_history_replay") or {}
-    targets = recovery.get("targets") or {}
-    retry_errors = anchor_replay_runtime_options()["retry_errors"]
-    # A failed candidate must not hide another candidate's resumable work.
-    return recovery.get("status") == "pending" or any(
-        isinstance(target, Mapping)
-        and (
-            target.get("status") == "pending"
-            or (
-                retry_errors
-                and target.get("status") == "error"
-                and int(target.get("error_retry_count") or 0) < 1
-            )
-        )
-        for target in targets.values()
-    )
 
 
 def _cache_proof_is_valid(
@@ -1049,28 +1048,37 @@ def _cache_proof_is_valid(
     verify_required_files: bool = True,
     receipt_override: Mapping[str, Any] | None = None,
     allow_legacy_checkpoint: bool = False,
+    preloaded_state: Mapping[str, Any] | None = None,
 ) -> tuple[bool, dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Verify the small manifest/state/receipt proof without loading a bundle."""
     manifest = _load_json_object(symbol_dir / f"{stub}_L0_to_L4_manifest.json") or {}
-    state = _load_sidepath_state(symbol_dir, stub) or {}
     receipt = dict(receipt_override) if receipt_override is not None else (
         _load_json_object(_publication_receipt_path(symbol_dir, stub)) or {}
     )
-    if not manifest or not state or not receipt:
+    if not manifest or not receipt:
+        return False, manifest, {}, receipt
+    official_revision = str(manifest.get("revision") or "")
+    if not official_revision:
+        return False, manifest, {}, receipt
+    if str(manifest.get("input_revision") or "") != str(current_input_revision):
+        return False, manifest, {}, receipt
+    if str(receipt.get("manifest_revision") or "") != official_revision:
+        return False, manifest, {}, receipt
+    if require_market_input_revision and str(receipt.get("market_input_revision") or "") != str(current_market_input_revision):
+        return False, manifest, {}, receipt
+    state = preloaded_state if isinstance(preloaded_state, dict) else (
+        dict(preloaded_state) if isinstance(preloaded_state, Mapping) else (_load_sidepath_state(symbol_dir, stub) or {})
+    )
+    if not state:
+        return False, manifest, state, receipt
+    if manifest.get("output_scope") != state.get("output_scope") or (
+        not allow_legacy_checkpoint and state.get("output_scope") != MT5_L2_OUTPUT_SCOPE
+    ):
         return False, manifest, state, receipt
     receipt_contract = receipt.get("file_contract_version", PUBLICATION_FILE_CONTRACT_VERSION)
     legacy_contract = (allow_legacy_checkpoint and receipt_contract in (1, 2)
                        and _receipt_is_trusted(receipt))
     if receipt_contract != PUBLICATION_FILE_CONTRACT_VERSION and not legacy_contract:
-        return False, manifest, state, receipt
-    official_revision = str(manifest.get("revision") or "")
-    if not official_revision:
-        return False, manifest, state, receipt
-    if str(manifest.get("input_revision") or "") != str(current_input_revision):
-        return False, manifest, state, receipt
-    if str(receipt.get("manifest_revision") or "") != official_revision:
-        return False, manifest, state, receipt
-    if require_market_input_revision and str(receipt.get("market_input_revision") or "") != str(current_market_input_revision):
         return False, manifest, state, receipt
     if str(state.get("current_manifest_revision") or "") != official_revision:
         return False, manifest, state, receipt
@@ -1091,6 +1099,10 @@ def _cache_proof_is_valid(
     } | {
         ("mt5", name) for name in _official_mt5_names(stub)
     }
+    if not receipt.get("bsp_analysis_path") and _receipt_is_trusted(receipt):
+        # Earlier, fully verified receipts can establish the structural
+        # baseline for a signal-only refresh. They cannot prove the new chart.
+        expected.discard(("mt5", f"{stub}_bsp_chart.json"))
     if receipt.get("fractal_signal_revision"):
         expected.add(("state", f"{stub}_fractal_bsp_state.json"))
     else:
@@ -1105,6 +1117,8 @@ def _cache_proof_is_valid(
         # normal cache hits and new receipts still require the current set.
         # If the old receipt DOES list it, the loop below still verifies it.
         expected.discard(("mt5", f"{stub}_live_nesting.json"))
+    if receipt.get("bsp_analysis_path") == MT5_L1_ANALYSIS_PATH:
+        expected.add(("state", f"{stub}_live_bsp.json"))
     entries = list(receipt.get("required_files") or [])
     if not verify_required_files:
         audit_manifest = _load_json_object(audit_dir / f"{stub}_L0_to_L4_sidepath_manifest.json") or {}
@@ -1194,6 +1208,78 @@ def _cache_proof_is_valid(
             pass
         receipt = refreshed_receipt
     return True, manifest, state, receipt
+
+
+def classify_formal_initialization_state(
+    *,
+    symbol_dir: Path,
+    mt5_dir: Path,
+    stub: str,
+    cache_present: bool,
+    previous_l2_segments: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Classify initialization using formal publication proof, never cache presence.
+
+    This is deliberately a small-proof check.  It validates the receipt,
+    manifest, state, audit manifest and required file bindings without loading
+    the large recursive bundle.  The high-level path still performs the full
+    pending checkpoint/bundle audit before consuming an existing baseline.
+    """
+    root = Path(symbol_dir)
+    inventory = formal_evidence_inventory(root, str(stub))
+    if not inventory["formal_evidence_present"]:
+        state = CACHE_ONLY_NO_FORMAL if cache_present else NO_CACHE_NO_FORMAL
+        return {"state": state, "valid": True, "issues": [], "inventory": inventory}
+
+    paths = formal_evidence_paths(root, str(stub))
+    required = {"state", "manifest", "receipt", "baseline", "audit_manifest"}
+    missing = sorted(required - set(inventory["existing"]))
+    if missing:
+        return {
+            "state": DAMAGED_FORMAL_HISTORY,
+            "valid": False,
+            "issues": [f"missing_{name}" for name in missing],
+            "inventory": inventory,
+        }
+    manifest = _load_json_object(paths["manifest"]) or {}
+    receipt = _load_json_object(paths["receipt"]) or {}
+    input_revision = str(manifest.get("input_revision") or "")
+    market_revision = str(receipt.get("market_input_revision") or "")
+    valid, _manifest, _state, _receipt = _cache_proof_is_valid(
+        symbol_dir=root,
+        mt5_dir=Path(mt5_dir),
+        audit_dir=paths["audit_manifest"].parent,
+        stub=str(stub),
+        current_input_revision=input_revision,
+        current_market_input_revision=market_revision,
+        receipt_override=receipt,
+        allow_legacy_checkpoint=True,
+    )
+    if not valid and _receipt_is_trusted(receipt):
+        # A blocked analysis may update only the three observer journals.
+        # Consume their existing hash-bound proof just as checkpoint loading
+        # does, while retaining every successful publication/state binding.
+        barrier_receipt = _pending_barrier_checkpoint_receipt(root, str(stub), receipt)
+        if barrier_receipt is not None:
+            valid, _manifest, _state, _receipt = _cache_proof_is_valid(
+                symbol_dir=root,
+                mt5_dir=Path(mt5_dir),
+                audit_dir=paths["audit_manifest"].parent,
+                stub=str(stub),
+                current_input_revision=input_revision,
+                current_market_input_revision=market_revision,
+                receipt_override=barrier_receipt,
+                allow_legacy_checkpoint=True,
+            )
+    if not valid or not input_revision:
+        return {
+            "state": DAMAGED_FORMAL_HISTORY,
+            "valid": False,
+            "issues": ["formal_publication_proof_invalid"],
+            "inventory": inventory,
+        }
+    state = VALID_FORMAL_BASELINE if list(previous_l2_segments or []) else VALID_FORMAL_NO_L2
+    return {"state": state, "valid": True, "issues": [], "inventory": inventory}
 
 
 def _baseline_manifest_revision(previous_manifest: Mapping[str, Any] | None) -> str:
@@ -1685,6 +1771,7 @@ def _pending_barrier_checkpoint_receipt(symbol_dir: Path, stub: str, receipt: Ma
 def _verify_pending_checkpoint(
     *, symbol_dir: Path, mt5_dir: Path, stub: str,
     previous_state: Mapping[str, Any], baseline_bundle: Mapping[str, Any] | None,
+    state_loaded_from_disk: bool = False,
 ) -> dict[str, Any] | None:
     """Verify the last successful publication before freezing its history."""
     receipt = _load_json_object(_publication_receipt_path(symbol_dir, stub)) or {}
@@ -1693,6 +1780,7 @@ def _verify_pending_checkpoint(
         raise RuntimeError("pending_only_publication_receipt_invalid")
     audit_dir = symbol_dir / SIDEPATH_AUDIT_DIRNAME
     checkpoint_manifest = _load_json_object(symbol_dir / f"{stub}_L0_to_L4_manifest.json") or {}
+    preloaded = previous_state if state_loaded_from_disk else None
     valid, manifest, disk_state, receipt = _cache_proof_is_valid(
         symbol_dir=symbol_dir, mt5_dir=mt5_dir, audit_dir=audit_dir, stub=stub,
         # The WATCH state can preserve a physical head which is absent from
@@ -1700,6 +1788,7 @@ def _verify_pending_checkpoint(
         current_input_revision=str(checkpoint_manifest.get("input_revision") or ""),
         current_market_input_revision=str(previous_state.get("market_input_revision") or ""),
         allow_legacy_checkpoint=True,
+        preloaded_state=preloaded,
     )
     if not valid:
         barrier_receipt = _pending_barrier_checkpoint_receipt(symbol_dir, stub, receipt)
@@ -1710,8 +1799,12 @@ def _verify_pending_checkpoint(
                 current_market_input_revision=str(previous_state.get("market_input_revision") or ""),
                 receipt_override=barrier_receipt,
                 allow_legacy_checkpoint=True,
+                preloaded_state=preloaded,
             )
-    if not valid or _canonical_revision(previous_state) != _canonical_revision(disk_state):
+    if not valid or (
+        not (state_loaded_from_disk and previous_state is disk_state)
+        and _canonical_revision(previous_state) != _canonical_revision(disk_state)
+    ):
         raise RuntimeError("pending_only_latest_checkpoint_file_binding_invalid")
     if (
         str(disk_state.get("revision") or "") != str(receipt.get("state_revision") or "")
@@ -1755,11 +1848,14 @@ def _prepare_rule_change_rebaseline(
         return None
     if not previous_state:
         return None
-    current_algorithm = sidepath_algorithm_revision()
-    current_rule = sidepath_rule_revision()
+    current_algorithm = mt5_sidepath_algorithm_revision()
+    current_rule = sidepath_rule_revision(output_scope=MT5_L2_OUTPUT_SCOPE)
     old_algorithm = str(previous_state.get("algorithm_revision") or "")
     old_rule = str(previous_state.get("rule_source_revision") or "")
-    if old_rule == current_rule or (not old_rule and old_algorithm == current_algorithm):
+    scope_changed = previous_state.get("output_scope") != MT5_L2_OUTPUT_SCOPE
+    if not scope_changed and (
+        old_rule == current_rule or (not old_rule and old_algorithm == current_algorithm)
+    ):
         return None
     if not old_algorithm:
         raise RuntimeError("rule_change_rebaseline_previous_revision_missing")
@@ -1776,7 +1872,10 @@ def _prepare_rule_change_rebaseline(
     receipt = _load_json_object(_publication_receipt_path(Path(symbol_dir), stub)) or {}
     barrier_receipt = _pending_barrier_checkpoint_receipt(Path(symbol_dir), stub, receipt)
     plan = {
-        "reason": "rule_source_revision_changed" if old_rule else "legacy_algorithm_revision_changed",
+        "reason": (
+            "output_scope_changed" if scope_changed
+            else "rule_source_revision_changed" if old_rule else "legacy_algorithm_revision_changed"
+        ),
         "old_algorithm_revision": old_algorithm,
         "new_algorithm_revision": current_algorithm,
         "old_rule_source_revision": old_rule,
@@ -1912,6 +2011,629 @@ def _archive_rule_change_checkpoint(
     return archive
 
 
+_UNPUBLISHED_RUNTIME_OUTCOME_SCHEMA = "sidepath_verified_unpublished_runtime_outcome_v1"
+
+
+def _read_gzip_json_object(path: Path) -> dict[str, Any] | None:
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as stream:
+            value = json.load(stream)
+    except (OSError, TypeError, ValueError):
+        return None
+    return dict(value) if isinstance(value, Mapping) else None
+
+
+def _atomic_write_gzip_json(path: Path, value: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with gzip.open(temporary, "wt", encoding="utf-8", compresslevel=1) as stream:
+        json.dump(value, stream, ensure_ascii=False, separators=(",", ":"))
+    with temporary.open("r+b") as stream:
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+
+def _runtime_snapshot_clock_is_append_safe(
+    snapshot: Mapping[str, Any],
+    current_snapshot: Mapping[str, Any],
+    *,
+    base_level: str,
+) -> tuple[bool, str]:
+    old_klines = [
+        dict(row) for row in snapshot.get("closed_klines") or []
+        if isinstance(row, Mapping)
+    ]
+    current_klines = [
+        dict(row) for row in current_snapshot.get("closed_klines") or []
+        if isinstance(row, Mapping)
+    ]
+    if len(old_klines) > len(current_klines):
+        return False, "runtime_snapshot_market_clock_regressed"
+    if old_klines and _canonical_revision(old_klines) != _canonical_revision(
+        current_klines[: len(old_klines)]
+    ):
+        return False, "runtime_snapshot_closed_kline_prefix_changed"
+    old_clock = snapshot.get("market_clock")
+    old_clock = dict(old_clock) if isinstance(old_clock, Mapping) else {}
+    expected_market_revision = canonical_market_input_revision(
+        old_klines,
+        base_level=base_level,
+        rows_are_proven_closed=True,
+        proven_closed_revision=str(old_clock.get("closed_merkle_revision") or ""),
+    )
+    if str(old_clock.get("market_input_revision") or "") != expected_market_revision:
+        return False, "runtime_snapshot_market_revision_invalid"
+    expected_latest = str((old_klines[-1].get("time") if old_klines else "") or "")
+    if str(old_clock.get("latest_closed_time") or "") != expected_latest:
+        return False, "runtime_snapshot_market_clock_invalid"
+    current_clock = current_snapshot.get("market_clock")
+    current_clock = dict(current_clock) if isinstance(current_clock, Mapping) else {}
+    if expected_latest and str(current_clock.get("latest_closed_time") or "") < expected_latest:
+        return False, "runtime_snapshot_latest_closed_time_regressed"
+
+    old_terminal = snapshot.get("terminal_source")
+    current_terminal = current_snapshot.get("terminal_source")
+    if old_terminal is not None:
+        if not isinstance(old_terminal, Mapping) or not isinstance(current_terminal, Mapping):
+            return False, "runtime_snapshot_terminal_source_missing"
+        if str(old_terminal.get("schema_version") or "") != str(
+            current_terminal.get("schema_version") or ""
+        ):
+            return False, "runtime_snapshot_terminal_schema_changed"
+        old_terminal_clock = str(
+            old_terminal.get("as_of_close_time")
+            or old_terminal.get("as_of_bar_time")
+            or ""
+        )
+        current_terminal_clock = str(
+            current_terminal.get("as_of_close_time")
+            or current_terminal.get("as_of_bar_time")
+            or ""
+        )
+        if old_terminal_clock and (
+            not current_terminal_clock or current_terminal_clock < old_terminal_clock
+        ):
+            return False, "runtime_snapshot_terminal_clock_regressed"
+    return True, ""
+
+
+def _runtime_snapshot_time_value(value: Any) -> datetime | None:
+    text = str(value or "").strip().replace("T", " ").replace("Z", "")
+    if not text:
+        return None
+    for candidate in (text, text.replace(".", "-", 2)):
+        try:
+            return datetime.fromisoformat(candidate)
+        except ValueError:
+            continue
+    return None
+
+
+def _runtime_same_count_live_tail_transition(
+    state_validation: Mapping[str, Any],
+    previous_snapshot: Mapping[str, Any],
+    current_snapshot: Mapping[str, Any],
+    *,
+    base_level: str,
+) -> dict[str, Any] | None:
+    """Recognize one recovery-only replay of an extended live L0 tail.
+
+    This does not alter the generic compact-state validator.  It is only a
+    bridge between two already verified runtime snapshots, and the caller must
+    still execute the normal frozen-pending classifier and all of its audits.
+    """
+    if bool(state_validation.get("valid")) or str(
+        state_validation.get("reason") or ""
+    ) != "input_not_append_only":
+        return None
+    if str(os.environ.get("CHAN_L0_RULESET") or "ver9").strip().lower() != "ver9":
+        return None
+    if str(
+        os.environ.get("CHAN_L0_ENDPOINT_POLICY") or "legacy_compatible"
+    ).strip().lower() != "legacy_compatible":
+        return None
+    if (
+        str(os.environ.get("CHAN_INCREMENTAL_SCOPE") or "").strip().lower()
+        != "pending_only"
+    ):
+        return None
+
+    clock_safe, _clock_reason = _runtime_snapshot_clock_is_append_safe(
+        previous_snapshot,
+        current_snapshot,
+        base_level=base_level,
+    )
+    if not clock_safe:
+        return None
+    previous_kline_values = previous_snapshot.get("closed_klines")
+    current_kline_values = current_snapshot.get("closed_klines")
+    if not isinstance(previous_kline_values, (list, tuple)) or not isinstance(
+        current_kline_values,
+        (list, tuple),
+    ):
+        return None
+    if any(not isinstance(row, Mapping) for row in previous_kline_values) or any(
+        not isinstance(row, Mapping) for row in current_kline_values
+    ):
+        return None
+    previous_klines = [dict(row) for row in previous_kline_values]
+    current_klines = [dict(row) for row in current_kline_values]
+    if len(current_klines) <= len(previous_klines):
+        return None
+    if previous_klines != current_klines[: len(previous_klines)]:
+        return None
+
+    previous_row_values = previous_snapshot.get("l0_segments")
+    current_row_values = current_snapshot.get("l0_segments")
+    if not isinstance(previous_row_values, (list, tuple)) or not isinstance(
+        current_row_values,
+        (list, tuple),
+    ):
+        return None
+    if (
+        not previous_row_values
+        or len(previous_row_values) != len(current_row_values)
+        or any(not isinstance(row, Mapping) for row in previous_row_values)
+        or any(not isinstance(row, Mapping) for row in current_row_values)
+    ):
+        return None
+    previous_rows = [dict(row) for row in previous_row_values]
+    current_rows = [dict(row) for row in current_row_values]
+    missing = object()
+    for previous_row, current_row in zip(previous_rows, current_rows):
+        if previous_row.get("idx", missing) != current_row.get("idx", missing):
+            return None
+        if previous_row.get(
+            "source_root_l0_segment_indices", missing
+        ) != current_row.get(
+            "source_root_l0_segment_indices", missing
+        ):
+            return None
+    try:
+        prefix_matches = _canonical_revision(
+            previous_rows[:-1]
+        ) == _canonical_revision(current_rows[:-1])
+    except (TypeError, ValueError):
+        return None
+    if not prefix_matches:
+        return None
+
+    previous_tail = previous_rows[-1]
+    current_tail = current_rows[-1]
+    if (
+        previous_tail.get("is_sure") is not False
+        or current_tail.get("is_sure") is not False
+    ):
+        return None
+    allowed_changes = {"p2", "t2", "high", "low", "end_idx"}
+    changed_keys = {
+        key
+        for key in set(previous_tail) | set(current_tail)
+        if previous_tail.get(key, missing) != current_tail.get(key, missing)
+    }
+    if not changed_keys or changed_keys - allowed_changes:
+        return None
+
+    previous_t2 = _runtime_snapshot_time_value(previous_tail.get("t2"))
+    current_t2 = _runtime_snapshot_time_value(current_tail.get("t2"))
+    if previous_t2 is None or current_t2 is None:
+        return None
+    try:
+        time_advanced = current_t2 > previous_t2
+    except TypeError:
+        return None
+    if not time_advanced:
+        return None
+    if "end_idx" in changed_keys:
+        try:
+            previous_end_idx = int(previous_tail["end_idx"])
+            current_end_idx = int(current_tail["end_idx"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if current_end_idx < previous_end_idx:
+            return None
+
+    try:
+        previous_p2 = float(previous_tail["p2"])
+        current_p2 = float(current_tail["p2"])
+        previous_high = float(previous_tail["high"])
+        current_high = float(current_tail["high"])
+        previous_low = float(previous_tail["low"])
+        current_low = float(current_tail["low"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(
+        math.isfinite(value)
+        for value in (
+            previous_p2,
+            current_p2,
+            previous_high,
+            current_high,
+            previous_low,
+            current_low,
+        )
+    ):
+        return None
+    direction = str(
+        previous_tail.get("direction") or previous_tail.get("dir") or ""
+    ).strip().lower()
+    if direction == "up":
+        if current_p2 < previous_p2:
+            return None
+    elif direction == "down":
+        if current_p2 > previous_p2:
+            return None
+    else:
+        return None
+    if current_high < previous_high or current_low > previous_low:
+        return None
+
+    return {
+        "transition_kind": "same_count_live_tail_replay",
+        "requires_recompute": True,
+    }
+
+
+def _comparable_checkpoint_path(value: Path) -> str:
+    """Normalize ordinary and extended Windows paths for identity checks."""
+
+    text = os.path.normcase(os.path.normpath(str(value.resolve())))
+    if text.casefold().startswith("\\\\?\\UNC\\".casefold()):
+        return "\\\\" + text[8:]
+    if text.startswith("\\\\?\\"):
+        return text[4:]
+    return text
+
+
+def _checkpoint_directory_is_bound(directory: Path, expected: Path) -> bool:
+    """Require the identity path to remain a direct child of its root."""
+
+    try:
+        actual_path = _comparable_checkpoint_path(directory)
+        expected_path = _comparable_checkpoint_path(expected)
+        root_path = _comparable_checkpoint_path(directory.parent)
+        inside_root = (
+            actual_path != root_path
+            and os.path.commonpath((root_path, actual_path)) == root_path
+        )
+    except (OSError, TypeError, ValueError):
+        return False
+    return bool(
+        directory.name == expected.name
+        and actual_path == expected_path
+        and inside_root
+    )
+
+
+def _load_runtime_checkpoint_candidate(
+    directory: Path,
+    *,
+    current_algorithm_revision: str,
+    current_snapshot: Mapping[str, Any],
+    symbol: str,
+    base_level: str,
+    stub: str,
+    formal_state_revision: str,
+    baseline_manifest_revision: str,
+    allowed_modes: Sequence[str] = ("incremental",),
+    rule_change_checkpoint_revision: str = "",
+) -> dict[str, Any] | None:
+    if not directory.is_dir() or (directory / "consumed.json").is_file():
+        return None
+    from chan_recursive_engine.pipeline.search_runtime import (
+        _decode,
+        _digest,
+        checkpoint_directory,
+    )
+
+    progress = _read_gzip_json_object(directory / "progress.json.gz")
+    if progress is None:
+        return None
+    identity = str(progress.get("checkpoint_identity") or "")
+    try:
+        identity_is_canonical = (
+            len(identity) == 64
+            and bytes.fromhex(identity).hex() == identity
+        )
+        expected_directory = checkpoint_directory(directory.parent, identity)
+        directory_is_bound = (
+            identity_is_canonical
+            and _checkpoint_directory_is_bound(directory, expected_directory)
+        )
+    except (OSError, TypeError, ValueError):
+        directory_is_bound = False
+    if not directory_is_bound:
+        return {
+            "rejected": True,
+            "reason": "runtime_snapshot_checkpoint_binding_invalid",
+            "identity": identity,
+            "directory": directory,
+        }
+    encoded_binding = _read_gzip_json_object(directory / "binding.json.gz")
+    if encoded_binding is None:
+        return {
+            "rejected": True,
+            "reason": "runtime_snapshot_checkpoint_binding_invalid",
+            "identity": identity,
+            "directory": directory,
+        }
+    try:
+        binding = _decode(encoded_binding)
+    except (TypeError, ValueError, ImportError, AttributeError):
+        return {
+            "rejected": True,
+            "reason": "runtime_snapshot_checkpoint_binding_invalid",
+            "identity": identity,
+            "directory": directory,
+        }
+    if not isinstance(binding, Mapping):
+        return {
+            "rejected": True,
+            "reason": "runtime_snapshot_checkpoint_binding_invalid",
+            "identity": identity,
+            "directory": directory,
+        }
+    try:
+        binding_identity = _digest(binding)
+    except (TypeError, ValueError, KeyError):
+        binding_identity = ""
+    if binding_identity != identity:
+        return {
+            "rejected": True,
+            "reason": "runtime_snapshot_checkpoint_binding_invalid",
+            "identity": identity,
+            "directory": directory,
+        }
+    progress_status = str(progress.get("search_status") or "")
+    if progress_status not in {"running", "incomplete", "completed_unpublished"}:
+        return None
+    if str(binding.get("algorithm_revision") or "") != str(current_algorithm_revision):
+        return None
+    if str(binding.get("mode") or "") not in {str(value) for value in allowed_modes}:
+        return None
+    scope = binding.get("scope")
+    scope = dict(scope) if isinstance(scope, Mapping) else {}
+    # An empty formal revision is meaningful for an unpublished cold start.
+    # Do not replace it with the intermediate parent state revision merely
+    # because the value is falsey. Older incremental checkpoints did not carry
+    # this explicit field, so only absence permits the compatibility fallback.
+    formal_revision = str(
+        scope.get("formal_previous_state_revision")
+        if "formal_previous_state_revision" in scope
+        else scope.get("previous_state_revision")
+        or ""
+    )
+    required_scope = {
+        "symbol": str(symbol),
+        "base_level": str(base_level),
+        "stub": str(stub),
+        "incremental_scope": "pending_only",
+        "baseline_manifest_revision": str(baseline_manifest_revision),
+        "rule_change_checkpoint_revision": str(rule_change_checkpoint_revision),
+    }
+    if formal_revision != str(formal_state_revision):
+        return None
+    if any(str(scope.get(key) or "") != value for key, value in required_scope.items()):
+        return None
+    if progress_status == "running":
+        try:
+            owner_pid = int(progress.get("owner_pid"))
+        except (TypeError, ValueError):
+            return {
+                "rejected": True,
+                "reason": "runtime_snapshot_running_owner_missing",
+                "identity": identity,
+                "directory": directory,
+            }
+        if owner_pid != os.getpid():
+            from chan_recursive_engine.pipeline.publication_transaction import (
+                _process_identity,
+            )
+            if _process_identity(owner_pid).get("alive") is not False:
+                return {
+                    "rejected": True,
+                    "reason": "runtime_snapshot_owner_still_live",
+                    "identity": identity,
+                    "directory": directory,
+                }
+
+    # Snapshot files are the dominant checkpoint cost.  Read and hash one only
+    # after its small binding/progress records prove it can belong to this job.
+    encoded_snapshot = _read_gzip_json_object(directory / "input_snapshot.json.gz")
+    if encoded_snapshot is None:
+        return {
+            "rejected": True,
+            "reason": "runtime_snapshot_checkpoint_binding_invalid",
+            "identity": identity,
+            "directory": directory,
+        }
+    try:
+        snapshot = _decode(encoded_snapshot)
+    except (TypeError, ValueError, ImportError, AttributeError):
+        return {
+            "rejected": True,
+            "reason": "runtime_snapshot_checkpoint_binding_invalid",
+            "identity": identity,
+            "directory": directory,
+        }
+    if not isinstance(snapshot, Mapping):
+        return {
+            "rejected": True,
+            "reason": "runtime_snapshot_checkpoint_binding_invalid",
+            "identity": identity,
+            "directory": directory,
+        }
+    try:
+        snapshot_identity = _digest(snapshot)
+    except (TypeError, ValueError, KeyError):
+        snapshot_identity = ""
+    if str(binding.get("input_revision") or "") != snapshot_identity:
+        return {
+            "rejected": True,
+            "reason": "runtime_snapshot_checkpoint_binding_invalid",
+            "identity": identity,
+            "directory": directory,
+        }
+    rows = snapshot.get("l0_segments")
+    if not isinstance(rows, (list, tuple)) or not rows or any(
+        not isinstance(row, Mapping) for row in rows
+    ):
+        return None
+    safe, reason = _runtime_snapshot_clock_is_append_safe(
+        snapshot,
+        current_snapshot,
+        base_level=base_level,
+    )
+    if not safe:
+        return {
+            "rejected": True,
+            "reason": reason,
+            "identity": identity,
+            "directory": directory,
+        }
+    clock = snapshot.get("market_clock")
+    clock = dict(clock) if isinstance(clock, Mapping) else {}
+    return {
+        "identity": identity,
+        "directory": directory,
+        "binding": binding,
+        "scope": scope,
+        "progress": progress,
+        "snapshot": snapshot,
+        "latest_closed_time": str(clock.get("latest_closed_time") or ""),
+        "parent_identity": str(scope.get("parent_snapshot_identity") or ""),
+    }
+
+
+def _find_pending_runtime_checkpoint(
+    checkpoint_root: Path | str | None,
+    **kwargs,
+) -> dict[str, Any] | None:
+    if not checkpoint_root:
+        return None
+    root = Path(checkpoint_root)
+    if not root.is_dir():
+        return None
+    candidates: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    for directory in root.iterdir():
+        candidate = _load_runtime_checkpoint_candidate(directory, **kwargs)
+        if candidate is None:
+            continue
+        if candidate.get("rejected"):
+            rejected.append(candidate)
+        else:
+            candidates.append(candidate)
+    if not candidates:
+        if rejected:
+            reasons = ",".join(
+                sorted({str(row.get("reason") or "unknown") for row in rejected})
+            )
+            raise RuntimeError(f"pending_runtime_snapshot_rejected:{reasons}")
+        return None
+    referenced = {
+        str(candidate.get("parent_identity") or "")
+        for candidate in candidates
+        if candidate.get("parent_identity")
+    }
+    leaves = [candidate for candidate in candidates if candidate["identity"] not in referenced]
+    pool = leaves or candidates
+    return sorted(
+        pool,
+        key=lambda row: (str(row.get("latest_closed_time") or ""), str(row["identity"])),
+    )[0]
+
+
+def _validate_unpublished_runtime_outcome(
+    outcome: Mapping[str, Any],
+    *,
+    input_rows: Sequence[Mapping[str, Any]],
+    symbol: str,
+    base_level: str,
+    algorithm_revision: str,
+) -> dict[str, Any]:
+    bundle = outcome.get("bundle")
+    next_state = outcome.get("next_state")
+    if not isinstance(bundle, Mapping) or not isinstance(next_state, Mapping):
+        raise RuntimeError("pending_runtime_snapshot_outcome_missing")
+    validation = validate_l0_to_l4_sidepath_bundle(bundle)
+    if not bool(validation.get("passed")):
+        raise SidepathContractFailure(
+            "pending runtime snapshot contract failed: "
+            + "; ".join(str(value) for value in validation.get("errors") or [])
+        )
+    state_validation = validate_same_level_state(
+        next_state,
+        input_rows,
+        symbol=symbol,
+        base_level=base_level,
+        algorithm_revision=algorithm_revision,
+        output_scope=MT5_L2_OUTPUT_SCOPE,
+    )
+    if not bool(state_validation.get("valid")) or bool(state_validation.get("append_only")):
+        raise RuntimeError(
+            "pending_runtime_snapshot_state_invalid:"
+            + str(state_validation.get("reason") or "not_exact_input")
+        )
+    return {
+        "contract_validation": dict(validation),
+        "state_validation": dict(state_validation),
+    }
+
+
+def _write_verified_unpublished_outcome(
+    directory: Path,
+    *,
+    identity: str,
+    binding: Mapping[str, Any],
+    outcome: Mapping[str, Any],
+    validation: Mapping[str, Any],
+) -> None:
+    core = {
+        "schema_version": _UNPUBLISHED_RUNTIME_OUTCOME_SCHEMA,
+        "checkpoint_identity": str(identity),
+        "binding_revision": _canonical_revision(binding),
+        "outcome": dict(outcome),
+        "validation": dict(validation),
+    }
+    payload = {**core, "revision": _canonical_revision(core)}
+    _atomic_write_gzip_json(directory / "verified_unpublished.json.gz", payload)
+
+
+def _load_verified_unpublished_outcome(
+    directory: Path,
+    *,
+    identity: str,
+    binding: Mapping[str, Any],
+    input_rows: Sequence[Mapping[str, Any]],
+    symbol: str,
+    base_level: str,
+    algorithm_revision: str,
+) -> dict[str, Any]:
+    payload = _read_gzip_json_object(directory / "verified_unpublished.json.gz")
+    if payload is None:
+        raise RuntimeError("pending_runtime_parent_verified_outcome_missing")
+    core = {key: value for key, value in payload.items() if key != "revision"}
+    if (
+        str(payload.get("schema_version") or "") != _UNPUBLISHED_RUNTIME_OUTCOME_SCHEMA
+        or str(payload.get("checkpoint_identity") or "") != str(identity)
+        or str(payload.get("binding_revision") or "") != _canonical_revision(binding)
+        or str(payload.get("revision") or "") != _canonical_revision(core)
+    ):
+        raise RuntimeError("pending_runtime_parent_verified_outcome_binding_invalid")
+    outcome = payload.get("outcome")
+    if not isinstance(outcome, Mapping):
+        raise RuntimeError("pending_runtime_parent_verified_outcome_invalid")
+    _validate_unpublished_runtime_outcome(
+        outcome,
+        input_rows=input_rows,
+        symbol=symbol,
+        base_level=base_level,
+        algorithm_revision=algorithm_revision,
+    )
+    return dict(outcome)
+
+
 def _run_sidepath_high_level_unlocked(
     l0_segments: Sequence[Mapping[str, Any]],
     *,
@@ -1928,15 +2650,19 @@ def _run_sidepath_high_level_unlocked(
     force_full: bool = False,
     previous_state: Mapping[str, Any] | None = None,
     kline_snapshot: Any | None = None,
+    _closed_klines_proven: bool = False,
     incremental_window_start: str | None = None,
     rule_change_rebaseline: bool = False,
+    _search_runtime_options: Mapping[str, Any] | None = None,
     _progress_callback=None,
+    _native_history_loader=None,
 ) -> dict[str, Any]:
     engine = resolve_higher_level_engine(mode)
     authoritative = _authoritative_engine(engine)
     symbol_dir = Path(symbol_dir)
     mt5_dir = Path(mt5_dir)
     sidepath_stage_timing = _new_sidepath_stage_timing()
+    runtime_recovery_checkpoint_dirs: list[Path] = []
 
     def _report_stage(stage: str) -> None:
         if callable(_progress_callback):
@@ -1953,10 +2679,11 @@ def _run_sidepath_high_level_unlocked(
     effective_force_full = bool(
         force_full
         or str(update_mode or "").lower()
-        in {"full", "forced_full", "forced_full_recompute"}
+        in {"full", "recovery_full", "forced_full", "forced_full_recompute"}
     )
 
     state_path = symbol_dir / f"{stub}_L0_to_L4_sidepath_state.json"
+    state_loaded_from_disk = not isinstance(previous_state, Mapping)
     previous_state = (
         dict(previous_state)
         if isinstance(previous_state, Mapping)
@@ -1978,9 +2705,21 @@ def _run_sidepath_high_level_unlocked(
         ).strip().lower()
         == "legacy_compatible"
     )
+    from chan_recursive_engine._release import R4F_ENABLED
+    from chan_recursive_engine.pipeline.frozen_pending_incremental import PENDING_ONLY_POLICY
+    is_existing_pending_only = bool(
+        not rule_change_rebaseline
+        and not effective_force_full
+        and os.environ.get("CHAN_INCREMENTAL_SCOPE", "").strip().lower() == "pending_only"
+        and previous_state is not None
+        and str(previous_state.get("incremental_scope") or "") == "pending_only"
+        and str(previous_state.get("processing_policy") or "") == (
+            PENDING_ONLY_POLICY if R4F_ENABLED else "frozen_completed_pending_only_v1"
+        )
+    )
     tail_scope_baseline = None
     initializing_formal_baseline = False
-    if tail_scope_enabled:
+    if tail_scope_enabled and not is_existing_pending_only:
         tail_scope_baseline_path = (
             symbol_dir
             / SIDEPATH_AUDIT_DIRNAME
@@ -1996,31 +2735,30 @@ def _run_sidepath_high_level_unlocked(
             # and publication transaction as any other full computation.
             # Missing/corrupt evidence of an existing formal run must still
             # fail closed; forcing a full run cannot erase that distinction.
-            formal_history_paths = [
-                state_path,
-                symbol_dir / f"{stub}_L0_to_L4_manifest.json",
-                symbol_dir / f"{stub}_L0_to_L4_full.json",
-                symbol_dir / f"{stub}_L0_to_L4_publication_receipt.json",
-                symbol_dir / f"{stub}_generation.json",
-                symbol_dir / f"{stub}_sync_receipt.json",
-                *(
-                    symbol_dir / f"{stub}_{level}{suffix}.json"
-                    for level in SUPPORTED_LEVELS
-                    for suffix in ("", "_full", "_centers")
-                ),
-            ]
-            audit_dir = tail_scope_baseline_path.parent
-            has_formal_history = bool(
-                previous_state is not None
-                or any(path.exists() for path in formal_history_paths)
-                or (audit_dir.exists() and any(audit_dir.iterdir()))
+            summary = _load_json_object(symbol_dir / f"{stub}_cache_summary.json") or {}
+            initialization = classify_formal_initialization_state(
+                symbol_dir=symbol_dir,
+                mt5_dir=mt5_dir,
+                stub=stub,
+                cache_present=bool(int(summary.get("total_rows") or 0)),
+                previous_l2_segments=[],
             )
+            has_formal_history = initialization["state"] not in {
+                NO_CACHE_NO_FORMAL,
+                CACHE_ONLY_NO_FORMAL,
+            }
             initializing_formal_baseline = bool(
                 effective_force_full
                 and not tail_scope_baseline_path.exists()
                 and not has_formal_history
             )
             if not initializing_formal_baseline:
+                if initialization["state"] == DAMAGED_FORMAL_HISTORY:
+                    issues = ",".join(initialization.get("issues") or ["unknown"])
+                    error = RuntimeError(f"damaged_formal_history_recovery_forbidden:{issues}")
+                    error.failure_class = "corrupt_formal_state"
+                    error.initialization = initialization
+                    raise error
                 raise RuntimeError(
                     "V26 runtime requires a readable frozen formal baseline: "
                     f"{tail_scope_baseline_path}"
@@ -2032,12 +2770,19 @@ def _run_sidepath_high_level_unlocked(
         )
 
     frozen_baseline_proof = None
+    pending_checkpoint_verified = False
     if os.environ.get("CHAN_INCREMENTAL_SCOPE", "").strip().lower() == "pending_only" and previous_state is not None:
         frozen_baseline_proof = _verify_pending_checkpoint(
             symbol_dir=symbol_dir, mt5_dir=mt5_dir, stub=stub,
             previous_state=previous_state, baseline_bundle=tail_scope_baseline,
+            state_loaded_from_disk=state_loaded_from_disk,
         )
-    current_algorithm_revision = sidepath_algorithm_revision()
+        # A state already migrated to pending_only intentionally needs no
+        # first-migration proof, but the function above still verified its
+        # receipt, manifest, state and required file bindings. Keep that fact
+        # separate from the optional migration payload.
+        pending_checkpoint_verified = True
+    current_algorithm_revision = mt5_sidepath_algorithm_revision()
     expected_algorithm_revision = str(
         os.environ.get("CHAN_EXPECTED_ALGORITHM_REVISION") or ""
     )
@@ -2072,23 +2817,23 @@ def _run_sidepath_high_level_unlocked(
         audit_dir / f"{stub}_L0_to_L4_sidepath_manifest.json"
     ) or {}
     signal_refresh_state: dict[str, Any] | None = None
-    prior_fractal_state = _load_json_object(symbol_dir / f"{stub}_fractal_bsp_state.json") or {}
-    anchor_recovery_pending = _fractal_anchor_recovery_pending(prior_fractal_state)
 
+    pending_only_noop_checked = False
     if (
         not effective_force_full
         and os.environ.get("CHAN_INCREMENTAL_SCOPE", "").strip().lower() == "pending_only"
         and str((previous_state or {}).get("incremental_scope") or "") == "pending_only"
     ):
+        pending_only_noop_checked = True
         proof_valid, official_manifest, current_state, receipt = _cache_proof_is_valid(
             symbol_dir=symbol_dir, mt5_dir=mt5_dir, audit_dir=audit_dir, stub=stub,
             current_input_revision=current_input_revision,
             current_market_input_revision=current_market_input_revision,
+            preloaded_state=previous_state if state_loaded_from_disk else None,
         )
         if (
             proof_valid
             and _bsp_receipt_rules_are_current(receipt)
-            and not anchor_recovery_pending
             and str(current_state.get("algorithm_revision") or "") == current_algorithm_revision
             and str(official_manifest.get("algorithm_revision") or "") == current_algorithm_revision
             and str(current_state.get("revision") or "") == str(receipt.get("state_revision") or "")
@@ -2105,7 +2850,7 @@ def _run_sidepath_high_level_unlocked(
                 sidepath_stage_timing=sidepath_stage_timing,
                 contract_validation_calls=contract_validation_counter[0],
             )
-        if (proof_valid and (not _bsp_receipt_rules_are_current(receipt) or anchor_recovery_pending)
+        if (proof_valid and not _bsp_receipt_rules_are_current(receipt)
                 and str(current_state.get("algorithm_revision") or "") == current_algorithm_revision
                 and str(official_manifest.get("algorithm_revision") or "") == current_algorithm_revision
                 and str(current_state.get("revision") or "") == str(receipt.get("state_revision") or "")):
@@ -2117,6 +2862,7 @@ def _run_sidepath_high_level_unlocked(
     # complete state/manifest/receipt/file proof independently pass.
     if (
         not effective_force_full
+        and not pending_only_noop_checked
         and tail_scope_enabled
         and isinstance(tail_scope_baseline, Mapping)
     ):
@@ -2136,6 +2882,7 @@ def _run_sidepath_high_level_unlocked(
             symbol=symbol,
             base_level=base_level,
             algorithm_revision=current_algorithm_revision,
+            output_scope=MT5_L2_OUTPUT_SCOPE,
         )
         baseline_manifest = tail_scope_baseline.get("manifest")
         baseline_manifest = (
@@ -2166,8 +2913,7 @@ def _run_sidepath_high_level_unlocked(
                 "contract_validation",
                 baseline_validation_started,
             )
-        if (bool(baseline_validation.get("passed")) and _bsp_receipt_rules_are_current(receipt)
-                and not anchor_recovery_pending):
+        if baseline_validation.get("passed") and _bsp_receipt_rules_are_current(receipt):
             return _build_sidepath_cache_hit_result(
                 engine=engine,
                 authoritative=authoritative,
@@ -2191,13 +2937,75 @@ def _run_sidepath_high_level_unlocked(
                 contract_validation_calls=contract_validation_counter[0],
             )
         if (bool(baseline_validation.get("passed"))
-                and (not _bsp_receipt_rules_are_current(receipt) or anchor_recovery_pending)
+                and not _bsp_receipt_rules_are_current(receipt)
                 and (os.environ.get("CHAN_INCREMENTAL_SCOPE", "").strip().lower() != "pending_only"
                      or str(current_state.get("incremental_scope") or "") == "pending_only")):
             signal_refresh_state = deepcopy(current_state)
     _report_stage("authoritative_outcome")
     authoritative_started = time.perf_counter()
     from chan_recursive_engine.pipeline.v26_tail_scope import use_cold_full_initialization, use_rule_change_rebaseline
+    frontier_wait_path = symbol_dir / SIDEPATH_FAILURE_DIAGNOSTICS_DIRNAME / f"{stub}_market_frontier_wait.json"
+    waiting_state_path = symbol_dir / SIDEPATH_FAILURE_DIAGNOSTICS_DIRNAME / f"{stub}_market_frontier_wait_state.json"
+    waiting_checkpoint_paths = (state_path, symbol_dir / f"{stub}_L0_to_L4_publication_receipt.json")
+    frontier_wait_binding = None
+    if pending_checkpoint_verified and signal_refresh_state is None and not _search_runtime_options:
+        frontier_wait_binding = {
+            "algorithm_revision": current_algorithm_revision,
+            "previous_state_revision": str(previous_state.get("revision") or ""),
+            "physical_l0_revision": current_input_revision,
+            "incremental_window_start": str(incremental_window_start or ""),
+            "force_full": effective_force_full,
+            "rule_change_rebaseline": rule_change_rebaseline,
+            # A blocked full replay can still refresh the observer journals
+            # when closed bars advance without changing the physical L0.
+            "market_input_revision": current_market_input_revision if rule_change_rebaseline else "",
+        }
+        last_wait = _load_json_object(frontier_wait_path) or {}
+        verified_wait = load_waiting(
+            binding=frontier_wait_binding, previous_state=previous_state,
+            checkpoint_verified=pending_checkpoint_verified,
+            checkpoint_paths=waiting_checkpoint_paths, checkpoint_path=waiting_state_path,
+            market_revision=current_market_input_revision,
+        )
+        if verified_wait is not None:
+            raise verified_wait
+        if (
+            last_wait.get("binding") == frontier_wait_binding
+            and classify_failure(
+                last_wait.get("error") or "",
+                exception_type=str(last_wait.get("exception_type") or ""),
+            ) == MARKET_FRONTIER_BLOCKED
+            # Old string-only observations need one real classifier rejection
+            # before they can become a source-bound operational waiting state.
+            and not str(last_wait.get("error") or "").startswith(
+                "pending_only_stitch_validation_failed:"
+            )
+        ):
+            error_type = (
+                SidepathContractFailure
+                if last_wait.get("exception_type") == "SidepathContractFailure"
+                else RuntimeError
+            )
+            error = error_type(str(last_wait["error"]))
+            error.failure_class = MARKET_FRONTIER_BLOCKED
+            error.stage = "market_frontier_unchanged_input"
+            raise error
+
+    def _remember_frontier_wait(error: RuntimeError) -> None:
+        if frontier_wait_binding is None or classify_failure(
+            error, exception_type=type(error).__name__,
+            explicit_class=str(getattr(error, "failure_class", "") or ""),
+        ) != MARKET_FRONTIER_BLOCKED:
+            return
+        try:
+            _atomic_write_json_file(frontier_wait_path, {
+                "binding": frontier_wait_binding,
+                "exception_type": type(error).__name__,
+                "error": str(error),
+            })
+        except OSError as exc:
+            error.add_note(f"could not persist market frontier wait: {exc}")
+
     if signal_refresh_state is not None:
         # The complete publication proof already binds unchanged structure.
         # Expiring only BSP rules must not invoke V31's full classifier replay.
@@ -2207,21 +3015,721 @@ def _run_sidepath_high_level_unlocked(
             "next_state": signal_refresh_state,
             "update_mode": "stable_noop",
             "requires_full_audit": False,
-            "diagnostics": {"reason": "fractal_anchor_history_pending"
-                            if anchor_recovery_pending else "bsp_rules_revision_refresh"},
+            "diagnostics": {"reason": "bsp_rules_revision_refresh"},
         }
     else:
+        def _compute_authoritative(
+            rows,
+            *,
+            state,
+            full,
+            baseline,
+            window_start,
+            baseline_proof,
+            unpublished_proof=None,
+            unpublished_input_rows=None,
+        ):
+            try:
+                return _authoritative_same_level_outcome(
+                    rows,
+                    symbol=symbol,
+                    base_level=base_level,
+                    previous_state=state,
+                    force_full=full,
+                    tail_scope_baseline=baseline,
+                    incremental_window_start=window_start,
+                    frozen_baseline_proof=baseline_proof,
+                    unpublished_baseline_proof=unpublished_proof,
+                    unpublished_baseline_input_rows=unpublished_input_rows,
+                )
+            except RuntimeError as exc:
+                if rows is l0_segments and state is previous_state:
+                    _remember_frontier_wait(exc)
+                    if frontier_wait_binding is not None:
+                        waiting = create_waiting(
+                            exc, binding=frontier_wait_binding, previous_state=previous_state,
+                            checkpoint_verified=pending_checkpoint_verified,
+                            checkpoint_paths=waiting_checkpoint_paths, checkpoint_path=waiting_state_path,
+                            market_revision=current_market_input_revision,
+                        )
+                        if waiting is not None:
+                            raise waiting from exc
+                raise
+
         with use_cold_full_initialization(enabled=initializing_formal_baseline), use_rule_change_rebaseline(enabled=rule_change_rebaseline):
-            outcome = _authoritative_same_level_outcome(
-                l0_segments,
-                symbol=symbol,
-                base_level=base_level,
-                previous_state=previous_state,
-                force_full=effective_force_full,
-                tail_scope_baseline=tail_scope_baseline,
-                incremental_window_start=incremental_window_start,
-                frozen_baseline_proof=frozen_baseline_proof,
-            )
+            runtime_options = dict(_search_runtime_options or {})
+            if not runtime_options:
+                outcome = _compute_authoritative(
+                    l0_segments,
+                    state=previous_state,
+                    full=effective_force_full,
+                    baseline=tail_scope_baseline,
+                    window_start=incremental_window_start,
+                    baseline_proof=frozen_baseline_proof,
+                )
+            else:
+                from chan_recursive_engine.pipeline.search_runtime import (
+                    RuntimeBudgetIncomplete,
+                    use_search_runtime,
+                )
+
+                search_mode = (
+                    "rebaseline" if rule_change_rebaseline
+                    else "cold_full" if effective_force_full or initializing_formal_baseline
+                    else "incremental"
+                )
+                raw_mode_budgets = runtime_options.get("mode_budgets_seconds")
+                mode_budgets = dict(raw_mode_budgets) if isinstance(raw_mode_budgets, Mapping) else {}
+
+                def _limit(value):
+                    try:
+                        parsed = float(value)
+                    except (TypeError, ValueError):
+                        return None
+                    return parsed if parsed >= 0.0 else None
+
+                limits = [
+                    value for value in (
+                        _limit(runtime_options.get("total_timeout_seconds")),
+                        _limit(mode_budgets.get(search_mode)),
+                    ) if value is not None
+                ]
+                job_timeout = _limit(runtime_options.get("job_analysis_timeout_seconds"))
+                analysis_elapsed = _limit(runtime_options.get("analysis_elapsed_seconds"))
+                job_started = _limit(runtime_options.get("job_started_monotonic"))
+                reserve = _limit(runtime_options.get("postprocess_reserve_seconds")) or 0.0
+                if job_timeout is not None and analysis_elapsed is not None:
+                    limits.append(max(0.0, job_timeout - analysis_elapsed - reserve))
+                elif job_timeout is not None and job_started is not None:
+                    # Backward-compatible fallback for older launchers. New
+                    # callers pass analysis_elapsed_seconds so broker-fetch
+                    # wall time is not charged twice against analysis.
+                    limits.append(max(0.0, job_timeout - (time.monotonic() - job_started) - reserve))
+                if not limits:
+                    raise ValueError("sidepath_search_budget_missing")
+                budget_seconds = min(limits)
+                checkpoint_root = runtime_options.get("checkpoint_root")
+                if budget_seconds <= 0.0:
+                    raise RuntimeBudgetIncomplete(
+                        "search_runtime_before_start",
+                        "",
+                        reason="job_budget_exhausted",
+                    )
+
+                # The search and checkpoint identity consume the same pinned
+                # snapshot. A newer input cannot replay unfinished old work.
+                pinned_rows = tuple(deepcopy(dict(row)) for row in l0_segments)
+                pinned_klines = tuple(
+                    deepcopy(dict(row)) for row in (klines or [])
+                    if isinstance(row, Mapping)
+                )
+                pinned_terminal_source = (
+                    deepcopy(dict(terminal_source))
+                    if isinstance(terminal_source, Mapping)
+                    else None
+                )
+                search_input_snapshot = {
+                    "l0_segments": pinned_rows,
+                    "closed_klines": pinned_klines,
+                    "terminal_source": pinned_terminal_source,
+                    "market_clock": {
+                        "market_input_revision": current_market_input_revision,
+                        "latest_closed_time": str(
+                            (pinned_klines[-1].get("time") if pinned_klines else "") or ""
+                        ),
+                        "closed_merkle_revision": str(
+                            getattr(
+                                getattr(kline_snapshot, "proof", None),
+                                "closed_merkle_revision",
+                                "",
+                            ) or ""
+                        ),
+                    },
+                }
+                baseline_manifest = (
+                    dict(tail_scope_baseline.get("manifest") or {})
+                    if isinstance(tail_scope_baseline, Mapping)
+                    else {}
+                )
+                rule_change_checkpoint_revision = (
+                    _canonical_revision(rule_change_plan)
+                    if isinstance(rule_change_plan, Mapping)
+                    else ""
+                )
+                scope_binding = {
+                    "symbol": str(symbol),
+                    "base_level": str(base_level),
+                    "stub": str(stub),
+                    "incremental_scope": str(os.environ.get("CHAN_INCREMENTAL_SCOPE") or ""),
+                    "output_scope": MT5_L2_OUTPUT_SCOPE,
+                    "incremental_window_start": str(incremental_window_start or ""),
+                    "previous_state_revision": str((previous_state or {}).get("revision") or ""),
+                    "baseline_manifest_revision": str(baseline_manifest.get("revision") or ""),
+                    "rule_change_checkpoint_revision": rule_change_checkpoint_revision,
+                }
+
+                def _search_observer(event):
+                    if callable(_progress_callback):
+                        try:
+                            _progress_callback("sidepath_search_runtime", search_runtime=dict(event))
+                        except Exception:
+                            pass
+
+                budget_started = time.monotonic()
+
+                def _remaining_budget() -> float:
+                    return max(0.0, budget_seconds - (time.monotonic() - budget_started))
+
+                def _unpublished_formal_identity() -> dict[str, Any]:
+                    if search_mode == "cold_full":
+                        return {
+                            "kind": "cold_full_no_formal",
+                            "baseline_manifest_revision": "",
+                        }
+                    if search_mode == "rebaseline":
+                        return {
+                            "kind": "rule_change_rebaseline",
+                            "baseline_manifest_revision": str(
+                                (rule_change_plan or {}).get(
+                                    "verified_baseline_manifest_revision"
+                                )
+                                or ""
+                            ),
+                            "receipt_revision": str(
+                                (rule_change_plan or {}).get(
+                                    "previous_receipt_revision"
+                                )
+                                or ""
+                            ),
+                        }
+                    raise RuntimeError("pending_runtime_unpublished_root_mode_invalid")
+
+                def _load_completed_unpublished_chain(
+                    candidate: Mapping[str, Any],
+                    *,
+                    seen: frozenset[str] = frozenset(),
+                ) -> tuple[
+                    dict[str, Any],
+                    tuple[dict[str, Any], ...],
+                    Any,
+                    list[str],
+                ]:
+                    """Rebuild live proof authority from a verified parent chain."""
+                    from chan_recursive_engine.pipeline.frozen_pending_incremental import (
+                        prepare_unpublished_baseline,
+                    )
+                    from chan_recursive_engine.pipeline.search_runtime import (
+                        checkpoint_directory,
+                    )
+
+                    identity = str(candidate.get("identity") or "")
+                    if not identity or identity in seen:
+                        raise RuntimeError("pending_runtime_parent_checkpoint_cycle")
+                    rows = tuple(
+                        deepcopy(dict(row))
+                        for row in (candidate.get("snapshot") or {}).get(
+                            "l0_segments"
+                        )
+                        or []
+                    )
+                    if not rows:
+                        raise RuntimeError("pending_runtime_parent_input_missing")
+                    outcome = _load_verified_unpublished_outcome(
+                        Path(candidate["directory"]),
+                        identity=identity,
+                        binding=candidate["binding"],
+                        input_rows=rows,
+                        symbol=symbol,
+                        base_level=base_level,
+                        algorithm_revision=current_algorithm_revision,
+                    )
+                    state = outcome.get("next_state")
+                    if not isinstance(state, Mapping):
+                        raise RuntimeError("pending_runtime_parent_state_missing")
+                    parent_identity = str(candidate.get("parent_identity") or "")
+                    mode = str((candidate.get("binding") or {}).get("mode") or "")
+                    if not parent_identity:
+                        if mode not in {"cold_full", "rebaseline"}:
+                            raise RuntimeError("pending_runtime_unpublished_root_mode_invalid")
+                        proof = prepare_unpublished_baseline(
+                            outcome,
+                            rows,
+                            symbol=symbol,
+                            base_level=base_level,
+                            algorithm_revision=current_algorithm_revision,
+                            mode=mode,
+                            scope_binding=candidate["scope"],
+                            formal_baseline_identity=_unpublished_formal_identity(),
+                        )
+                        return dict(outcome), rows, proof, [identity]
+
+                    parent_directory = checkpoint_directory(
+                        checkpoint_root,
+                        parent_identity,
+                    )
+                    parent_candidate = _load_runtime_checkpoint_candidate(
+                        parent_directory,
+                        current_algorithm_revision=current_algorithm_revision,
+                        current_snapshot=search_input_snapshot,
+                        symbol=symbol,
+                        base_level=base_level,
+                        stub=stub,
+                        formal_state_revision=str(
+                            (previous_state or {}).get("revision") or ""
+                        ),
+                        baseline_manifest_revision=str(
+                            baseline_manifest.get("revision") or ""
+                        ),
+                        allowed_modes=("cold_full", "rebaseline", "incremental"),
+                        rule_change_checkpoint_revision=rule_change_checkpoint_revision,
+                    )
+                    if not parent_candidate or parent_candidate.get("rejected"):
+                        raise RuntimeError("pending_runtime_parent_checkpoint_invalid")
+                    (
+                        parent_outcome,
+                        parent_rows,
+                        parent_proof,
+                        chain,
+                    ) = _load_completed_unpublished_chain(
+                        parent_candidate,
+                        seen=seen | {identity},
+                    )
+                    parent_state = parent_outcome.get("next_state")
+                    if not isinstance(parent_state, Mapping) or str(
+                        parent_state.get("revision") or ""
+                    ) != str(
+                        (candidate.get("scope") or {}).get(
+                            "intermediate_state_revision"
+                        )
+                        or ""
+                    ):
+                        raise RuntimeError("pending_runtime_parent_state_binding_invalid")
+                    append_validation = validate_same_level_state(
+                        parent_state,
+                        rows,
+                        symbol=symbol,
+                        base_level=base_level,
+                        algorithm_revision=current_algorithm_revision,
+                        output_scope=MT5_L2_OUTPUT_SCOPE,
+                    )
+                    parent_transition = _runtime_same_count_live_tail_transition(
+                        append_validation,
+                        parent_candidate["snapshot"],
+                        candidate["snapshot"],
+                        base_level=base_level,
+                    )
+                    if not (
+                        (
+                            bool(append_validation.get("valid"))
+                            and bool(append_validation.get("append_only"))
+                        )
+                        or bool(
+                            (parent_transition or {}).get("requires_recompute")
+                        )
+                    ):
+                        raise RuntimeError(
+                            "pending_runtime_parent_source_chain_invalid:"
+                            + str(append_validation.get("reason") or "not_append_only")
+                        )
+                    proof = prepare_unpublished_baseline(
+                        outcome,
+                        rows,
+                        symbol=symbol,
+                        base_level=base_level,
+                        algorithm_revision=current_algorithm_revision,
+                        mode="incremental",
+                        scope_binding=candidate["scope"],
+                        formal_baseline_identity=_unpublished_formal_identity(),
+                        parent_proof=parent_proof,
+                    )
+                    return dict(outcome), rows, proof, [*chain, identity]
+
+                pending_checkpoint = None
+                pending_snapshot_eligible = bool(
+                    (
+                        search_mode == "incremental"
+                        and isinstance(previous_state, Mapping)
+                        and isinstance(tail_scope_baseline, Mapping)
+                        and pending_checkpoint_verified
+                    )
+                    or (search_mode == "cold_full" and initializing_formal_baseline)
+                    or (
+                        search_mode == "rebaseline"
+                        and isinstance(previous_state, Mapping)
+                        and isinstance(tail_scope_baseline, Mapping)
+                        and isinstance(rule_change_plan, Mapping)
+                    )
+                )
+                if pending_snapshot_eligible:
+                    pending_checkpoint = _find_pending_runtime_checkpoint(
+                        checkpoint_root,
+                        current_algorithm_revision=current_algorithm_revision,
+                        current_snapshot=search_input_snapshot,
+                        symbol=symbol,
+                        base_level=base_level,
+                        stub=stub,
+                        formal_state_revision=str((previous_state or {}).get("revision") or ""),
+                        baseline_manifest_revision=str(baseline_manifest.get("revision") or ""),
+                        allowed_modes=tuple(dict.fromkeys((search_mode, "incremental"))),
+                        rule_change_checkpoint_revision=rule_change_checkpoint_revision,
+                    )
+
+                recovery_chain: list[str] = []
+                if pending_checkpoint is not None:
+                    candidate_snapshot = dict(pending_checkpoint["snapshot"])
+                    candidate_rows = tuple(
+                        deepcopy(dict(row))
+                        for row in candidate_snapshot.get("l0_segments") or []
+                    )
+                    candidate_scope = dict(pending_checkpoint["scope"])
+                    candidate_mode = str(
+                        pending_checkpoint["binding"].get("mode") or ""
+                    )
+                    candidate_state: Mapping[str, Any] | None = previous_state
+                    candidate_baseline = tail_scope_baseline
+                    candidate_unpublished_proof = None
+                    candidate_unpublished_rows = None
+                    parent_identity = str(pending_checkpoint.get("parent_identity") or "")
+                    if parent_identity:
+                        from chan_recursive_engine.pipeline.search_runtime import checkpoint_directory
+                        parent_directory = checkpoint_directory(checkpoint_root, parent_identity)
+                        parent_candidate = _load_runtime_checkpoint_candidate(
+                            parent_directory,
+                            current_algorithm_revision=current_algorithm_revision,
+                            current_snapshot=search_input_snapshot,
+                            symbol=symbol,
+                            base_level=base_level,
+                            stub=stub,
+                            formal_state_revision=str((previous_state or {}).get("revision") or ""),
+                            baseline_manifest_revision=str(baseline_manifest.get("revision") or ""),
+                            allowed_modes=("cold_full", "rebaseline", "incremental"),
+                            rule_change_checkpoint_revision=rule_change_checkpoint_revision,
+                        )
+                        if not parent_candidate or parent_candidate.get("rejected"):
+                            raise RuntimeError("pending_runtime_parent_checkpoint_invalid")
+                        if search_mode in {"cold_full", "rebaseline"}:
+                            (
+                                parent_outcome,
+                                parent_rows,
+                                candidate_unpublished_proof,
+                                parent_chain,
+                            ) = _load_completed_unpublished_chain(parent_candidate)
+                            candidate_baseline = parent_outcome["bundle"]
+                            candidate_unpublished_rows = parent_rows
+                            recovery_chain.extend(parent_chain)
+                            runtime_recovery_checkpoint_dirs.extend(
+                                Path(checkpoint_directory(checkpoint_root, identity))
+                                for identity in parent_chain
+                            )
+                        else:
+                            parent_rows = tuple(
+                                deepcopy(dict(row))
+                                for row in parent_candidate["snapshot"].get(
+                                    "l0_segments"
+                                )
+                                or []
+                            )
+                            parent_outcome = _load_verified_unpublished_outcome(
+                                parent_directory,
+                                identity=parent_identity,
+                                binding=parent_candidate["binding"],
+                                input_rows=parent_rows,
+                                symbol=symbol,
+                                base_level=base_level,
+                                algorithm_revision=current_algorithm_revision,
+                            )
+                            recovery_chain.append(parent_identity)
+                        parent_state = parent_outcome.get("next_state")
+                        if not isinstance(parent_state, Mapping) or str(
+                            parent_state.get("revision") or ""
+                        ) != str(candidate_scope.get("intermediate_state_revision") or ""):
+                            raise RuntimeError("pending_runtime_parent_state_binding_invalid")
+                        candidate_state = parent_state
+                        if (
+                            search_mode == "incremental"
+                            and parent_state.get("unpublished_baseline_binding")
+                        ):
+                            candidate_baseline = None
+
+                    candidate_budget = _remaining_budget()
+                    if candidate_budget <= 0.0:
+                        raise RuntimeBudgetIncomplete(
+                            "pending_runtime_snapshot_before_resume",
+                            str(pending_checkpoint["directory"]),
+                            reason="job_budget_exhausted",
+                        )
+                    with use_cold_full_initialization(
+                        enabled=candidate_mode == "cold_full"
+                    ), use_rule_change_rebaseline(
+                        enabled=candidate_mode == "rebaseline"
+                    ):
+                        with use_search_runtime(
+                            input_rows=candidate_snapshot,
+                            algorithm_revision=current_algorithm_revision,
+                            mode=candidate_mode,
+                            scope_binding=candidate_scope,
+                            budget_seconds=candidate_budget,
+                            checkpoint_root=checkpoint_root,
+                            observer=_search_observer,
+                        ) as candidate_runtime:
+                            candidate_outcome = _compute_authoritative(
+                                candidate_rows,
+                                state=candidate_state,
+                                full=candidate_mode in {"cold_full", "rebaseline"},
+                                baseline=candidate_baseline,
+                                window_start=str(
+                                    candidate_scope.get("incremental_window_start") or ""
+                                ) or None,
+                                baseline_proof=frozen_baseline_proof,
+                                unpublished_proof=candidate_unpublished_proof,
+                                unpublished_input_rows=candidate_unpublished_rows,
+                            )
+                    candidate_validation = _validate_unpublished_runtime_outcome(
+                        candidate_outcome,
+                        input_rows=candidate_rows,
+                        symbol=symbol,
+                        base_level=base_level,
+                        algorithm_revision=current_algorithm_revision,
+                    )
+                    if candidate_runtime.directory is None:
+                        raise RuntimeError("pending_runtime_checkpoint_directory_missing")
+                    _write_verified_unpublished_outcome(
+                        Path(candidate_runtime.directory),
+                        identity=candidate_runtime.identity,
+                        binding=candidate_runtime.binding,
+                        outcome=candidate_outcome,
+                        validation=candidate_validation,
+                    )
+                    recovery_chain.append(candidate_runtime.identity)
+                    runtime_recovery_checkpoint_dirs.append(Path(candidate_runtime.directory))
+
+                    candidate_next_state = candidate_outcome.get("next_state")
+                    append_validation = validate_same_level_state(
+                        candidate_next_state,
+                        pinned_rows,
+                        symbol=symbol,
+                        base_level=base_level,
+                        algorithm_revision=current_algorithm_revision,
+                        output_scope=MT5_L2_OUTPUT_SCOPE,
+                    )
+                    live_tail_transition = _runtime_same_count_live_tail_transition(
+                        append_validation,
+                        candidate_snapshot,
+                        search_input_snapshot,
+                        base_level=base_level,
+                    )
+                    if (
+                        not bool(append_validation.get("valid"))
+                        and live_tail_transition is None
+                    ):
+                        raise RuntimeError(
+                            "pending_runtime_snapshot_append_source_invalid:"
+                            + str(append_validation.get("reason") or "unknown")
+                        )
+                    requires_recompute = bool(
+                        append_validation.get("append_only")
+                    ) or bool(
+                        (live_tail_transition or {}).get("requires_recompute")
+                    )
+                    if not requires_recompute:
+                        outcome = candidate_outcome
+                    else:
+                        from chan_recursive_engine.pipeline.frozen_pending_incremental import (
+                            PENDING_ONLY_POLICY,
+                            prepare_unpublished_baseline,
+                        )
+                        current_baseline = tail_scope_baseline
+                        current_unpublished_proof = None
+                        current_unpublished_rows = None
+                        if str(candidate_next_state.get("processing_policy") or "") != PENDING_ONLY_POLICY:
+                            formal_identity = (
+                                {
+                                    "kind": "cold_full_no_formal",
+                                    "baseline_manifest_revision": "",
+                                }
+                                if candidate_mode == "cold_full"
+                                else {
+                                    "kind": "rule_change_rebaseline",
+                                    "baseline_manifest_revision": str(
+                                        (rule_change_plan or {}).get(
+                                            "verified_baseline_manifest_revision"
+                                        )
+                                        or ""
+                                    ),
+                                    "receipt_revision": str(
+                                        (rule_change_plan or {}).get(
+                                            "previous_receipt_revision"
+                                        )
+                                        or ""
+                                    ),
+                                }
+                            )
+                            current_unpublished_proof = prepare_unpublished_baseline(
+                                candidate_outcome,
+                                candidate_rows,
+                                symbol=symbol,
+                                base_level=base_level,
+                                algorithm_revision=current_algorithm_revision,
+                                mode=candidate_mode,
+                                scope_binding=candidate_scope,
+                                formal_baseline_identity=formal_identity,
+                            )
+                            current_baseline = candidate_outcome["bundle"]
+                            current_unpublished_rows = candidate_rows
+                        elif candidate_next_state.get("unpublished_baseline_binding"):
+                            if search_mode in {"cold_full", "rebaseline"}:
+                                if candidate_unpublished_proof is None:
+                                    raise RuntimeError(
+                                        "pending_runtime_unpublished_parent_proof_missing"
+                                    )
+                                formal_identity = (
+                                    {
+                                        "kind": "cold_full_no_formal",
+                                        "baseline_manifest_revision": "",
+                                    }
+                                    if search_mode == "cold_full"
+                                    else {
+                                        "kind": "rule_change_rebaseline",
+                                        "baseline_manifest_revision": str(
+                                            (rule_change_plan or {}).get(
+                                                "verified_baseline_manifest_revision"
+                                            )
+                                            or ""
+                                        ),
+                                        "receipt_revision": str(
+                                            (rule_change_plan or {}).get(
+                                                "previous_receipt_revision"
+                                            )
+                                            or ""
+                                        ),
+                                    }
+                                )
+                                current_unpublished_proof = prepare_unpublished_baseline(
+                                    candidate_outcome,
+                                    candidate_rows,
+                                    symbol=symbol,
+                                    base_level=base_level,
+                                    algorithm_revision=current_algorithm_revision,
+                                    mode="incremental",
+                                    scope_binding=candidate_scope,
+                                    formal_baseline_identity=formal_identity,
+                                    parent_proof=candidate_unpublished_proof,
+                                )
+                                current_baseline = candidate_outcome["bundle"]
+                                current_unpublished_rows = candidate_rows
+                            else:
+                                current_baseline = None
+                        current_budget = _remaining_budget()
+                        if current_budget <= 0.0:
+                            raise RuntimeBudgetIncomplete(
+                                "pending_runtime_snapshot_before_current_append",
+                                str(candidate_runtime.directory),
+                                reason="job_budget_exhausted",
+                            )
+                        current_scope_binding = {
+                            **scope_binding,
+                            "formal_previous_state_revision": str(
+                                (previous_state or {}).get("revision") or ""
+                            ),
+                            "previous_state_revision": str(
+                                candidate_next_state.get("revision") or ""
+                            ),
+                            "parent_snapshot_identity": candidate_runtime.identity,
+                            "intermediate_state_revision": str(
+                                candidate_next_state.get("revision") or ""
+                            ),
+                        }
+                        with use_cold_full_initialization(
+                            enabled=False
+                        ), use_rule_change_rebaseline(enabled=False):
+                            with use_search_runtime(
+                                input_rows=search_input_snapshot,
+                                algorithm_revision=current_algorithm_revision,
+                                mode="incremental",
+                                scope_binding=current_scope_binding,
+                                budget_seconds=current_budget,
+                                checkpoint_root=checkpoint_root,
+                                observer=_search_observer,
+                            ) as current_runtime:
+                                outcome = _compute_authoritative(
+                                    pinned_rows,
+                                    state=candidate_next_state,
+                                    full=False,
+                                    baseline=current_baseline,
+                                    window_start=incremental_window_start,
+                                    baseline_proof=frozen_baseline_proof,
+                                    unpublished_proof=current_unpublished_proof,
+                                    unpublished_input_rows=current_unpublished_rows,
+                                )
+                        current_validation = _validate_unpublished_runtime_outcome(
+                            outcome,
+                            input_rows=pinned_rows,
+                            symbol=symbol,
+                            base_level=base_level,
+                            algorithm_revision=current_algorithm_revision,
+                        )
+                        if current_runtime.directory is None:
+                            raise RuntimeError("pending_runtime_checkpoint_directory_missing")
+                        _write_verified_unpublished_outcome(
+                            Path(current_runtime.directory),
+                            identity=current_runtime.identity,
+                            binding=current_runtime.binding,
+                            outcome=outcome,
+                            validation=current_validation,
+                        )
+                        recovery_chain.append(current_runtime.identity)
+                        runtime_recovery_checkpoint_dirs.append(Path(current_runtime.directory))
+                    diagnostics = dict(outcome.get("diagnostics") or {})
+                    diagnostics["runtime_snapshot_recovery"] = {
+                        "status": "old_snapshot_completed_then_current_append",
+                        "checkpoint_chain": list(dict.fromkeys(recovery_chain)),
+                        "append_only": bool(append_validation.get("append_only")),
+                        "transition_kind": str(
+                            (live_tail_transition or {}).get("transition_kind") or ""
+                        ),
+                        "requires_recompute": requires_recompute,
+                        "formal_state_revision": str((previous_state or {}).get("revision") or ""),
+                    }
+                    outcome["diagnostics"] = diagnostics
+                else:
+                    scope_binding["formal_previous_state_revision"] = str(
+                        (previous_state or {}).get("revision") or ""
+                    )
+                    with use_search_runtime(
+                        input_rows=search_input_snapshot,
+                        algorithm_revision=current_algorithm_revision,
+                        mode=search_mode,
+                        scope_binding=scope_binding,
+                        budget_seconds=budget_seconds,
+                        checkpoint_root=checkpoint_root,
+                        observer=_search_observer,
+                    ) as current_runtime:
+                        outcome = _compute_authoritative(
+                            pinned_rows,
+                            state=previous_state,
+                            full=effective_force_full,
+                            baseline=tail_scope_baseline,
+                            window_start=incremental_window_start,
+                            baseline_proof=frozen_baseline_proof,
+                        )
+                    if current_runtime.directory is not None:
+                        runtime_recovery_checkpoint_dirs.append(Path(current_runtime.directory))
+                    if search_mode == "incremental":
+                        current_validation = _validate_unpublished_runtime_outcome(
+                            outcome,
+                            input_rows=pinned_rows,
+                            symbol=symbol,
+                            base_level=base_level,
+                            algorithm_revision=current_algorithm_revision,
+                        )
+                        if current_runtime.directory is not None:
+                            _write_verified_unpublished_outcome(
+                                Path(current_runtime.directory),
+                                identity=current_runtime.identity,
+                                binding=current_runtime.binding,
+                                outcome=outcome,
+                                validation=current_validation,
+                            )
     _record_sidepath_stage(
         sidepath_stage_timing,
         "authoritative_outcome",
@@ -2253,7 +3761,7 @@ def _run_sidepath_high_level_unlocked(
             or ""
         )
         if (proof_valid and stored_market_input_revision == current_market_input_revision
-                and _bsp_receipt_rules_are_current(receipt) and not anchor_recovery_pending):
+                and _bsp_receipt_rules_are_current(receipt)):
             return _build_sidepath_cache_hit_result(
                 engine=engine,
                 authoritative=authoritative,
@@ -2276,7 +3784,7 @@ def _run_sidepath_high_level_unlocked(
             update_mode_value = "structure_noop_republish"
         requires_full_audit = False
     next_state_payload = dict(outcome.get("next_state") or {})
-    next_state_payload["rule_source_revision"] = sidepath_rule_revision()
+    next_state_payload["rule_source_revision"] = sidepath_rule_revision(output_scope=MT5_L2_OUTPUT_SCOPE)
     next_state_to_commit = bind_market_input_revision(
         next_state_payload,
         current_market_input_revision,
@@ -2302,6 +3810,8 @@ def _run_sidepath_high_level_unlocked(
             isinstance(compact_manifest, Mapping)
             and str(compact_manifest.get("input_revision") or "")
             == str(current_input_revision)
+            and compact_manifest.get("output_scope") == MT5_L2_OUTPUT_SCOPE
+            and compact_manifest.get("algorithm_revision") == current_algorithm_revision
         )
         if compact_input_matches:
             _report_stage("compact_contract_validation")
@@ -2319,6 +3829,11 @@ def _run_sidepath_high_level_unlocked(
                 raw_bundle = dict(compact_bundle)
                 bundle_source = "compact_bundle"
     raw_manifest = dict(raw_bundle.get("manifest") or {})
+    if (
+        raw_manifest.get("output_scope") != MT5_L2_OUTPUT_SCOPE
+        or next_state_to_commit.get("output_scope") != MT5_L2_OUTPUT_SCOPE
+    ):
+        raise RuntimeError("mt5_publication_output_scope_mismatch")
     raw_manifest["audit_lifecycle"] = audit_lifecycle_metadata(
         update_mode=update_mode_value,
         requires_full_audit=requires_full_audit,
@@ -2429,47 +3944,20 @@ def _run_sidepath_high_level_unlocked(
                 symbol_dir, stub=stub, label="blocked_barrier"
             )
             try:
-                # Seed both private observer journals from the last committed
-                # state before observing; this preserves terminal tombstones
-                # and open-setup cancellation across the barrier.
-                blocked_online_stage = blocked_tx.stage_dir / online_state_path.name
-                blocked_macd_stage = blocked_tx.stage_dir / macd_state_path.name
-                blocked_prewatch_stage = blocked_tx.stage_dir / prewatch_state_path.name
-                if online_state_path.is_file():
-                    shutil.copyfile(online_state_path, blocked_online_stage)
-                if macd_state_path.is_file():
-                    shutil.copyfile(macd_state_path, blocked_macd_stage)
-                if prewatch_state_path.is_file():
-                    shutil.copyfile(prewatch_state_path, blocked_prewatch_stage)
-                staged_observers = SidepathObserverStage(
-                    symbol=symbol,
-                    base_level=base_level,
-                    online_state_path=blocked_online_stage,
-                    macd_state_path=blocked_macd_stage,
-                    prewatch_state_path=blocked_prewatch_stage,
+                # Keep the structural checkpoint provable, but never resume a
+                # legacy setup or alert after a failed authoritative publication.
+                blocked_online_state = {
+                    "schema_version": "chan_live_bsp_continuity_v1",
+                    "observation_status": "blocked",
+                    "observation_reason": blocked_bundle["reason"],
+                    "pending_blocked_gap_recovery": True,
+                }
+                blocked_macd_state = _retired_mt5_advisory(
+                    "chan_bsp_macd_early_warning_state_v1", symbol, base_level
                 )
-                blocked_states = staged_observers.observe_blocked(
-                    event_bundle=blocked_bundle,
-                    klines=klines or (),
+                blocked_prewatch_state = _retired_mt5_advisory(
+                    "chan_bsp_macd_prewatch_warning_state_v1", symbol, base_level
                 )
-                blocked_online_state = _load_json_object(blocked_online_stage) or dict(
-                    blocked_states.get("online_state") or {}
-                )
-                blocked_macd_state = _load_json_object(blocked_macd_stage) or dict(
-                    blocked_states.get("macd_state") or {}
-                )
-                blocked_prewatch_state = _load_json_object(blocked_prewatch_stage) or dict(
-                    blocked_states.get("prewatch_state") or {}
-                )
-                # The observer owns its private state schema.  If an embedded
-                # test observer returned only a projection, do not silently
-                # commit a missing file; materialise the returned payload.
-                if not blocked_online_state:
-                    raise RuntimeError("blocked BSP observer produced no state")
-                if not blocked_macd_state:
-                    raise RuntimeError("blocked MACD observer produced no state")
-                if not blocked_prewatch_state:
-                    raise RuntimeError("blocked MACD prewatch observer produced no state")
                 barrier_proof_kwargs = {}
                 if os.environ.get("CHAN_INCREMENTAL_SCOPE", "").strip().lower() == "pending_only":
                     success_receipt = _load_json_object(_publication_receipt_path(symbol_dir, stub)) or {}
@@ -2506,10 +3994,27 @@ def _run_sidepath_high_level_unlocked(
             if not diagnostic_write_error
             else f"diagnostic write failed: {diagnostic_write_error}"
         )
-        raise SidepathContractFailure(
+        error = SidepathContractFailure(
             "sidepath contract validation failed: "
             f"{errors or 'unknown validation error'}; {diagnostic_status}"
         )
+        if rule_change_rebaseline and not diagnostic_write_error:
+            if frontier_wait_binding is not None:
+                waiting = create_rebaseline_waiting(
+                    error,
+                    outcome=outcome,
+                    validation=validation,
+                    binding=frontier_wait_binding,
+                    previous_state=previous_state,
+                    checkpoint_verified=pending_checkpoint_verified,
+                    checkpoint_paths=waiting_checkpoint_paths,
+                    checkpoint_path=waiting_state_path,
+                    market_revision=current_market_input_revision,
+                )
+                if waiting is not None:
+                    raise waiting from error
+            _remember_frontier_wait(error)
+        raise error
 
     contract_proof = ValidatedSidepathContractProof.from_validation(
         bundle,
@@ -2526,7 +4031,9 @@ def _run_sidepath_high_level_unlocked(
         shutil.rmtree(state_stage_dir, ignore_errors=True)
     state_stage_dir.mkdir(parents=True, exist_ok=True)
     online_state_path = symbol_dir / f"{stub}_bsp_online_state.json"
-    online_state_stage_path = _stage_state_path(online_state_path, state_stage_dir)
+    previous_online = _load_json_object(online_state_path) or {}
+    online_state_stage_path = state_stage_dir / online_state_path.name
+    rule_revision = _fractal_signal_revision()
     macd_early_warning_state_path = symbol_dir / f"{stub}_bsp_macd_early_warning_state.json"
     macd_early_warning_stage_path = _stage_state_path(
         macd_early_warning_state_path, state_stage_dir
@@ -2537,13 +4044,6 @@ def _run_sidepath_high_level_unlocked(
     fractal_state_stage_path = _stage_state_path(fractal_state_path, state_stage_dir)
     fractal_display_path = symbol_dir / f"{stub}_fractal_bsp.json"
     fractal_display_stage_path = state_stage_dir / fractal_display_path.name
-    observer_stage = SidepathObserverStage(
-        symbol=symbol,
-        base_level=base_level,
-        online_state_path=online_state_stage_path,
-        macd_state_path=macd_early_warning_stage_path,
-        prewatch_state_path=macd_prewatch_stage_path,
-    )
     audit_stage_dir = state_stage_dir / SIDEPATH_AUDIT_DIRNAME
     _report_stage("audit_stage")
     audit_started = time.perf_counter()
@@ -2564,194 +4064,70 @@ def _run_sidepath_high_level_unlocked(
         _record_sidepath_stage(sidepath_stage_timing, "audit_stage", audit_started)
         shutil.rmtree(state_stage_dir, ignore_errors=True)
         raise
-    from chan_bsp.online.journal import atomic_write_state
-
     def _stage_write(path: Path, payload: Mapping[str, Any]) -> None:
         try:
-            atomic_write_state(path, dict(payload))
+            _atomic_write_json_file(path, dict(payload))
         except Exception:
             shutil.rmtree(state_stage_dir, ignore_errors=True)
             raise
 
     _report_stage("signal_payloads")
-    prior_anchor_ledger, prior_l0_trend_turn_anchor_ledger = observer_stage.prior_ledgers()
-    from mt5_sync_support.native_evidence import resolve_native_evidence, cached_native_evidence
-    terminal_source = resolve_native_evidence(
-        terminal_source=terminal_source, klines=klines, base_level=base_level,
-        symbol_dir=symbol_dir, stub=stub, market_input_revision=current_market_input_revision)
+    started = time.perf_counter()
     try:
-        signal_bundle = build_sidepath_signal_payloads(
-            bundle,
-            symbol=symbol,
-            base_level=base_level,
-            klines=klines,
-            terminal_source=terminal_source,
-            l0_segments=l0_segments,
-            fractal_previous_state=_load_json_object(fractal_state_stage_path),
-            first_class_anchor_ledger=prior_anchor_ledger,
-            l0_trend_turn_anchor_ledger=prior_l0_trend_turn_anchor_ledger,
-            expire_minutes=bsp_expire_minutes,
-            _closed_prefix_proven=True,
-            kline_generation_revision=str(
-                getattr(kline_snapshot, "generation_revision", "") or ""
-            ),
-            kline_time_index=(
-                getattr(kline_snapshot, "closed_time_index", None)
-                if kline_snapshot is not None
-                else None
-            ),
-            kline_order_revision=str(
-                getattr(getattr(kline_snapshot, "proof", None), "closed_merkle_revision", "") or ""
-            ),
-            kline_tail_time=(
-                (getattr(kline_snapshot, "time_index", None) or [None])[-1]
-                if kline_snapshot is not None
-                else None
-            ),
-            _macd_force_full=effective_force_full,
-            _contract_proof=contract_proof,
-            _stage_timing=sidepath_stage_timing,
-            _contract_validation_counter=contract_validation_counter,
+        from mt5_sync_support.native_evidence import (
+            resolve_native_evidence, cached_native_evidence, active_native_start, recover_short_window,
         )
-    except Exception:
-        shutil.rmtree(state_stage_dir, ignore_errors=True)
-        raise
-    fractal_result = signal_bundle.get("fractal_bsp") or {}
-    from mt5_sync_support.fractal_publication import build_fractal_bsp_display
-    raw_fractal_display = fractal_result.get("display") or {}
-    fractal_display = build_fractal_bsp_display(
-        markers=raw_fractal_display.get("markers") or [],
-        status=str(raw_fractal_display.get("status") or "unavailable"),
-        reason=str(raw_fractal_display.get("reason") or ""),
-        source_generation_revision=str((bundle.get("mt5_generation") or {}).get("revision") or ""),
-        symbol=symbol, base_level=base_level,
-    )
-    _stage_write(fractal_state_stage_path, fractal_result.get("state") or {})
-    _stage_write(fractal_display_stage_path, fractal_display)
-    _report_stage("online_observers")
-    online_observers_started = time.perf_counter()
-    try:
-        online_state = observer_stage.observe_bsp(
-            event_bundle=signal_bundle["bsp_events"],
-            klines=klines or (),
+        proven_klines = klines or ()
+        native = resolve_native_evidence(
+            terminal_source=terminal_source, klines=proven_klines, base_level=base_level,
+            symbol_dir=symbol_dir, stub=stub, market_input_revision=current_market_input_revision,
+            min_segments=16, preserve_full_current=terminal_source is not None,
+        ) if _closed_klines_proven else None
+        live_args = dict(
+            bundle=bundle, klines=proven_klines, closed_prefix_proven=_closed_klines_proven,
+            prior=_load_json_object(fractal_state_path) or {},
+            symbol=symbol, base_level=base_level,
+            allow_alerts=not (effective_force_full or rule_change_rebaseline
+                             or previous_online.get("pending_blocked_gap_recovery")),
         )
-    except Exception:
-        # A non-contract observer failure means this staged transaction did
-        # not produce a complete private state.  The stage path initially
-        # contains a copy of the prior state; allowing it through would commit
-        # stale setups/tombstones as if this prefix had succeeded.  Abort the
-        # publication instead, leaving the destination state untouched.
-        shutil.rmtree(state_stage_dir, ignore_errors=True)
-        raise
-    # ``_observe_official_bsp_prefix`` returns the public snapshot (which
-    # intentionally omits the internal ``setups`` mapping).  The observer has
-    # already persisted its complete journal state to this stage path.  Never
-    # overwrite that private state with the response projection: doing so
-    # drops terminal tombstones and WATCH candidates and lets a restart revive
-    # retired hypotheses.  Keep the public snapshot in memory for the caller.
-    persisted_online_state = _load_json_object(online_state_stage_path)
-    if not isinstance(persisted_online_state, Mapping):
-        # Preserve the prior failure-compatible behavior if a custom observer
-        # implementation did not write a stage file.
+        live = build_live_publication(native=native, **live_args)
+        recovered = recover_short_window(
+            native, live.get("snapshot") or {}, closed_rows=proven_klines, base_level=base_level,
+            loader=_native_history_loader if _closed_klines_proven else None,
+        )
+        if recovered is not native:
+            # Only the final observation reaches the journal, display or alert paths.
+            native = recovered
+            live = build_live_publication(native=native, **live_args)
+        fractal_display = live["display"]
+        signal_bundle = live["signal_bundle"]
+        online_state = live["continuity"]
+        if native:
+            earliest_native_time = active_native_start(live.get("snapshot") or {})
+            online_state["cached_native_evidence"] = cached_native_evidence(
+                native,
+                current_market_input_revision,
+                min_segments=16,
+                earliest_time=earliest_native_time or None,
+            )
+        _stage_write(fractal_state_stage_path, live["state"])
+        _stage_write(fractal_display_stage_path, fractal_display)
         _stage_write(online_state_stage_path, online_state)
-    if "macd_early_warning_observations" in signal_bundle["bsp_events"]:
-        macd_early_warning_observe_succeeded = False
-        try:
-            macd_early_warning_state = observer_stage.observe_macd_early_warning(
-                event_bundle=signal_bundle["bsp_events"],
-                formal_online_state=online_state,
-                klines=klines or (),
-            )
-            macd_early_warning_observe_succeeded = True
-        except Exception as exc:
-            # A failed private observer must never be represented by an empty
-            # advisory payload: that would overwrite predictions/tombstones
-            # and let a restart revive or duplicate an old hypothesis.  Fail
-            # closed and abort the outer staged publication instead.
-            shutil.rmtree(state_stage_dir, ignore_errors=True)
-            raise RuntimeError(
-                "macd_early_warning_observer_failed: "
-                f"{type(exc).__name__}: {exc}"
-            ) from exc
-        # The MACD observer persists its complete ``predictions`` journal and
-        # terminal episode records before returning the public ``snapshot``.
-        # Keep that private stage on successful observation.  A custom
-        # observer may only return a projection, so fall back to the public
-        # payload when no stage file was written (or when the observer failed).
-        if (
-            not macd_early_warning_observe_succeeded
-            or _load_json_object(macd_early_warning_stage_path) is None
-        ):
-            _stage_write(macd_early_warning_stage_path, macd_early_warning_state)
-    else:
-        macd_early_warning_state = {
-            "schema_version": "chan_bsp_macd_early_warning_state_v1",
-            "scope": {
-                "symbol": str(symbol).upper(),
-                "base_level": str(base_level).upper(),
-            },
-            "observation_status": "not_requested",
-            "observation_reason": (
-                "event_bundle_has_no_macd_early_warning_lane"
-            ),
-            "last_clock": {},
-            "open_predictions": [],
-            "journal": [],
-            "alerts": [],
-            "current_advisory": {
-                "alerted": False,
-                "alert": None,
-                "visible_prediction_ids": [],
-            },
-        }
-    macd_prewatch_state_needs_write = False
-    if "macd_prewatch_warning_observations" in signal_bundle["bsp_events"]:
-        try:
-            macd_prewatch_state = observer_stage.observe_macd_prewatch(
-                event_bundle=signal_bundle["bsp_events"],
-                formal_online_state=online_state,
-                klines=klines or (),
-            )
-        except Exception as exc:
-            shutil.rmtree(state_stage_dir, ignore_errors=True)
-            raise RuntimeError(
-                "macd_prewatch_observer_failed: "
-                f"{type(exc).__name__}: {exc}"
-            ) from exc
-    else:
-        macd_prewatch_state = {
-            "schema_version": "chan_bsp_macd_prewatch_warning_state_v1",
-            "scope": {
-                "symbol": str(symbol).upper(),
-                "base_level": str(base_level).upper(),
-            },
-            "observation_status": "not_requested",
-            "observation_reason": (
-                "event_bundle_has_no_macd_prewatch_warning_lane"
-            ),
-            "last_clock": {},
-            "open_predictions": [],
-            "journal": [],
-            "alerts": [],
-            "current_advisory": {
-                "alerted": False,
-                "alert": None,
-                "visible_prediction_ids": [],
-            },
-        }
-        macd_prewatch_state_needs_write = True
-    _record_sidepath_stage(
-        sidepath_stage_timing,
-        "online_observers",
-        online_observers_started,
-    )
+        _stage_write(state_stage_dir / f"{stub}_live_bsp.json", live["snapshot"])
+        macd_early_warning_state = _retired_mt5_advisory(
+            "chan_bsp_macd_early_warning_state_v1", symbol, base_level
+        )
+        macd_prewatch_state = _retired_mt5_advisory(
+            "chan_bsp_macd_prewatch_warning_state_v1", symbol, base_level
+        )
+        _stage_write(macd_early_warning_stage_path, macd_early_warning_state)
+        _stage_write(macd_prewatch_stage_path, macd_prewatch_state)
+    except Exception:
+        shutil.rmtree(state_stage_dir, ignore_errors=True)
+        raise
+    finally:
+        _record_sidepath_stage(sidepath_stage_timing, "bsp_event_build", started)
     signal_payloads = {"bsp_events": signal_bundle["bsp_events"]}
-    if terminal_source and (signal_bundle["bsp_events"].get("live_nesting_observations") or {}).get("status") == "ok":
-        # Private evidence commits with the same state/publication transaction.
-        private_online = _load_json_object(online_state_stage_path) or {}
-        private_online["cached_native_evidence"] = cached_native_evidence(
-            terminal_source, current_market_input_revision)
-        _stage_write(online_state_stage_path, private_online)
 
     # Every observer/state/snapshot write remains in the private stage until
     # local and MT5 publication succeeds.  This is the production transaction
@@ -2760,14 +4136,7 @@ def _run_sidepath_high_level_unlocked(
     sidepath_state_stage_path = _stage_state_path(state_path, state_stage_dir)
     snapshot_path = symbol_dir / f"{stub}_market_structure_snapshot.json"
     snapshot_stage_path = _stage_state_path(snapshot_path, state_stage_dir)
-    market_structure_snapshot = _select_market_structure_snapshot_for_export(
-        online_state=online_state,
-        event_bundle=signal_bundle["bsp_events"],
-        symbol=symbol,
-        base_level=base_level,
-    )
-    if macd_prewatch_state_needs_write:
-        _stage_write(macd_prewatch_stage_path, macd_prewatch_state)
+    market_structure_snapshot = live["snapshot"]
     _stage_write(snapshot_stage_path, market_structure_snapshot)
 
     # ``next_state_to_commit`` was bound to the closed-market revision before
@@ -2838,15 +4207,12 @@ def _run_sidepath_high_level_unlocked(
             ):
                 transaction.bind_transaction_group(transaction_group)
 
-        positioning = signal_bundle["bsp_events"].get("live_nesting_positioning")
-        if isinstance(positioning, Mapping):
-            if not isinstance(publication_journal, dict):
-                raise RuntimeError("live positioning display transaction group is unavailable")
-            display_path = _stage_live_nesting_display(
-                positioning=positioning, mt5_dir=mt5_dir, stub=stub,
-                publication_journal=publication_journal, symbol=symbol,
+        if isinstance(publication_journal, dict):
+            display_path = _stage_retired_nesting_display(
+                last_clock=online_state.get("last_clock") or {}, rule_revision=rule_revision,
+                mt5_dir=mt5_dir, stub=stub, publication_journal=publication_journal, symbol=symbol,
             )
-            if isinstance(publication, dict) and display_path is not None:
+            if isinstance(publication, dict):
                 publication.setdefault("mt5_published_paths", {})["live_nesting"] = str(display_path)
 
         from mt5_sync_support.fractal_publication import stage_fractal_bsp_display
@@ -2859,7 +4225,9 @@ def _run_sidepath_high_level_unlocked(
             symbol=symbol, base_level=base_level,
         )
         if isinstance(publication, dict):
-            publication.setdefault("mt5_published_paths", {})["fractal_bsp"] = str(mt5_fractal_path)
+            display_paths = publication.setdefault("mt5_published_paths", {})
+            display_paths["fractal_bsp"] = str(mt5_fractal_path)
+            display_paths["bsp_chart"] = str(Path(mt5_dir) / f"{stub}_bsp_chart.json")
 
         # Commit the staged audit/current sidepath files and every observer
         # cursor only after the publisher returned successfully.  Each old
@@ -2875,6 +4243,7 @@ def _run_sidepath_high_level_unlocked(
                 (macd_prewatch_stage_path, macd_prewatch_state_path),
                 (fractal_state_stage_path, fractal_state_path),
                 (fractal_display_stage_path, fractal_display_path),
+                (state_stage_dir / f"{stub}_live_bsp.json", symbol_dir / f"{stub}_live_bsp.json"),
                 (sidepath_state_stage_path, state_path),
                 (snapshot_stage_path, snapshot_path),
             ]
@@ -2885,6 +4254,7 @@ def _run_sidepath_high_level_unlocked(
         receipt_started = time.perf_counter()
         receipt_path = _publication_receipt_path(symbol_dir, stub)
         receipt_payload = _build_publication_receipt(
+            signal_evidence_pending=signal_bundle.get("signal_status") == "warning",
             symbol_dir=symbol_dir,
             mt5_dir=mt5_dir,
             audit_dir=audit_dir,
@@ -2950,10 +4320,30 @@ def _run_sidepath_high_level_unlocked(
             for key, path in dict(publication.get("mt5_published_paths") or {}).items()
         },
         "local:market_structure_snapshot": str(snapshot_path),
+        "local:live_bsp": str(symbol_dir / f"{stub}_live_bsp.json"),
     }
     receipt_path = _publication_receipt_path(symbol_dir, stub)
     if receipt_path.is_file():
         published_paths["local:publication_receipt"] = str(receipt_path)
+    for checkpoint_dir in dict.fromkeys(runtime_recovery_checkpoint_dirs):
+        try:
+            _atomic_write_json_file(
+                checkpoint_dir / "consumed.json",
+                {
+                    "schema_version": "sidepath_runtime_checkpoint_consumed_v1",
+                    "current_input_revision": current_input_revision,
+                    "state_revision": str(next_state_to_commit.get("revision") or ""),
+                    "publication_receipt_revision": str(
+                        (receipt_payload or {}).get("self_revision")
+                        if isinstance(receipt_payload, Mapping)
+                        else ""
+                    ),
+                },
+            )
+        except OSError:
+            # A committed formal publication changes the state revision and
+            # already prevents this checkpoint from matching another cycle.
+            pass
     manifest = bundle.get("manifest") if isinstance(bundle, Mapping) else {}
     return {
         "engine": engine,
@@ -3014,10 +4404,13 @@ def run_sidepath_high_level(
     force_full: bool = False,
     previous_state: Mapping[str, Any] | None = None,
     kline_snapshot: Any | None = None,
+    _closed_klines_proven: bool = False,
     incremental_window_start: str | None = None,
     rule_change_rebaseline: bool = False,
     _runtime_guard: SidepathRuntimeGuard | None = None,
+    _search_runtime_options: Mapping[str, Any] | None = None,
     _progress_callback=None,
+    _native_history_loader=None,
 ) -> dict[str, Any]:
     """Validate the mode before recovering under the per-stub guard."""
 
@@ -3034,6 +4427,7 @@ def run_sidepath_high_level(
             raise RuntimeError("invalid sidepath runtime guard")
         guard.assert_scope(resolved_symbol_dir, str(stub))
     primary_error: BaseException | None = None
+    initialization_state = "unknown"
     try:
         if guard.recovery_summary is None:
             if not owned_guard:
@@ -3054,7 +4448,41 @@ def run_sidepath_high_level(
             stub=str(stub),
         )
         assert_recovery_summary_clean(mt5_recovery)
-        return _run_sidepath_high_level_unlocked(
+        summary = _load_json_object(resolved_symbol_dir / f"{stub}_cache_summary.json") or {}
+        prior_state = (
+            dict(previous_state)
+            if isinstance(previous_state, Mapping)
+            else _load_sidepath_state(resolved_symbol_dir, str(stub)) or {}
+        )
+        prior_l2 = list(
+            (((prior_state.get("levels") or {}).get("L2") or {}).get("segments") or [])
+        )
+        initialization = classify_formal_initialization_state(
+            symbol_dir=resolved_symbol_dir,
+            mt5_dir=resolved_mt5_dir,
+            stub=str(stub),
+            cache_present=bool(int(summary.get("total_rows") or 0)),
+            previous_l2_segments=prior_l2,
+        )
+        initialization_state = str(initialization["state"])
+        if initialization_state == DAMAGED_FORMAL_HISTORY:
+            issues = ",".join(initialization.get("issues") or ["unknown"])
+            error = RuntimeError(f"damaged_formal_history_recovery_forbidden:{issues}")
+            error.failure_class = "corrupt_formal_state"
+            error.initialization = initialization
+            raise error
+        if open_initialization_failure_id(resolved_symbol_dir, str(stub)):
+            try:
+                append_initialization_event(
+                    resolved_symbol_dir,
+                    str(stub),
+                    event="recovery_started",
+                    stage="sidepath_l0_to_l4",
+                    initialization_state=initialization_state,
+                )
+            except OSError:
+                pass
+        result = _run_sidepath_high_level_unlocked(
             l0_segments,
             symbol=symbol,
             base_level=base_level,
@@ -3069,18 +4497,58 @@ def run_sidepath_high_level(
             force_full=force_full,
             previous_state=previous_state,
             kline_snapshot=kline_snapshot,
+            _closed_klines_proven=_closed_klines_proven,
             incremental_window_start=incremental_window_start,
             rule_change_rebaseline=rule_change_rebaseline,
+            _search_runtime_options=_search_runtime_options,
             _progress_callback=_progress_callback,
+            _native_history_loader=_native_history_loader,
         )
+        try:
+            recover_initialization_failures(
+                resolved_symbol_dir,
+                str(stub),
+                stage="sidepath_publication_committed",
+                initialization_state=initialization_state,
+                details={"status": str(result.get("status") or "")},
+            )
+        except OSError:
+            pass
+        result["initialization_state"] = initialization_state
+        try:
+            clear_waiting(resolved_symbol_dir / SIDEPATH_FAILURE_DIAGNOSTICS_DIRNAME / f"{stub}_market_frontier_wait_state.json")
+        except OSError as cleanup_error:
+            result["waiting_state_cleanup_warning"] = str(cleanup_error)
+        return result
+    except MarketFrontierWaiting as exc:
+        # A verified observation is not a failed initialization/publication.
+        primary_error = exc
+        raise
     except BaseException as exc:
         primary_error = exc
+        try:
+            recorded = append_initialization_event(
+                resolved_symbol_dir,
+                str(stub),
+                event="failed",
+                stage="sidepath_l0_to_l4",
+                initialization_state=initialization_state,
+                exception=exc,
+            )
+            setattr(exc, "initialization_failure_id", recorded.get("failure_id"))
+        except OSError as journal_error:
+            try:
+                exc.add_note(f"initialization journal write failed: {journal_error}")
+            except Exception:
+                pass
         raise
     finally:
         if owned_guard:
             try:
                 guard.release()
             except BaseException as release_error:
+                if isinstance(primary_error, MarketFrontierWaiting):
+                    raise release_error from primary_error
                 if primary_error is not None:
                     try:
                         primary_error.add_note(

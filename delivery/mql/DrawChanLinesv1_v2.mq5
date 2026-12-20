@@ -26,7 +26,11 @@ input ENUM_LINE_STYLE LineStyle3 = STYLE_SOLID;
 input ENUM_LINE_STYLE IncompleteLineStyle = STYLE_DASH;
 input int    IncompleteLineWidth = 1;
 
-const bool   ShowBspSignals        = false; // hard-retired; old BSP reader cannot be enabled
+// Retained in the original order for existing .chr/.tpl input compatibility.
+// The legacy BSP renderer is permanently retired; the current BSP indicator
+// owns live signals. These values can only identify this indicator's old
+// `<BspPrefix>BSP_` objects for one-time removal.
+const bool   ShowBspSignals        = false;
 input string BspFlowFileName       = "{SYMBOL}_KL_TYPE_K_1M_bsp_flow.json";
 input string BspPrefix             = "bsp_";
 input int    BspDisplayCaseCount   = 5;
@@ -97,15 +101,13 @@ input string SidepathGenerationFileName = "{SYMBOL}_KL_TYPE_K_1M_sidepath_genera
 string g_lastRevision1 = "";
 string g_lastRevision2 = "";
 string g_lastRevision3 = "";
-string g_lastRevision4 = "";
-string g_lastRevision5 = "";
-string g_lastBspSignature = "";
+bool g_retiredLineSlotsCleared = false;
+bool g_retiredBspCleared = false;
 datetime g_lastFullReconcile1 = 0;
 datetime g_lastFullReconcile2 = 0;
 datetime g_lastFullReconcile3 = 0;
-datetime g_lastFullReconcile4 = 0;
-datetime g_lastFullReconcile5 = 0;
 int g_drawStage = 0;
+bool g_cycleChanged = false;
 ENUM_CHAN_SOURCE_PROFILE g_activeProfile = PROFILE_NONE;
 ENUM_CHAN_SOURCE_PROFILE g_committedProfile = PROFILE_NONE;
 ENUM_CHAN_SOURCE_PROFILE g_selectedProfile = PROFILE_NONE;
@@ -162,13 +164,35 @@ string g_backupExpectedRevision5 = "";
 string g_backupLastRevision1 = "";
 string g_backupLastRevision2 = "";
 string g_backupLastRevision3 = "";
-string g_backupLastRevision4 = "";
-string g_backupLastRevision5 = "";
 datetime g_backupLastFullReconcile1 = 0;
 datetime g_backupLastFullReconcile2 = 0;
 datetime g_backupLastFullReconcile3 = 0;
-datetime g_backupLastFullReconcile4 = 0;
-datetime g_backupLastFullReconcile5 = 0;
+// Keep every segment on the chart. Change only the object-list flag on
+// existing generated lines, in small asynchronous batches after commit.
+int g_listCount[3];
+int g_listSlot=0, g_listIndex=0;
+bool g_listPending=false;
+bool g_listInitialized=false;
+
+bool UpdateGeneratedLineList()
+{
+   int remaining=96;
+   while(g_listSlot<3 && remaining>0 && !IsStopped())
+   {
+      if(g_listIndex>=g_listCount[g_listSlot])
+      {
+         g_listSlot++;
+         g_listIndex=0;
+         continue;
+      }
+      string prefix=BuildSlotPrefix(g_listSlot==0?Prefix1:(g_listSlot==1?Prefix2:Prefix3),
+                                    "L"+IntegerToString(g_listSlot));
+      ObjectSetInteger(0,prefix+IntegerToString(g_listIndex++),OBJPROP_HIDDEN,true);
+      remaining--;
+   }
+   return g_listSlot<3;
+}
+
 int EffectiveRefreshSeconds()
 {
    if(RefreshSeconds <= 0)
@@ -190,8 +214,10 @@ string BuildRenderStateFingerprint(
    int lineWidth,
    ENUM_LINE_STYLE lineStyle)
 {
-   return fileName + "|"
-      + actualPrefix + "|"
+   return IntegerToString(StringLen(_Symbol)) + ":" + _Symbol + "|"
+      + IntegerToString((int)g_activeProfile) + "|"
+      + IntegerToString(StringLen(fileName)) + ":" + fileName + "|"
+      + IntegerToString(StringLen(actualPrefix)) + ":" + actualPrefix + "|"
       + IntegerToString((int)lineColor) + "|"
       + IntegerToString(lineWidth) + "|"
       + IntegerToString((int)lineStyle) + "|"
@@ -200,48 +226,70 @@ string BuildRenderStateFingerprint(
       + "pending_preview_v1";
 }
 
-bool TryReadSlotMeta(string metaName, string &fingerprint, string &revision, int &objectCount)
+// One session-local cache entry per chart and slot. The fixed prefix leaves
+// room for the complete unpadded SHA-256 digest in MT5's 63-character name.
+string RenderCachePrefix(const string slotName)
 {
-   if(ObjectFind(0, metaName) < 0)
-      return false;
+   return "CL" + StringFormat("%016I64X", ChartID()) + slotName;
+}
 
-   string text = ObjectGetString(0, metaName, OBJPROP_TEXT);
-   if(StringLen(text) == 0)
-      return false;
+string RenderCacheName(const string prefix, const string fingerprint, const string revision)
+{
+   if(revision == "" || StringLen(prefix) != 20)
+      return "";
+   string identity = IntegerToString(StringLen(fingerprint)) + ":" + fingerprint + revision;
+   uchar inputBytes[], key[], digest[], encoded[];
+   if(StringToCharArray(identity, inputBytes, 0, WHOLE_ARRAY, CP_UTF8) <= 1 ||
+      CryptEncode(CRYPT_HASH_SHA256, inputBytes, key, digest) != 32)
+      return "";
+   int size = CryptEncode(CRYPT_BASE64, digest, key, encoded);
+   if(size <= 0)
+      return "";
+   string base64 = CharArrayToString(encoded, 0, size, CP_UTF8);
+   if(StringLen(base64) != 44)
+      return "";
+   return prefix + StringSubstr(base64, 0, 43);
+}
 
-   string parts[];
-   int count = StringSplit(text, '\n', parts);
-   if(count < 3)
+bool TryReadRenderCache(const string prefix, const string fingerprint, const string revision, int &objectCount)
+{
+   string name = RenderCacheName(prefix, fingerprint, revision);
+   double storedCount = 0;
+   if(name == "" || !GlobalVariableGet(name, storedCount) || !MathIsValidNumber(storedCount) ||
+      storedCount < 1 || storedCount > (double)INT_MAX + 1 || storedCount != MathFloor(storedCount))
       return false;
-
-   fingerprint = parts[0];
-   revision = parts[1];
-   objectCount = (int)StringToInteger(parts[2]);
+   objectCount = (int)(storedCount - 1);
    return true;
 }
 
-void WriteSlotMeta(string metaName, string fingerprint, string revision, int objectCount)
+bool InvalidateRenderCache(const string prefix)
 {
-   if(ObjectFind(0, metaName) < 0)
-   {
-      if(!ObjectCreate(0, metaName, OBJ_LABEL, 0, 0, 0))
-         return;
-      ObjectSetInteger(0, metaName, OBJPROP_CORNER, CORNER_LEFT_UPPER);
-      ObjectSetInteger(0, metaName, OBJPROP_XDISTANCE, 0);
-      ObjectSetInteger(0, metaName, OBJPROP_YDISTANCE, 0);
-   }
+   if(StringLen(prefix) != 20)
+      return true;
+   ResetLastError();
+   GlobalVariablesDeleteAll(prefix);
+   return GetLastError() == 0;
+}
 
-   ObjectSetString(0, metaName, OBJPROP_TEXT, fingerprint + "\n" + revision + "\n" + IntegerToString(objectCount));
-   ObjectSetInteger(0, metaName, OBJPROP_HIDDEN, true);
-   ObjectSetInteger(0, metaName, OBJPROP_SELECTABLE, false);
-   ObjectSetInteger(0, metaName, OBJPROP_SELECTED, false);
-   ObjectSetInteger(0, metaName, OBJPROP_COLOR, clrNONE);
+void WriteRenderCache(const string prefix, const string fingerprint, const string revision, const int objectCount)
+{
+   string name = RenderCacheName(prefix, fingerprint, revision);
+   if(name != "" && GlobalVariableTemp(name))
+   {
+      // Zero represents a key created but not yet committed.
+      if(GlobalVariableSet(name, (double)objectCount + 1) == 0)
+         GlobalVariableDel(name);
+   }
 }
 
 bool SlotObjectsExist(string actualPrefix, int expectedCount)
 {
-   if(expectedCount <= 0)
-      return true;
+   if(expectedCount == 0)
+      return ObjectFind(0, actualPrefix + "0") < 0;
+   if(TrustCachedObjectsOnSwitch)
+      return ObjectFind(0, actualPrefix + "0") >= 0 &&
+             ObjectFind(0, actualPrefix + IntegerToString(expectedCount - 1)) >= 0 &&
+             ObjectFind(0, actualPrefix + IntegerToString(expectedCount)) < 0;
 
    for(int i = 0; i < expectedCount; i++)
    {
@@ -314,9 +362,7 @@ bool ReadJsonFileText(string fileName, string &json)
       if(StringFind(json, "\"segments\"") >= 0
          || StringFind(json, "\"final_segments\"") >= 0
          || StringFind(json, "\"final_l1_segments\"") >= 0
-         || StringFind(json, "\"final_l2_segments\"") >= 0
-         || StringFind(json, "\"recent_cases\"") >= 0
-         || StringFind(json, "\"selected_case\"") >= 0)
+         || StringFind(json, "\"final_l2_segments\"") >= 0)
          return true;
    }
 
@@ -596,14 +642,6 @@ string ExtractJsonArrayByKey(string json, string key)
    return StringSubstr(json, openPos + 1, closePos - openPos - 1);
 }
 
-int SimpleTextChecksum(string text)
-{
-   int checksum = 0;
-   for(int i = 0; i < StringLen(text); i++)
-      checksum = (checksum * 131 + StringGetCharacter(text, i)) & 0x7fffffff;
-   return checksum;
-}
-
 string BuildSlotPrefix(string basePrefix, string slotName)
 {
    string prefix = Trim(basePrefix);
@@ -721,40 +759,6 @@ string ResolveSlotJsonFileName(const string slotName, const string templateText)
 
 // 将各种格式的时间字符串转换为 datetime
 
-string ResolveBspFlowJsonFileName()
-{
-   string resolved = ResolveJsonFileName(BspFlowFileName);
-   if(FileIsExist(resolved))
-      return resolved;
-
-   string alt = resolved;
-   string levelToken = ResolveLevelToken();
-   if(levelToken != "KL_TYPE_K_1M" && StringFind(alt, levelToken) >= 0)
-   {
-      StringReplace(alt, levelToken, "KL_TYPE_K_1M");
-      if(FileIsExist(alt))
-         return alt;
-   }
-
-   alt = ResolveSlotJsonFileName("L0", JsonFileName1);
-   if(StringFind(alt, "_L0_full.json") >= 0)
-   {
-      StringReplace(alt, "_L0_full.json", "_bsp_flow.json");
-      if(FileIsExist(alt))
-         return alt;
-   }
-
-   alt = ResolveSlotJsonFileName("L0", JsonFileName1);
-   if(StringFind(alt, "_L0.json") >= 0)
-   {
-      StringReplace(alt, "_L0.json", "_bsp_flow.json");
-      if(FileIsExist(alt))
-         return alt;
-   }
-
-   return resolved;
-}
-
 datetime ParseDateTime(string timeStr)
 {
    timeStr = Trim(timeStr);
@@ -806,18 +810,12 @@ int FindSegmentArrayPosition(string json)
 }
 
 // 删除当前图表上以 prefix 开头的对象
-void DeleteOldPrefixedObjects(string prefix)
+int DeleteOldPrefixedObjects(string prefix)
 {
    if(StringLen(prefix) == 0)
-      return;
+      return 0;
 
-   int total = ObjectsTotal(0);
-   for(int i = total - 1; i >= 0; i--)
-   {
-      string nm = ObjectName(0, i);
-      if(StringLen(nm) >= StringLen(prefix) && StringFind(nm, prefix) == 0)
-         ObjectDelete(0, nm);
-   }
+   return ObjectsDeleteAll(0, prefix);
 }
 
 bool SamePrice(double left, double right)
@@ -839,45 +837,6 @@ void SetObjectPoint(string objName, int pointIndex, datetime pointTime, double p
 {
    ObjectSetInteger(0, objName, OBJPROP_TIME, pointIndex, pointTime);
    ObjectSetDouble(0, objName, OBJPROP_PRICE, pointIndex, pointPrice);
-}
-
-bool SetObjectPointIfDifferent(string objName, int pointIndex, datetime pointTime, double pointPrice)
-{
-   datetime currentTime = GetObjectPointTime(objName, pointIndex);
-   double currentPrice = GetObjectPointPrice(objName, pointIndex);
-   if(currentTime == pointTime && SamePrice(currentPrice, pointPrice))
-      return false;
-
-   SetObjectPoint(objName, pointIndex, pointTime, pointPrice);
-   return true;
-}
-
-bool IsDecimalDigits(string text)
-{
-   if(StringLen(text) == 0)
-      return false;
-
-   for(int i = 0; i < StringLen(text); i++)
-   {
-      int ch = StringGetCharacter(text, i);
-      if(ch < 48 || ch > 57)
-         return false;
-   }
-   return true;
-}
-
-int IndexedObjectSuffix(string objName, string head)
-{
-   if(StringLen(objName) <= StringLen(head))
-      return -1;
-   if(StringFind(objName, head) != 0)
-      return -1;
-
-   string suffix = StringSubstr(objName, StringLen(head));
-   if(!IsDecimalDigits(suffix))
-      return -1;
-
-   return (int)StringToInteger(suffix);
 }
 
 string SourceProfileName(ENUM_CHAN_SOURCE_PROFILE profile)
@@ -1041,13 +1000,25 @@ ENUM_SOURCE_PROBE_STATUS ProbeDataSourceCandidate(
    return ProbeGenerationCandidate(profile, freshness, revision);
 }
 
-void ClearLineSlot(const string slotName, const string basePrefix)
+bool ClearLineSlot(const string slotName, const string basePrefix)
 {
    string actualPrefix = BuildSlotPrefix(basePrefix, slotName);
-   DeleteOldPrefixedObjects(actualPrefix);
+   InvalidateRenderCache(RenderCachePrefix(slotName));
+   int deleted = DeleteOldPrefixedObjects(actualPrefix);
    string metaName = BuildMetaObjectName(actualPrefix, slotName);
    if(ObjectFind(0, metaName) >= 0)
       ObjectDelete(0, metaName);
+   return deleted > 0;
+}
+
+bool ClearRetiredLineSlotsOnce()
+{
+   if(g_retiredLineSlotsCleared)
+      return false;
+   g_retiredLineSlotsCleared = true;
+   bool removedL3 = ClearLineSlot("L3", Prefix4);
+   bool removedL4 = ClearLineSlot("L4", Prefix5);
+   return removedL3 || removedL4;
 }
 
 void ResetLineRenderState()
@@ -1055,13 +1026,9 @@ void ResetLineRenderState()
    g_lastRevision1 = "";
    g_lastRevision2 = "";
    g_lastRevision3 = "";
-   g_lastRevision4 = "";
-   g_lastRevision5 = "";
    g_lastFullReconcile1 = 0;
    g_lastFullReconcile2 = 0;
    g_lastFullReconcile3 = 0;
-   g_lastFullReconcile4 = 0;
-   g_lastFullReconcile5 = 0;
 }
 
 void ClearAllLineObjects()
@@ -1069,8 +1036,7 @@ void ClearAllLineObjects()
    ClearLineSlot("L0", Prefix1);
    ClearLineSlot("L1", Prefix2);
    ClearLineSlot("L2", Prefix3);
-   ClearLineSlot("L3", Prefix4);
-   ClearLineSlot("L4", Prefix5);
+   ClearRetiredLineSlotsOnce();
    ResetLineRenderState();
 }
 
@@ -1101,13 +1067,9 @@ void SaveCommittedCycle()
    g_backupLastRevision1 = g_lastRevision1;
    g_backupLastRevision2 = g_lastRevision2;
    g_backupLastRevision3 = g_lastRevision3;
-   g_backupLastRevision4 = g_lastRevision4;
-   g_backupLastRevision5 = g_lastRevision5;
    g_backupLastFullReconcile1 = g_lastFullReconcile1;
    g_backupLastFullReconcile2 = g_lastFullReconcile2;
    g_backupLastFullReconcile3 = g_lastFullReconcile3;
-   g_backupLastFullReconcile4 = g_lastFullReconcile4;
-   g_backupLastFullReconcile5 = g_lastFullReconcile5;
 }
 
 void ClearCycleBackupState()
@@ -1135,13 +1097,9 @@ void ClearCycleBackupState()
    g_backupLastRevision1 = "";
    g_backupLastRevision2 = "";
    g_backupLastRevision3 = "";
-   g_backupLastRevision4 = "";
-   g_backupLastRevision5 = "";
    g_backupLastFullReconcile1 = 0;
    g_backupLastFullReconcile2 = 0;
    g_backupLastFullReconcile3 = 0;
-   g_backupLastFullReconcile4 = 0;
-   g_backupLastFullReconcile5 = 0;
 }
 
 void BeginDataSourceCycle(ENUM_CHAN_SOURCE_PROFILE profile)
@@ -1199,7 +1157,9 @@ void RestoreCommittedCycle()
    ChartSetInteger(0, CHART_EVENT_OBJECT_CREATE, false);
    ChartSetInteger(0, CHART_EVENT_OBJECT_DELETE, false);
    InvalidateCycleSnapshot();
-   ClearAllLineObjects();
+   // Reconcile the saved snapshot in place. Never sweep an existing chart
+   // on a failed first refresh or a generation change during publication.
+   ResetLineRenderState();
 
    if(!hadCommittedSnapshot)
    {
@@ -1235,30 +1195,20 @@ void RestoreCommittedCycle()
    g_cycleSnapshotActive = true;
    ResetLineRenderState();
 
-   ENUM_DRAW_RESULT result = DRAW_UNCHANGED;
-   result = DrawSegmentsFromJsonSlot("L0", JsonFileName1, Prefix1, DefaultColor1, LineWidth1, LineStyle1, g_lastRevision1, g_lastFullReconcile1);
-   result = DrawSegmentsFromJsonSlot("L1", JsonFileName2, Prefix2, DefaultColor2, LineWidth2, LineStyle2, g_lastRevision2, g_lastFullReconcile2);
-   result = DrawSegmentsFromJsonSlot("L2", JsonFileName3, Prefix3, DefaultColor3, LineWidth3, LineStyle3, g_lastRevision3, g_lastFullReconcile3);
-   if(g_activeProfile == VER6_LEGACY)
+   bool restored = DrawSegmentsFromJsonSlot("L0", JsonFileName1, Prefix1, DefaultColor1, LineWidth1, LineStyle1, g_lastRevision1, g_lastFullReconcile1) != DRAW_FAILED;
+   restored = DrawSegmentsFromJsonSlot("L1", JsonFileName2, Prefix2, DefaultColor2, LineWidth2, LineStyle2, g_lastRevision2, g_lastFullReconcile2) != DRAW_FAILED && restored;
+   restored = DrawSegmentsFromJsonSlot("L2", JsonFileName3, Prefix3, DefaultColor3, LineWidth3, LineStyle3, g_lastRevision3, g_lastFullReconcile3) != DRAW_FAILED && restored;
+   if(restored)
    {
-      ClearLineSlot("L3", Prefix4);
-      ClearLineSlot("L4", Prefix5);
+      g_lastRevision1 = g_backupLastRevision1;
+      g_lastRevision2 = g_backupLastRevision2;
+      g_lastRevision3 = g_backupLastRevision3;
+      g_lastFullReconcile1 = g_backupLastFullReconcile1;
+      g_lastFullReconcile2 = g_backupLastFullReconcile2;
+      g_lastFullReconcile3 = g_backupLastFullReconcile3;
    }
    else
-   {
-      result = DrawSegmentsFromJsonSlot("L3", JsonFileName4, Prefix4, DefaultColor4, LineWidth4, LineStyle4, g_lastRevision4, g_lastFullReconcile4);
-      result = DrawSegmentsFromJsonSlot("L4", JsonFileName5, Prefix5, DefaultColor5, LineWidth5, LineStyle5, g_lastRevision5, g_lastFullReconcile5);
-   }
-   g_lastRevision1 = g_backupLastRevision1;
-   g_lastRevision2 = g_backupLastRevision2;
-   g_lastRevision3 = g_backupLastRevision3;
-   g_lastRevision4 = g_backupLastRevision4;
-   g_lastRevision5 = g_backupLastRevision5;
-   g_lastFullReconcile1 = g_backupLastFullReconcile1;
-   g_lastFullReconcile2 = g_backupLastFullReconcile2;
-   g_lastFullReconcile3 = g_backupLastFullReconcile3;
-   g_lastFullReconcile4 = g_backupLastFullReconcile4;
-   g_lastFullReconcile5 = g_backupLastFullReconcile5;
+      ResetLineRenderState();
    g_cycleTransactionStarted = false;
    ClearCycleBackupState();
    ChartSetInteger(0, CHART_EVENT_OBJECT_CREATE, true);
@@ -1299,13 +1249,9 @@ void CancelUnstartedCycle()
       g_lastRevision1 = g_backupLastRevision1;
       g_lastRevision2 = g_backupLastRevision2;
       g_lastRevision3 = g_backupLastRevision3;
-      g_lastRevision4 = g_backupLastRevision4;
-      g_lastRevision5 = g_backupLastRevision5;
       g_lastFullReconcile1 = g_backupLastFullReconcile1;
       g_lastFullReconcile2 = g_backupLastFullReconcile2;
       g_lastFullReconcile3 = g_backupLastFullReconcile3;
-      g_lastFullReconcile4 = g_backupLastFullReconcile4;
-      g_lastFullReconcile5 = g_backupLastFullReconcile5;
    }
    ClearCycleBackupState();
 }
@@ -1715,44 +1661,47 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
 {
    if(IsStopped())
       return DRAW_FAILED;
+   if(slotName != "L0" && slotName != "L1" && slotName != "L2")
+      return DRAW_FAILED;
 
    string fileName = ResolveActiveSlotJsonFileName(slotName, jsonFileName);
    if(StringLen(fileName) == 0)
       return DRAW_FAILED;
 
-   string actualPrefix = BuildSlotPrefix(prefix, slotName);
-   string metaName = BuildMetaObjectName(actualPrefix, slotName);
-   string renderFingerprint = BuildRenderStateFingerprint(fileName, actualPrefix, lineColor, lineWidth, lineStyle);
-
-   string cachedFingerprint = "";
-   string cachedRevision = "";
-   int cachedObjectCount = 0;
-   bool hasMeta = TryReadSlotMeta(metaName, cachedFingerprint, cachedRevision, cachedObjectCount);
    datetime now = TimeLocal();
    bool reconcileDue = FullReconcileSeconds > 0 &&
       (lastFullReconcile == 0 || now - lastFullReconcile >= FullReconcileSeconds);
-   string probeRevision = "";
-   string revisionProbe = "";
    bool snapshotReady = g_cycleSnapshotActive && g_cycleSnapshotProfile == g_activeProfile && StringLen(SnapshotJsonForSlot(slotName)) > 0;
-   if(snapshotReady)
-   {
-      revisionProbe = SnapshotJsonForSlot(slotName);
-      probeRevision = SnapshotRevisionForSlot(slotName);
-   }
-   else if(ReadJsonFilePrefix(fileName, RevisionProbeBytes, revisionProbe))
-   {
+   string probeRevision = snapshotReady ? SnapshotRevisionForSlot(slotName) : "";
+
+   // The instance's render inputs are fixed. Its slot revisions are saved
+   // and restored with the source transaction, independent of chart labels.
+   if(TrustCachedObjectsOnSwitch && !reconcileDue && g_activeProfile == g_committedProfile &&
+      probeRevision != "" && probeRevision == lastRevision)
+      return DRAW_UNCHANGED;
+
+   string actualPrefix = BuildSlotPrefix(prefix, slotName);
+   string cachePrefix = RenderCachePrefix(slotName);
+   string renderFingerprint = BuildRenderStateFingerprint(fileName, actualPrefix, lineColor, lineWidth, lineStyle);
+   string revisionProbe = "";
+   if(!snapshotReady && ReadJsonFilePrefix(fileName, RevisionProbeBytes, revisionProbe))
       probeRevision = GetJsonValue(revisionProbe, "revision");
-      string knownRevision = lastRevision;
-      if(knownRevision == "" && hasMeta && cachedFingerprint == renderFingerprint)
-         knownRevision = cachedRevision;
-      if(!reconcileDue && probeRevision != "" && probeRevision == knownRevision)
+
+   int cachedObjectCount = 0;
+   if(!reconcileDue && TryReadRenderCache(cachePrefix, renderFingerprint, probeRevision, cachedObjectCount) &&
+      SlotObjectsExist(actualPrefix, cachedObjectCount))
+   {
+      if(!g_listInitialized && cachedObjectCount>0)
       {
-         if(TrustCachedObjectsOnSwitch || SlotObjectsExist(actualPrefix, cachedObjectCount))
-         {
-            lastRevision = probeRevision;
-            return DRAW_UNCHANGED;
-         }
+         int slot=(slotName=="L0"?0:(slotName=="L1"?1:2));
+         if(!ObjectGetInteger(0,actualPrefix+"0",OBJPROP_HIDDEN) ||
+            !ObjectGetInteger(0,actualPrefix+IntegerToString(cachedObjectCount-1),OBJPROP_HIDDEN))
+            g_listCount[slot]=cachedObjectCount;
       }
+      lastRevision = probeRevision;
+      if(g_committedProfile == PROFILE_NONE)
+         PrintFormat("[DRAW_CHAN_SOURCE] SLOT_REUSED level=%s lines=%d", slotName, cachedObjectCount);
+      return DRAW_UNCHANGED;
    }
 
    string json = "";
@@ -1774,17 +1723,6 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
    }
 
    string revision = GetJsonValue(json, "revision");
-   if(revision != "")
-   {
-      if(!reconcileDue && hasMeta && cachedFingerprint == renderFingerprint && cachedRevision == revision)
-      {
-         if(TrustCachedObjectsOnSwitch || SlotObjectsExist(actualPrefix, cachedObjectCount))
-         {
-            lastRevision = revision;
-             return DRAW_UNCHANGED;
-         }
-      }
-   }
 
    string inner = json;
    {
@@ -1812,6 +1750,21 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
       inner += previewInner;
    }
 
+   // Only a committed snapshot of this instance may prove an unchanged
+   // prefix. Stop at the very first byte difference, including a past edit.
+   string previous="";
+   if(TrustCachedObjectsOnSwitch && !reconcileDue && g_cycleTransactionStarted &&
+      g_cycleBackupActive && g_backupSnapshotActive && g_backupProfile==g_activeProfile &&
+      lastRevision!="")
+   {
+      string oldJson=(slotName=="L0"?g_backupSnapshotJson1:
+                      (slotName=="L1"?g_backupSnapshotJson2:g_backupSnapshotJson3));
+      if(GetJsonValue(oldJson,"revision")==lastRevision)
+         previous=ExtractJsonArrayByKey(oldJson,"segments");
+   }
+   bool samePrefix=StringLen(previous)>0;
+   int verifiedPrefix=0;
+
    string stagedNames[];
    bool stagedExisted[];
    datetime stagedOldT1[];
@@ -1824,6 +1777,13 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
    int stagedCount = 0;
    int expectedCount = (int)StringToInteger(GetJsonValue(json, "segment_count"))
       + (int)StringToInteger(GetJsonValue(json, "preview_segment_count"));
+   // A period change can interrupt this slot. Retire its prior proof before
+   // mutating objects so a later instance cannot trust a partially drawn slot.
+   if(!InvalidateRenderCache(cachePrefix))
+      return DRAW_FAILED;
+   string legacyMetaName = BuildMetaObjectName(actualPrefix, slotName);
+   if(ObjectFind(0, legacyMetaName) >= 0)
+      ObjectDelete(0, legacyMetaName);
    int stagingCapacity = MathMax(expectedCount, 1);
    ArrayResize(stagedNames, stagingCapacity);
    ArrayResize(stagedExisted, stagingCapacity);
@@ -1858,6 +1818,21 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
          AbortStagingChanges(stagedNames, stagedExisted, stagedOldT1, stagedOldT2, stagedOldP1, stagedOldP2,
                              stagedOldColor, stagedOldWidth, stagedOldStyle, stagedCount);
          return DRAW_FAILED;
+      }
+      if(samePrefix)
+      {
+         int width=oend+1-p;
+         samePrefix=(oend<StringLen(previous) &&
+                     StringSubstr(inner,p,width)==StringSubstr(previous,p,width));
+         if(samePrefix && ObjectFind(0,actualPrefix+IntegerToString(created))>=0)
+         {
+            // Confirmed history only. The mutable preview is always reconciled.
+            p=oend+1;
+            created++;
+            skipped++;
+            verifiedPrefix++;
+            continue;
+         }
       }
       string obj = StringSubstr(inner, ostart + 1, oend - ostart - 1);
       p = oend + 1;
@@ -1905,16 +1880,18 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
          stagedOldColor[stagedCount] = ObjectGetInteger(0, objName, OBJPROP_COLOR);
          stagedOldWidth[stagedCount] = ObjectGetInteger(0, objName, OBJPROP_WIDTH);
          stagedOldStyle[stagedCount] = ObjectGetInteger(0, objName, OBJPROP_STYLE);
+         if(!g_listInitialized)
+            ObjectSetInteger(0, objName, OBJPROP_HIDDEN, true);
       }
       stagedCount++;
 
       if(exists >= 0)
       {
          // 对象已存在：检查坐标是否变化，变化才更新
-         datetime curT1 = GetObjectPointTime(objName, 0);
-         datetime curT2 = GetObjectPointTime(objName, 1);
-         double curP1 = GetObjectPointPrice(objName, 0);
-         double curP2 = GetObjectPointPrice(objName, 1);
+         datetime curT1 = stagedOldT1[stagedCount-1];
+         datetime curT2 = stagedOldT2[stagedCount-1];
+         double curP1 = stagedOldP1[stagedCount-1];
+         double curP2 = stagedOldP2[stagedCount-1];
 
          bool coordsMatch = (curT1 == dt1 && curT2 == dt2
                              && SamePrice(curP1, p1)
@@ -1924,13 +1901,12 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
          {
             SetObjectPoint(objName, 0, dt1, p1);
             SetObjectPoint(objName, 1, dt2, p2);
-            updated++;
          }
 
          // 样式属性（基于 is_sure 可能变化）
-         int curColor = (int)ObjectGetInteger(0, objName, OBJPROP_COLOR);
-         int curWidth = (int)ObjectGetInteger(0, objName, OBJPROP_WIDTH);
-         int curStyle = (int)ObjectGetInteger(0, objName, OBJPROP_STYLE);
+         int curColor = (int)stagedOldColor[stagedCount-1];
+         int curWidth = (int)stagedOldWidth[stagedCount-1];
+         int curStyle = (int)stagedOldStyle[stagedCount-1];
          if(curColor != (int)lineColor)
             ObjectSetInteger(0, objName, OBJPROP_COLOR, lineColor);
          if(curWidth != resolvedLineWidth)
@@ -1940,6 +1916,8 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
 
          if(coordsMatch && curColor == (int)lineColor && curWidth == resolvedLineWidth && curStyle == (int)resolvedLineStyle)
             skipped++;
+         else
+            updated++;
       }
       else
       {
@@ -1960,7 +1938,7 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
          ObjectSetInteger(0, objName, OBJPROP_STYLE, resolvedLineStyle);
          ObjectSetInteger(0, objName, OBJPROP_RAY_RIGHT, false);
          ObjectSetInteger(0, objName, OBJPROP_SELECTABLE, false);
-         ObjectSetInteger(0, objName, OBJPROP_HIDDEN, false);
+         ObjectSetInteger(0, objName, OBJPROP_HIDDEN, true);
          newObjects++;
       }
 
@@ -1990,7 +1968,9 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
       lastRevision = revision;
    lastFullReconcile = now;
 
-   WriteSlotMeta(metaName, renderFingerprint, revision, created);
+   WriteRenderCache(cachePrefix, renderFingerprint, revision, created);
+   if(verifiedPrefix>0)
+      PrintFormat("[DRAW_CHAN_REUSE] level=%s kept=%d inspected=%d",slotName,verifiedPrefix,created-verifiedPrefix);
 
    PrintFormat("[%s] 绘制完成（总数=%d 新建=%d 更新=%d 跳过=%d 删除=%d 文件=%s）",
                slotName, created, newObjects, updated, skipped, deleted, fileName);
@@ -1998,372 +1978,21 @@ ENUM_DRAW_RESULT DrawSegmentsFromJsonSlot(
 }
 
 
-bool ShouldRenderBspAction(string action)
+bool ClearRetiredBspObjectsOnce()
 {
-   action = Trim(action);
-   if(action == "enter")
-      return ShowBspEnterSignals;
-   if(action == "prepare")
-      return ShowBspPrepareSignals;
-   if(action == "wait")
-      return ShowBspWaitSignals;
-   return false;
-}
-
-string ResolveBspSide(string side, string eventType)
-{
-   side = Trim(side);
-   if(side == "buy" || side == "sell")
-      return side;
-   if(StringFind(eventType, "buy") >= 0)
-      return "buy";
-   if(StringFind(eventType, "sell") >= 0)
-      return "sell";
-   return "";
-}
-
-color ResolveBspColor(string side, string action)
-{
-   if(side == "buy")
-      return BspBuyColor;
-   if(side == "sell")
-      return BspSellColor;
-   if(action == "prepare")
-      return BspPrepareColor;
-   return clrWhite;
-}
-
-string BspActionLabel(string action)
-{
-   if(action == "enter")
-      return "进";
-   if(action == "prepare")
-      return "备";
-   if(action == "wait")
-      return "等";
-   return action;
-}
-
-string BspSideLabel(string side)
-{
-   if(side == "buy")
-      return "买";
-   if(side == "sell")
-      return "卖";
-   return side;
-}
-
-string BspEventTypeLabel(string eventType)
-{
-   eventType = Trim(eventType);
-   if(eventType == "third_buy")
-      return "三买";
-   if(eventType == "third_sell")
-      return "三卖";
-   if(eventType == "second_buy")
-      return "二买";
-   if(eventType == "second_sell")
-      return "二卖";
-   if(eventType == "first_buy_divergence")
-      return "一买背";
-   if(eventType == "first_sell_divergence")
-      return "一卖背";
-   if(eventType == "center_below_zd_buy")
-      return "中枢下买";
-   if(eventType == "center_above_zg_sell")
-      return "中枢上卖";
-   return eventType;
-}
-
-string BspL0Label(string l0Name)
-{
-   l0Name = Trim(l0Name);
-   if(StringFind(l0Name, "seg") == 0)
-      return StringSubstr(l0Name, 3);
-   return l0Name;
-}
-
-bool SetIntegerPropertyIfDifferent(string objName, ENUM_OBJECT_PROPERTY_INTEGER propertyId, long value)
-{
-   long currentValue = ObjectGetInteger(0, objName, propertyId);
-   if(currentValue == value)
+   if(g_retiredBspCleared)
       return false;
-   ObjectSetInteger(0, objName, propertyId, value);
-   return true;
-}
 
-bool SetStringPropertyIfDifferent(string objName, ENUM_OBJECT_PROPERTY_STRING propertyId, string value)
-{
-   string currentValue = ObjectGetString(0, objName, propertyId);
-   if(currentValue == value)
-      return false;
-   ObjectSetString(0, objName, propertyId, value);
-   return true;
-}
-
-void UpsertBspArrow(
-   string arrowName,
-   datetime anchorTime,
-   double arrowPrice,
-   int arrowCode,
-   color markerColor,
-   int &newObjects,
-   int &updatedObjects,
-   int &skippedObjects)
-{
-   if(ObjectFind(0, arrowName) < 0)
-   {
-      if(!ObjectCreate(0, arrowName, OBJ_ARROW, 0, anchorTime, arrowPrice))
-      {
-         PrintFormat("[BSP] 创建箭头失败: %s, err=%d", arrowName, GetLastError());
-         return;
-      }
-
-      ObjectSetInteger(0, arrowName, OBJPROP_ARROWCODE, arrowCode);
-      ObjectSetInteger(0, arrowName, OBJPROP_COLOR, markerColor);
-      ObjectSetInteger(0, arrowName, OBJPROP_WIDTH, BspArrowSize);
-      ObjectSetInteger(0, arrowName, OBJPROP_SELECTABLE, false);
-      ObjectSetInteger(0, arrowName, OBJPROP_HIDDEN, false);
-      newObjects++;
-      return;
-   }
-
-   bool changed = false;
-   changed = SetObjectPointIfDifferent(arrowName, 0, anchorTime, arrowPrice) || changed;
-   changed = SetIntegerPropertyIfDifferent(arrowName, OBJPROP_ARROWCODE, arrowCode) || changed;
-   changed = SetIntegerPropertyIfDifferent(arrowName, OBJPROP_COLOR, markerColor) || changed;
-   changed = SetIntegerPropertyIfDifferent(arrowName, OBJPROP_WIDTH, BspArrowSize) || changed;
-   changed = SetIntegerPropertyIfDifferent(arrowName, OBJPROP_SELECTABLE, false) || changed;
-   changed = SetIntegerPropertyIfDifferent(arrowName, OBJPROP_HIDDEN, false) || changed;
-
-   if(changed)
-      updatedObjects++;
-   else
-      skippedObjects++;
-}
-
-void UpsertBspText(
-   string textName,
-   datetime anchorTime,
-   double textPrice,
-   string labelText,
-   color markerColor,
-   int &newObjects,
-   int &updatedObjects,
-   int &skippedObjects)
-{
-   if(ObjectFind(0, textName) < 0)
-   {
-      if(!ObjectCreate(0, textName, OBJ_TEXT, 0, anchorTime, textPrice))
-      {
-         PrintFormat("[BSP] 创建文字失败: %s, err=%d", textName, GetLastError());
-         return;
-      }
-
-      ObjectSetString(0, textName, OBJPROP_TEXT, labelText);
-      ObjectSetString(0, textName, OBJPROP_FONT, "Arial");
-      ObjectSetInteger(0, textName, OBJPROP_FONTSIZE, BspTextFontSize);
-      ObjectSetInteger(0, textName, OBJPROP_COLOR, markerColor);
-      ObjectSetInteger(0, textName, OBJPROP_SELECTABLE, false);
-      ObjectSetInteger(0, textName, OBJPROP_HIDDEN, false);
-      newObjects++;
-      return;
-   }
-
-   bool changed = false;
-   changed = SetObjectPointIfDifferent(textName, 0, anchorTime, textPrice) || changed;
-   changed = SetStringPropertyIfDifferent(textName, OBJPROP_TEXT, labelText) || changed;
-   changed = SetStringPropertyIfDifferent(textName, OBJPROP_FONT, "Arial") || changed;
-   changed = SetIntegerPropertyIfDifferent(textName, OBJPROP_FONTSIZE, BspTextFontSize) || changed;
-   changed = SetIntegerPropertyIfDifferent(textName, OBJPROP_COLOR, markerColor) || changed;
-   changed = SetIntegerPropertyIfDifferent(textName, OBJPROP_SELECTABLE, false) || changed;
-   changed = SetIntegerPropertyIfDifferent(textName, OBJPROP_HIDDEN, false) || changed;
-
-   if(changed)
-      updatedObjects++;
-   else
-      skippedObjects++;
-}
-
-int DeleteStaleBspObjects(string actualPrefix, int renderedSignalCount)
-{
-   int deleted = 0;
-   string arrowHead = actualPrefix + "arrow_";
-   string textHead = actualPrefix + "text_";
-
-   int total = ObjectsTotal(0);
-   for(int i = total - 1; i >= 0; i--)
-   {
-      string objName = ObjectName(0, i);
-      int objectIndex = IndexedObjectSuffix(objName, arrowHead);
-      if(objectIndex < 0)
-         objectIndex = IndexedObjectSuffix(objName, textHead);
-
-      if(objectIndex >= renderedSignalCount)
-      {
-         ObjectDelete(0, objName);
-         deleted++;
-      }
-   }
-   return deleted;
-}
-
-int DrawBspEventObjectsFromArray(
-   string inner,
-   string actualPrefix,
-   int renderedSignalCount,
-   int &newObjects,
-   int &updatedObjects,
-   int &skippedObjects)
-{
-   int p = 0;
-   while(true)
-   {
-      int ostart = StringFind(inner, "{", p);
-      if(ostart < 0)
-         break;
-      int oend = FindMatchingJsonChar(inner, ostart, 123, 125);
-      if(oend < 0)
-         break;
-      string obj = StringSubstr(inner, ostart + 1, oend - ostart - 1);
-      p = oend + 1;
-
-      string action = Trim(GetJsonValue(obj, "entry_action"));
-      if(!ShouldRenderBspAction(action))
-         continue;
-
-      string eventType = Trim(GetJsonValue(obj, "event_type"));
-      string side = ResolveBspSide(GetJsonValue(obj, "event_side"), eventType);
-      if(side != "buy" && side != "sell")
-         continue;
-
-      string timeText = GetJsonValue(obj, "anchor_time");
-      string priceText = GetJsonValue(obj, "anchor_price");
-      datetime anchorTime = ParseDateTime(timeText);
-      double anchorPrice = (priceText == "" ? 0.0 : StringToDouble(priceText));
-      if(anchorTime == 0 || anchorPrice == 0.0)
-         continue;
-
-      double sideShift = (side == "buy" ? -1.0 : 1.0);
-      double arrowPrice = anchorPrice + sideShift * BspArrowOffsetPoints * _Point;
-      double textPrice = anchorPrice + sideShift * BspTextOffsetPoints * _Point;
-      color markerColor = ResolveBspColor(side, action);
-      int arrowCode = (side == "buy" ? 233 : 234);
-
-      string arrowName = actualPrefix + "arrow_" + IntegerToString(renderedSignalCount);
-      UpsertBspArrow(arrowName, anchorTime, arrowPrice, arrowCode, markerColor, newObjects, updatedObjects, skippedObjects);
-
-      string labelText = BspSideLabel(side) + "·" + BspActionLabel(action) + "·" + BspEventTypeLabel(eventType);
-      string l0Name = GetJsonValue(obj, "anchor_l0_segment_name");
-      if(StringLen(l0Name) > 0)
-         labelText += "·" + BspL0Label(l0Name);
-
-      string textName = actualPrefix + "text_" + IntegerToString(renderedSignalCount);
-      UpsertBspText(textName, anchorTime, textPrice, labelText, markerColor, newObjects, updatedObjects, skippedObjects);
-
-      renderedSignalCount++;
-   }
-   return renderedSignalCount;
-}
-
-int DrawBspRecentCaseObjects(
-   string casesInner,
-   string actualPrefix,
-   int renderedSignalCount,
-   int &newObjects,
-   int &updatedObjects,
-   int &skippedObjects)
-{
-   int p = 0;
-   int consumedCases = 0;
-   int maxCases = MathMax(1, BspDisplayCaseCount);
-   while(consumedCases < maxCases)
-   {
-      int ostart = StringFind(casesInner, "{", p);
-      if(ostart < 0)
-         break;
-      int oend = FindMatchingJsonChar(casesInner, ostart, 123, 125);
-      if(oend < 0)
-         break;
-      string caseObj = StringSubstr(casesInner, ostart + 1, oend - ostart - 1);
-      p = oend + 1;
-      consumedCases++;
-
-      string eventInner = ExtractJsonArrayByKey(caseObj, "l0_event_analysis");
-      if(StringLen(eventInner) > 0)
-         renderedSignalCount = DrawBspEventObjectsFromArray(eventInner, actualPrefix, renderedSignalCount, newObjects, updatedObjects, skippedObjects);
-   }
-   return renderedSignalCount;
-}
-
-bool DrawBspSignalsFromJson()
-{
    string actualPrefix = BuildSlotPrefix(BspPrefix, "BSP");
-   if(!ShowBspSignals)
-   {
-      DeleteOldPrefixedObjects(actualPrefix);
-      g_lastBspSignature = "";
-      return true;
-   }
-
-   string fileName = ResolveBspFlowJsonFileName();
-   if(StringLen(fileName) == 0)
-      return false;
-
-   string json = "";
-   if(!ReadJsonFileText(fileName, json))
-   {
-      PrintFormat("[BSP] bsp flow JSON open failed: %s", fileName);
-      return false;
-   }
-
-   json = Trim(json);
-   if(StringLen(json) == 0)
-   {
-      PrintFormat("[BSP] bsp flow JSON is empty: %s", fileName);
-      return false;
-   }
-
-   string signature = fileName + "|" + IntegerToString(StringLen(json)) + "|" + IntegerToString(SimpleTextChecksum(json));
-   if(signature == g_lastBspSignature)
-      return false;
-
-   string status = GetJsonValue(json, "status");
-   if(status != "ok")
-   {
-      DeleteOldPrefixedObjects(actualPrefix);
-      g_lastBspSignature = signature;
-      PrintFormat("[BSP] bsp flow status=%s file=%s", status, fileName);
-      return true;
-   }
-
-   int renderedSignals = 0;
-   int newObjects = 0;
-   int updatedObjects = 0;
-   int skippedObjects = 0;
-   string recentCases = ExtractJsonArrayByKey(json, "recent_cases");
-   if(StringLen(recentCases) > 0)
-      renderedSignals = DrawBspRecentCaseObjects(recentCases, actualPrefix, renderedSignals, newObjects, updatedObjects, skippedObjects);
-   else
-   {
-      string selectedCase = ExtractJsonObjectByKey(json, "selected_case");
-      string inner = "";
-      if(StringLen(selectedCase) > 0)
-         inner = ExtractJsonArrayByKey(selectedCase, "l0_event_analysis");
-      if(StringLen(inner) == 0)
-         inner = ExtractJsonArrayByKey(json, "l0_event_analysis");
-      renderedSignals = DrawBspEventObjectsFromArray(inner, actualPrefix, renderedSignals, newObjects, updatedObjects, skippedObjects);
-   }
-
-   int deletedObjects = DeleteStaleBspObjects(actualPrefix, renderedSignals);
-   g_lastBspSignature = signature;
-   PrintFormat("[BSP] rendered %d signals from %s (new=%d updated=%d skipped=%d deleted=%d)",
-               renderedSignals, fileName, newObjects, updatedObjects, skippedObjects, deletedObjects);
-   return true;
+   int deleted = DeleteOldPrefixedObjects(actualPrefix);
+   g_retiredBspCleared = deleted >= 0;
+   return deleted > 0;
 }
 
 bool DrawAllSegments()
 {
+   if(ClearRetiredLineSlotsOnce())
+      ChartRedraw();
    if(!PrepareActiveCycle())
       return false;
 
@@ -2381,22 +2010,7 @@ bool DrawAllSegments()
    result = DrawSegmentsFromJsonSlot("L2", JsonFileName3, Prefix3, DefaultColor3, LineWidth3, LineStyle3, g_lastRevision3, g_lastFullReconcile3);
    if(result == DRAW_FAILED) { ChartSetInteger(0, CHART_EVENT_OBJECT_CREATE, true); ChartSetInteger(0, CHART_EVENT_OBJECT_DELETE, true); return false; }
    refreshed = result == DRAW_UPDATED || refreshed;
-   if(g_activeProfile == VER6_LEGACY)
-   {
-      ClearLineSlot("L3", Prefix4);
-      ClearLineSlot("L4", Prefix5);
-      refreshed = true;
-   }
-   else
-   {
-      result = DrawSegmentsFromJsonSlot("L3", JsonFileName4, Prefix4, DefaultColor4, LineWidth4, LineStyle4, g_lastRevision4, g_lastFullReconcile4);
-      if(result == DRAW_FAILED) { ChartSetInteger(0, CHART_EVENT_OBJECT_CREATE, true); ChartSetInteger(0, CHART_EVENT_OBJECT_DELETE, true); return false; }
-      refreshed = result == DRAW_UPDATED || refreshed;
-      result = DrawSegmentsFromJsonSlot("L4", JsonFileName5, Prefix5, DefaultColor5, LineWidth5, LineStyle5, g_lastRevision5, g_lastFullReconcile5);
-      if(result == DRAW_FAILED) { ChartSetInteger(0, CHART_EVENT_OBJECT_CREATE, true); ChartSetInteger(0, CHART_EVENT_OBJECT_DELETE, true); return false; }
-      refreshed = result == DRAW_UPDATED || refreshed;
-   }
-   refreshed = DrawBspSignalsFromJson() || refreshed;
+   refreshed = ClearRetiredBspObjectsOnce() || refreshed;
 
    ChartSetInteger(0, CHART_EVENT_OBJECT_CREATE, true);
    ChartSetInteger(0, CHART_EVENT_OBJECT_DELETE, true);
@@ -2412,8 +2026,16 @@ void DrawNextStage()
    if(IsStopped())
       return;
 
-   if(g_drawStage == 0 && !PrepareActiveCycle())
-      return;
+   if(g_drawStage == 0)
+   {
+      if(!PrepareActiveCycle())
+      {
+         EventSetTimer(1);
+         return;
+      }
+      EventSetMillisecondTimer(50);
+      g_cycleChanged = false;
+   }
    if(!GenerationSlotReady(g_drawStage))
    {
       WarnGeneration("immutable snapshot is not ready");
@@ -2424,6 +2046,7 @@ void DrawNextStage()
    ChartSetInteger(0, CHART_EVENT_OBJECT_CREATE, false);
    ChartSetInteger(0, CHART_EVENT_OBJECT_DELETE, false);
 
+   // Stages 3 and 4 still validate their snapshots but never render.
    ENUM_DRAW_RESULT result = DRAW_UNCHANGED;
    if(g_drawStage == 0)
       result = DrawSegmentsFromJsonSlot("L0", JsonFileName1, Prefix1, DefaultColor1, LineWidth1, LineStyle1, g_lastRevision1, g_lastFullReconcile1);
@@ -2431,32 +2054,8 @@ void DrawNextStage()
       result = DrawSegmentsFromJsonSlot("L1", JsonFileName2, Prefix2, DefaultColor2, LineWidth2, LineStyle2, g_lastRevision2, g_lastFullReconcile2);
    else if(g_drawStage == 2)
       result = DrawSegmentsFromJsonSlot("L2", JsonFileName3, Prefix3, DefaultColor3, LineWidth3, LineStyle3, g_lastRevision3, g_lastFullReconcile3);
-   else if(g_drawStage == 3)
-   {
-      if(g_activeProfile == VER6_LEGACY)
-      {
-         ClearLineSlot("L3", Prefix4);
-         g_lastRevision4 = "";
-         g_lastFullReconcile4 = 0;
-         result = DRAW_UPDATED;
-      }
-      else
-         result = DrawSegmentsFromJsonSlot("L3", JsonFileName4, Prefix4, DefaultColor4, LineWidth4, LineStyle4, g_lastRevision4, g_lastFullReconcile4);
-   }
-   else if(g_drawStage == 4)
-   {
-      if(g_activeProfile == VER6_LEGACY)
-      {
-         ClearLineSlot("L4", Prefix5);
-         g_lastRevision5 = "";
-         g_lastFullReconcile5 = 0;
-         result = DRAW_UPDATED;
-      }
-      else
-         result = DrawSegmentsFromJsonSlot("L4", JsonFileName5, Prefix5, DefaultColor5, LineWidth5, LineStyle5, g_lastRevision5, g_lastFullReconcile5);
-   }
    else if(g_drawStage == 5)
-      result = DrawBspSignalsFromJson() ? DRAW_UPDATED : DRAW_UNCHANGED;
+      result = ClearRetiredBspObjectsOnce() ? DRAW_UPDATED : DRAW_UNCHANGED;
 
    ChartSetInteger(0, CHART_EVENT_OBJECT_CREATE, true);
    ChartSetInteger(0, CHART_EVENT_OBJECT_DELETE, true);
@@ -2467,6 +2066,7 @@ void DrawNextStage()
       return;
    }
 
+   g_cycleChanged = result == DRAW_UPDATED || g_cycleChanged;
    g_drawStage++;
    if(g_drawStage >= 6)
    {
@@ -2478,9 +2078,16 @@ void DrawNextStage()
       }
       CommitDataSource(g_activeProfile);
       RefreshFormalFractalSignals();
-      ChartRedraw();
+      if(g_cycleChanged)
+         ChartRedraw();
       PrintFormat("[DRAW_CHAN_SOURCE] DRAW_COMPLETE symbol=%s profile=%s revs=%s|%s|%s|%s|%s",
-                  _Symbol, SourceProfileName(g_activeProfile), g_lastRevision1, g_lastRevision2, g_lastRevision3, g_lastRevision4, g_lastRevision5);
+                  _Symbol, SourceProfileName(g_activeProfile), g_lastRevision1, g_lastRevision2, g_lastRevision3, g_cycleSnapshotRevision4, g_cycleSnapshotRevision5);
+      if(!g_listInitialized)
+      {
+         g_listInitialized=true;
+         g_listPending=UpdateGeneratedLineList();
+         if(g_listPending) return;
+      }
       EventKillTimer();
       int refreshInterval = EffectiveRefreshSeconds();
       if(refreshInterval > 0)
@@ -2494,6 +2101,13 @@ void DrawNextStage()
 int OnInit()
 {
    g_drawStage = 0;
+   g_listInitialized=false;
+   g_listPending=false;
+   g_listSlot=0;
+   g_listIndex=0;
+   ArrayInitialize(g_listCount,0);
+   g_retiredLineSlotsCleared = false;
+   PrintFormat("[DRAW_CHAN_SOURCE] INIT symbol=%s refresh=%ds period_cache=session", _Symbol, EffectiveRefreshSeconds());
    EventSetMillisecondTimer(50);
    return INIT_SUCCEEDED;
 }
@@ -2523,6 +2137,22 @@ void OnTimer()
    if(IsStopped())
       return;
 
+   if(g_listPending)
+   {
+      g_listPending=UpdateGeneratedLineList();
+      if(!g_listPending)
+      {
+         EventKillTimer();
+         int interval=EffectiveRefreshSeconds();
+         if(interval>0) EventSetTimer(interval);
+      }
+      return;
+   }
+
+   // Old templates can carry L3/L4 objects even when no source is ready.
+   if(ClearRetiredLineSlotsOnce())
+      ChartRedraw();
+
    if(g_drawStage >= 6)
    {
       RefreshFormalFractalSignals();
@@ -2541,7 +2171,7 @@ void OnDeinit(const int reason)
    EventKillTimer();
    // Keep objects and revision metadata for the next chart-period instance.
    // Its normal slot reconciliation reuses unchanged lines in place.
-   if(reason == REASON_CHARTCHANGE)
+   if(reason == REASON_CHARTCHANGE || reason == REASON_RECOMPILE)
       return;
    ClearFractalObjects();
    ClearAllLineObjects();

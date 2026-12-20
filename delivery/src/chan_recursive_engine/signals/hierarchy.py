@@ -108,8 +108,8 @@ def _l2_center_direction(segments: Sequence[Mapping[str, Any]]) -> str:
     if len(rows) < 3:
         return _l2_path_direction(rows)
 
-    # Lazy import to avoid circular dependency with l1_profile
-    from .l1_profile import detect_l1_centers
+    # The center detector itself imports the direction helpers above.
+    from .l1_centers import detect_l1_centers
     centers = detect_l1_centers(rows)
     if not centers:
         return _l2_path_direction(rows)

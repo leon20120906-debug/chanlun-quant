@@ -1,83 +1,57 @@
-"""A-share daily scanning over the current official V8 structure/BSP path."""
+"""A-share imports. Keep retired analysis and delivery out of current scans."""
 
-from .report import write_daily_reports
-from .causal import CausalGate, CausalObserver, daily_snapshot_causal_gate
-from .production_runtime import RunLock, RunManifestStore, TradingCalendar
-from .telegram_delivery import DeliveryState, TelegramDelivery, TelegramDeliveryStore
-from .historical_ledger import (
-    HISTORICAL_CLAIM_REVISION,
-    HISTORICAL_LEDGER_SCHEMA_VERSION,
-    HistoricalLedger,
-    HistoricalLedgerStore,
-    HistoricalLedgerError,
-    HistoricalRuleMismatch,
-    LedgerBootstrapRequired,
-    LedgerGenerationMismatch,
-    LedgerCoverageError,
-    LedgerTerminalStateError,
-    LedgerCollisionError,
-    LedgerIntegrityError,
-    build_ledger_proposal,
-    build_historical_ledger_payload,
-    commit_succeeded_proposal,
-    historical_claim_projection,
-    historical_claim_revision,
-    historical_rules_fingerprint,
-    load_ledger_snapshot,
-    recover_succeeded_proposals,
-    validate_historical_observation,
-    validate_ledger_proposal,
-)
-from .scanner import (
-    OFFICIAL_ENGINE,
-    OfficialAnalysisError,
-    TransientFetchError,
-    analyze_official_snapshot,
-    extract_daily_candidates,
-    validate_current_second_class_causal_outbox,
-    run_daily_scan,
-    scan_symbol,
-)
+from importlib import import_module
 
-__all__ = [
-    "OFFICIAL_ENGINE",
-    "OfficialAnalysisError",
-    "TransientFetchError",
-    "analyze_official_snapshot",
-    "extract_daily_candidates",
-    "validate_current_second_class_causal_outbox",
-    "run_daily_scan",
-    "scan_symbol",
-    "write_daily_reports",
-    "CausalGate",
-    "CausalObserver",
-    "daily_snapshot_causal_gate",
-    "RunLock",
-    "RunManifestStore",
-    "TradingCalendar",
-    "DeliveryState",
-    "TelegramDelivery",
-    "TelegramDeliveryStore",
-    "HistoricalLedger",
-    "HistoricalLedgerStore",
-    "HistoricalLedgerError",
-    "HistoricalRuleMismatch",
-    "HISTORICAL_LEDGER_SCHEMA_VERSION",
-    "HISTORICAL_CLAIM_REVISION",
-    "LedgerBootstrapRequired",
-    "LedgerGenerationMismatch",
-    "LedgerCoverageError",
-    "LedgerTerminalStateError",
-    "LedgerCollisionError",
-    "LedgerIntegrityError",
-    "historical_rules_fingerprint",
-    "validate_historical_observation",
-    "historical_claim_projection",
-    "historical_claim_revision",
-    "load_ledger_snapshot",
-    "build_historical_ledger_payload",
-    "build_ledger_proposal",
-    "validate_ledger_proposal",
-    "commit_succeeded_proposal",
-    "recover_succeeded_proposals",
-]
+_EXPORTS = {
+    "OFFICIAL_ENGINE": ".scanner",
+    "OfficialAnalysisError": ".scanner",
+    "TransientFetchError": ".scanner",
+    "analyze_official_snapshot": ".scanner",
+    "extract_daily_candidates": ".scanner",
+    "validate_current_second_class_causal_outbox": ".scanner",
+    "run_daily_scan": ".scanner",
+    "scan_symbol": ".scanner",
+    "write_daily_reports": ".report",
+    "CausalGate": ".causal",
+    "CausalObserver": ".causal",
+    "daily_snapshot_causal_gate": ".causal",
+    "RunLock": ".production_runtime",
+    "RunManifestStore": ".production_runtime",
+    "TradingCalendar": ".production_runtime",
+    "DeliveryState": ".telegram_delivery",
+    "TelegramDelivery": ".telegram_delivery",
+    "TelegramDeliveryStore": ".telegram_delivery",
+    "HistoricalLedger": ".historical_ledger",
+    "HistoricalLedgerStore": ".historical_ledger",
+    "HistoricalLedgerError": ".historical_ledger",
+    "HistoricalRuleMismatch": ".historical_ledger",
+    "HISTORICAL_LEDGER_SCHEMA_VERSION": ".historical_ledger",
+    "HISTORICAL_CLAIM_REVISION": ".historical_ledger",
+    "LedgerBootstrapRequired": ".historical_ledger",
+    "LedgerGenerationMismatch": ".historical_ledger",
+    "LedgerCoverageError": ".historical_ledger",
+    "LedgerTerminalStateError": ".historical_ledger",
+    "LedgerCollisionError": ".historical_ledger",
+    "LedgerIntegrityError": ".historical_ledger",
+    "historical_rules_fingerprint": ".historical_ledger",
+    "validate_historical_observation": ".historical_ledger",
+    "historical_claim_projection": ".historical_ledger",
+    "historical_claim_revision": ".historical_ledger",
+    "load_ledger_snapshot": ".historical_ledger",
+    "build_historical_ledger_payload": ".historical_ledger",
+    "build_ledger_proposal": ".historical_ledger",
+    "validate_ledger_proposal": ".historical_ledger",
+    "commit_succeeded_proposal": ".historical_ledger",
+    "recover_succeeded_proposals": ".historical_ledger",
+}
+
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name: str):
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(name)
+    value = getattr(import_module(module, __name__), name)
+    globals()[name] = value
+    return value

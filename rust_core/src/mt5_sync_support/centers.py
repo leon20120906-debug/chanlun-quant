@@ -100,7 +100,7 @@ def _build_recent_l2_display_provenance(l1_segments: Sequence[dict], l2_segments
     return {"l1": {"mappings": l1_mappings}, "l2": {"mappings": l2_mappings}}
 
 def _build_l1_centers_export_payload(symbol: str, base_level: str, l1_segments: Sequence[dict], l2_segments: Sequence[dict], recent_l2_count: int = 10) -> dict[str, Any]:
-    from chan_recursive_engine.signals.l1_profile import detect_l1_centers
+    from chan_recursive_engine.signals.l1_centers import detect_l1_centers
 
     selected_l2 = [dict(item) for item in l2_segments][-max(1, int(recent_l2_count)):]
     centers_payload: list[dict[str, Any]] = []
@@ -167,7 +167,7 @@ def _build_l1_centers_export_payload(symbol: str, base_level: str, l1_segments: 
     }
 
 def _build_center_layer_export_payload(symbol: str, base_level: str, level: str, segments: Sequence[dict]) -> dict[str, Any]:
-    from chan_recursive_engine.signals.l1_profile import detect_l1_centers
+    from chan_recursive_engine.signals.l1_centers import detect_l1_centers
 
     normalized_level = str(level).upper()
     rows = [dict(item) for item in segments]

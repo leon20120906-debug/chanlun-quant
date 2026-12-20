@@ -13,6 +13,7 @@ import json
 import re
 import sys
 from datetime import datetime
+import os
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -31,9 +32,7 @@ from chan_recursive_engine.pipeline.same_level_recursive import (  # noqa: E402
 )
 
 
-INPUT_PATH = Path(
-    r"C:\Users\lenovo\AppData\Roaming\MetaQuotes\Terminal\9D63A70C6FC86A19F92608348F3E6BB8\MQL5\Files\XAUUSD_KL_TYPE_K_1M_L0.json"
-)
+INPUT_PATH = Path(os.environ.get("MT5_FILES_DIR") or ROOT / "artifacts" / "mt5_sync_v24" / "XAUUSD_KL_TYPE_K_1M") / "XAUUSD_KL_TYPE_K_1M_L0.json"
 OUTPUT_PATH = ROOT / "output" / "l0_l1_review_current_rules" / "xauusd500_L0_to_L1_partition_20260828.html"
 SYMBOL = "XAUUSD"
 BASE_LEVEL = "1M"

@@ -93,6 +93,7 @@ def stable_hypothesis_id(event: Mapping[str, Any], *, rules_revision: str) -> st
                 or []
             )
         ]
+        return_start_time = str(critical.get("t1") or tail.get("t1") or "")
         frozen_reference = {
             "center_content_fingerprint": (
                 str(center.get("hypothesis_fingerprint") or "")
@@ -102,12 +103,7 @@ def stable_hypothesis_id(event: Mapping[str, Any], *, rules_revision: str) -> st
             "departure_source_fingerprint": str(
                 departure.get("source_fingerprint") or ""
             ),
-            "return_start_root_l0_idx": (
-                min(return_roots) if return_roots else None
-            ),
-            "return_start_time": str(
-                critical.get("t1") or tail.get("t1") or ""
-            ),
+            "return_start_time": return_start_time,
             "return_start_price": str(
                 critical.get("p1")
                 if critical.get("p1") is not None
@@ -116,6 +112,9 @@ def stable_hypothesis_id(event: Mapping[str, Any], *, rules_revision: str) -> st
                 else ""
             ),
         }
+        if not return_start_time or not frozen_reference["return_start_price"]:
+            # Legacy observations may lack source coordinates.
+            frozen_reference["return_start_root_l0_idx"] = min(return_roots) if return_roots else None
     else:
         frozen_reference = (
             str(center.get("content_fingerprint") or "")

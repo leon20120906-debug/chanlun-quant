@@ -136,10 +136,10 @@ def test_third_buy_rejects_pullback_that_reenters_center():
     assert events == []
 
 
-def test_third_buy_accepts_boundary_touch_but_rejects_crossing_and_uses_whole_pullback_low():
+def test_third_buy_enforces_strict_non_contact_and_uses_whole_pullback_low():
     from chan_bsp.third_class import detect_third_class_events
 
-    for low, expected_count in ((108.0, 1), (107.0, 0)):
+    for low, expected_count in ((108.01, 1), (108.0, 0), (107.0, 0)):
         levels, centers = _third_buy_fixture()
         levels["L2"]["segments"][4]["p2"] = 112.0
         levels["L2"]["segments"][4]["low"] = low
@@ -349,7 +349,7 @@ def test_detect_official_third_sell_candidate():
     assert events[0]["side"] == "sell"
     assert events[0]["evidence"]["pullback_high"] == 88.0
     assert events[0]["invalidation"]["price"] == 92.0
-    assert events[0]["invalidation"]["operator"] == ">"
+    assert events[0]["invalidation"]["operator"] == ">="
 
 
 def test_third_class_morphology_is_independent_of_nested_provenance():

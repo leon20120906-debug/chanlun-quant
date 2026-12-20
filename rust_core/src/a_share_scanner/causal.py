@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from chan_bsp.online import OnlineBspOrchestrator
+from chan_bsp.online.orchestrator import current_observation_signals
 
 CAUSAL_SCHEMA_VERSION = "a_share_causal_observer_v1"
 CAUSAL_CAPABILITY = "disabled"
@@ -58,7 +59,8 @@ class CausalGate:
         accepted: list[dict[str, Any]] = []
         for item in online:
             code = str(item.get("bsp_code") or item.get("bsp_type") or "").upper()
-            if code not in codes:
+            event_codes = {code, *(str(label).upper() for label in (item.get("bsp_codes") or []))}
+            if codes.isdisjoint(event_codes):
                 continue
             if str(item.get("strategy_fingerprint") or "") != self.strategy_fingerprint:
                 continue
@@ -164,29 +166,18 @@ class CausalObserver:
         # must be based only on the decision emitted by this observation;
         # replaying an old signal after a gap/barrier would be state
         # contamination and a current/realtime time-travel claim.
-        current_decision = snapshot.get("current_decision")
-        current_signal = (
-            dict(current_decision.get("signal"))
-            if isinstance(current_decision, Mapping)
-            and current_decision.get("emitted") is True
-            and isinstance(current_decision.get("signal"), Mapping)
-            else None
-        )
-        outbox = (
-            [
-                {
-                    **current_signal,
+        outbox = [
+            {
+                **signal,
+                "strategy_fingerprint": self.strategy_fp,
+                "online_provenance": {
+                    "schema_version": CAUSAL_SCHEMA_VERSION,
+                    "confirmed_source": "online_outbox_only",
                     "strategy_fingerprint": self.strategy_fp,
-                    "online_provenance": {
-                        "schema_version": CAUSAL_SCHEMA_VERSION,
-                        "confirmed_source": "online_outbox_only",
-                        "strategy_fingerprint": self.strategy_fp,
-                    },
-                }
-            ]
-            if current_signal is not None
-            else []
-        )
+                },
+            }
+            for signal in current_observation_signals(snapshot)
+        ]
         gate = self.gate.evaluate(outbox=outbox)
         return {
             "schema_version": CAUSAL_SCHEMA_VERSION,
@@ -202,15 +193,7 @@ class CausalObserver:
 
     def current_publish_gate(self, snapshot: Mapping[str, Any] | None = None) -> dict[str, Any]:
         payload = snapshot if isinstance(snapshot, Mapping) else {}
-        decision = payload.get("current_decision")
-        signal = (
-            dict(decision.get("signal"))
-            if isinstance(decision, Mapping)
-            and decision.get("emitted") is True
-            and isinstance(decision.get("signal"), Mapping)
-            else None
-        )
-        return self.gate.evaluate(outbox=[signal] if signal is not None else ())
+        return self.gate.evaluate(outbox=current_observation_signals(payload))
 
 
 def daily_snapshot_causal_gate(coverage: Mapping[str, Any] | None = None) -> dict[str, Any]:

@@ -6,7 +6,7 @@ module is the only production-facing import surface for callers in
 the pipeline can be reorganised without making MT5/A-share callers understand
 its private module layout.
 
-All production movement analysis uses the authoritative L0-to-L4 chain.
+The authoritative chain defaults to L0-to-L4; MT5 requests its bounded view.
 """
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ from .pipeline.same_level_delivery import (
     write_l0_to_l4_delivery,
 )
 from .pipeline.same_level_recursive import (
+    MT5_L2_OUTPUT_SCOPE,
     bind_market_input_revision,
     canonical_input_revision,
 )
@@ -54,6 +55,11 @@ def canonical_revision(value: Any) -> str:
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
+def mt5_sidepath_algorithm_revision() -> str:
+    """Fingerprint used by MT5 preflight, workers and publication caches."""
+    return sidepath_algorithm_revision(output_scope=MT5_L2_OUTPUT_SCOPE)
+
+
 def bind_market_context(
     state: Mapping[str, Any], market_input_revision: str
 ) -> dict[str, Any]:
@@ -73,8 +79,11 @@ def build_authoritative_sidepath_outcome(
     builder: Any | None = None,
     incremental_window_start: str | None = None,
     frozen_baseline_proof: Mapping[str, Any] | None = None,
+    unpublished_baseline_proof: Any | None = None,
+    unpublished_baseline_input_rows: Sequence[Mapping[str, Any]] | None = None,
+    output_scope: str | None = None,
 ) -> dict[str, Any]:
-    """Build the complete authoritative L0-to-L4 outcome."""
+    """Build the authoritative outcome (full depth unless explicitly scoped)."""
 
     return build_authoritative_l0_to_l4_outcome(
         l0_segments,
@@ -86,6 +95,9 @@ def build_authoritative_sidepath_outcome(
         builder=builder,
         incremental_window_start=incremental_window_start,
         frozen_baseline_proof=frozen_baseline_proof,
+        unpublished_baseline_proof=unpublished_baseline_proof,
+        unpublished_baseline_input_rows=unpublished_baseline_input_rows,
+        output_scope=output_scope,
     )
 
 
@@ -571,6 +583,7 @@ __all__ = [
     "analyze_nested_live",
     "analyze_nested_bsp",
     "OFFICIAL_ENGINE",
+    "MT5_L2_OUTPUT_SCOPE",
     "ValidatedSidepathContractProof",
     "audit_lifecycle_metadata",
     "bind_market_context",
@@ -583,6 +596,7 @@ __all__ = [
     "validate_mt5_output_contract",
     "finalize_publication_journal",
     "load_current_sidepath_bundle",
+    "mt5_sidepath_algorithm_revision",
     "prepare_validated_official_sidepath_bundle",
     "publish_official_sidepath_bundle",
     "rollback_publication_journal",

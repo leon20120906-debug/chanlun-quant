@@ -67,6 +67,7 @@ def test_periodic_runner_waits_and_continues_after_persisted_cycle_job_failure(
                 cycle_index=cycle,
                 manifest_path=manifest_path,
                 failed_count=2,
+                failure_class="transient_broker_or_io",
             )
 
     periodic._run_periodically(
@@ -82,6 +83,89 @@ def test_periodic_runner_waits_and_continues_after_persisted_cycle_job_failure(
     assert "第 1 轮失败" in output
     assert "本轮失败已记录" in output
     assert "事务恢复流程处理" in output
+
+
+@pytest.mark.parametrize(
+    "failure_class",
+    ["unknown", "deterministic_contract", "transient_broker_or_io", "market_frontier_blocked"],
+)
+def test_periodic_runner_dispatches_all_after_a_symbol_fails(
+    tmp_path: Path, failure_class: str,
+) -> None:
+    calls: list[tuple[int, list[str]]] = []
+
+    def run(cycle: int, selected: list[str]) -> None:
+        calls.append((cycle, list(selected)))
+        if cycle == 1:
+            raise periodic.CycleJobFailure(
+                "one symbol failed",
+                cycle_index=cycle,
+                manifest_path=tmp_path / "cycle.json",
+                failed_count=1,
+                failure_class=failure_class,
+                failed_jobs=[{
+                    "symbol": "EURUSD", "status": "failed",
+                    "failure_class": failure_class,
+                }],
+                results=[{"symbol": "NZDUSD", "status": "ok"}],
+            )
+
+    sleeps: list[float] = []
+    periodic._run_periodically(
+        run,
+        symbols=["EURUSD", "NZDUSD"],
+        sleeper=sleeps.append,
+        rest_seconds=2,
+        max_cycles=3,
+    )
+
+    assert calls == [
+        (1, ["EURUSD", "NZDUSD"]),
+        (2, ["EURUSD", "NZDUSD"]),
+        (3, ["EURUSD", "NZDUSD"]),
+    ]
+    assert sleeps == [2, 2]
+
+
+def test_periodic_runner_dispatches_all_with_a_stalled_checkpoint(tmp_path: Path) -> None:
+    calls: list[tuple[int, list[str]]] = []
+    failed = {
+        "symbol": "EURUSD",
+        "status": "failed",
+        "failure_class": "timeout_or_budget",
+        "resumable": True,
+        "checkpoint_progress": {
+            "checkpoint_identity": "same-input",
+            "completed_work_count": 4,
+            "work_key": "same-work",
+        },
+    }
+
+    def run(cycle: int, selected: list[str]) -> None:
+        calls.append((cycle, list(selected)))
+        if "EURUSD" in selected:
+            raise periodic.CycleJobFailure(
+                "budget slice incomplete",
+                cycle_index=cycle,
+                manifest_path=tmp_path / f"cycle-{cycle}.json",
+                failed_count=1,
+                failure_class="timeout_or_budget",
+                failed_jobs=[failed],
+                results=[
+                    {"symbol": symbol, "status": "ok"}
+                    for symbol in selected if symbol != "EURUSD"
+                ],
+            )
+
+    periodic._run_periodically(
+        run,
+        symbols=["EURUSD", "NZDUSD"],
+        sleeper=lambda _: None,
+        rest_seconds=1,
+        max_cycles=5,
+    )
+
+    assert calls == [(cycle, ["EURUSD", "NZDUSD"]) for cycle in range(1, 6)]
 
 
 def test_periodic_runner_does_not_swallow_fatal_exceptions() -> None:
@@ -113,7 +197,7 @@ def test_contract_failure_stops_without_sleep_or_retry(tmp_path: Path) -> None:
         )
     assert events == [("run", 1)]
     assert periodic._cycle_failure_class({"failed_jobs": [{"failure_class": "deterministic_contract"}]}) == "deterministic_contract"
-    assert periodic._cycle_failure_class({"results": [{"error": "WinError 32"}]}) == ""
+    assert periodic._cycle_failure_class({"results": [{"error": "WinError 32"}]}) == "transient_broker_or_io"
 
 
 def test_scheduler_result_binds_current_process_and_launch(tmp_path: Path, monkeypatch) -> None:

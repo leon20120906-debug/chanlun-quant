@@ -124,6 +124,28 @@ impl ChanEngine {
         Ok(())
     }
 
+    /// Rebuild a stale internal normal-segment suffix after a one-shot caller
+    /// has supplied its complete current input. Prefix/streaming callers must
+    /// not use this because it intentionally does not preserve historical
+    /// first-confirmation timing.
+    pub fn rebuild_one_shot_stale_segment_suffix(&mut self) -> Result<bool> {
+        let Some(dirty_start_idx) = self
+            .seg_list
+            .rollback_stale_normal_confirmation_suffix(&mut self.ctx)
+        else {
+            return Ok(false);
+        };
+        let (new_last_sure_seg, _) = Self::cal_seg::<CBi>(
+            &mut self.seg_list,
+            &mut self.ctx,
+            self.last_sure_seg_start_bi_idx,
+            dirty_start_idx,
+            &mut self.seg_index_writeback_scratch,
+        )?;
+        self.last_sure_seg_start_bi_idx = new_last_sure_seg;
+        Ok(true)
+    }
+
     fn cal_seg<T>(
         chan_list: &mut CSegListChan<T>,
         ctx: &mut AnalysisContext,

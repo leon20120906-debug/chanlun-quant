@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+if __name__ == "__main__":
+    raise SystemExit("历史买卖点和旧版分析入口已停用。当前分析请使用 V70。")
+
 import sys
 from pathlib import Path as _PathForBootstrap
 
@@ -255,7 +258,29 @@ def build_review_html(bundle: Mapping[str, Any], bsp: Mapping[str, Any]) -> str:
             )
         )
     ]
-    confirmed = [event for event in events if event["confirmed"]]
+    merged_by_event = {
+        str(source["event_id"]): item
+        for item in _rows(bsp, "trade_opportunities")
+        if item.get("merged_bsp_code")
+        for source in item.get("source_events") or []
+    }
+    confirmed = []
+    seen_opportunities: set[str] = set()
+    for event in events:
+        trade = merged_by_event.get(str(event["event_id"]))
+        if trade:
+            event["opportunity_id"] = trade["opportunity_id"]
+            event["merged_bsp_code"] = trade["merged_bsp_code"]
+        if not event["confirmed"]:
+            continue
+        if trade and trade["opportunity_id"] in seen_opportunities:
+            continue
+        confirmed.append({
+            **event, "bsp_code": event.get("merged_bsp_code") or event["bsp_code"],
+            "source_event_ids": [source["event_id"] for source in trade["source_events"]] if trade else [event["event_id"]],
+        })
+        if trade:
+            seen_opportunities.add(trade["opportunity_id"])
     center_layers = build_center_layers_payload(bundle)
     centers_by_level = {
         level: list(center_layers["levels"][level]["centers"])
@@ -496,7 +521,3 @@ def main() -> int:
         )
     )
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

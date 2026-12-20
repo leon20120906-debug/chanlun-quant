@@ -285,9 +285,12 @@ def _windows_process_identity(pid: int) -> dict[str, Any]:
         )
         if not handle:
             error = __import__("ctypes").get_last_error()
-            if error in {5, 87}:  # access denied / invalid parameter: unknown
-                return {"alive": None, "creation_token": None, "probe": f"open_process:{error}"}
-            return {"alive": False, "creation_token": None, "probe": f"open_process:{error}"}
+            if error == 87:  # ERROR_INVALID_PARAMETER: the positive PID does not exist.
+                return {"alive": False, "creation_token": None, "probe": f"open_process:{error}"}
+            # Access denied and every other probe failure are ambiguous.  Keep
+            # recovery fail-closed instead of rolling back an owner we cannot
+            # identify conclusively.
+            return {"alive": None, "creation_token": None, "probe": f"open_process:{error}"}
 
         exit_code = __import__("ctypes").c_uint32()
         if not kernel32.GetExitCodeProcess(handle, __import__("ctypes").byref(exit_code)):

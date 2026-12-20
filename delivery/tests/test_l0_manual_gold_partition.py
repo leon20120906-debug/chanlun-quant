@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from functools import lru_cache
+import os
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -40,9 +41,7 @@ ROOT = Path(__file__).resolve().parents[2]
 MANUAL_PATH = ROOT / "rengong" / "xauusd_l0_manual_partition (18).json"
 HTML_PATH = ROOT / "output" / "l0_l1_review_current_rules" / "xauusd2400_L0_to_L1_partition_20260829.html"
 FULL_HTML_PATH = ROOT / "output" / "l0_l1_review_current_rules" / "xauusd2400_L0_to_L1_partition_20260829_after_connector.html"
-RAW_L0_PATH = Path(
-    r"C:\Users\lenovo\AppData\Roaming\MetaQuotes\Terminal\9D63A70C6FC86A19F92608348F3E6BB8\MQL5\Files\XAUUSD_KL_TYPE_K_1M_L0.json"
-)
+RAW_L0_PATH = Path(os.environ.get("MT5_FILES_DIR") or Path(__file__).resolve().parents[2] / "artifacts" / "mt5_sync_v24" / "XAUUSD_KL_TYPE_K_1M") / "XAUUSD_KL_TYPE_K_1M_L0.json"
 TARGET_RANGES = [
     (3972, 3974),
     (3975, 3977),

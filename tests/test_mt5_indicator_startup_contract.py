@@ -71,8 +71,18 @@ def test_lines_v2_reconciles_changed_revisions_and_aborts_failed_staging() -> No
     assert "int created = 0;" in segment_body
     assert "bool reconcileDue" in segment_body
     assert segment_body.index("bool reconcileDue") < segment_body.index("return DRAW_UNCHANGED;")
-    assert "if(!reconcileDue && probeRevision != \"\" && probeRevision == knownRevision)" in segment_body
-    assert "if(!reconcileDue && hasMeta && cachedFingerprint == renderFingerprint && cachedRevision == revision)" in segment_body
+    reuse = "if(!reconcileDue && TryReadRenderCache(cachePrefix, renderFingerprint, probeRevision"
+    assert segment_body.index(reuse) < segment_body.index("FindSegmentArrayPosition")
+    assert "SlotObjectsExist(actualPrefix, cachedObjectCount)" in segment_body
+    assert segment_body.index("InvalidateRenderCache(cachePrefix)") < segment_body.index("int created = 0;")
+    assert segment_body.index("created != expectedCount") < segment_body.index("WriteRenderCache(cachePrefix")
+    cache_tag = _function_body(source, "string RenderCacheName")
+    assert "CRYPT_HASH_SHA256" in cache_tag and "CRYPT_BASE64" in cache_tag
+    assert "StringLen(base64) != 44" in cache_tag
+    cache_read = _function_body(source, "bool TryReadRenderCache")
+    assert "GlobalVariableGet(name, storedCount)" in cache_read
+    cache_write = _function_body(source, "void WriteRenderCache")
+    assert cache_write.index("GlobalVariableTemp(name)") < cache_write.index("GlobalVariableSet(name")
     assert "if(created != expectedCount)" in segment_body
     assert "FindMatchingJsonChar(json, bpos, 91, 93)" in segment_body
     assert "FindMatchingJsonChar(inner, ostart, 123, 125)" in segment_body

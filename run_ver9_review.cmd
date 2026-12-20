@@ -1,8 +1,7 @@
 @echo off
 setlocal
-cd /d "%~dp0"
-set "CHAN_PYTHON=%~dp0.venv\Scripts\python.exe"
-if not exist "%CHAN_PYTHON%" set "CHAN_PYTHON=python"
-"%CHAN_PYTHON%" scripts\run_ver9_review.py %*
-set "EXIT_CODE=%ERRORLEVEL%"
-endlocal & exit /b %EXIT_CODE%
+set "PYTHON_EXE=python"
+if exist "%~dp0rust_core\.venv\Scripts\python.exe" set "PYTHON_EXE=%~dp0rust_core\.venv\Scripts\python.exe"
+if exist "%~dp0.venv\Scripts\python.exe" set "PYTHON_EXE=%~dp0.venv\Scripts\python.exe"
+"%PYTHON_EXE%" -B "%~dp0scripts\run_ver9_review.py" %*
+exit /b %ERRORLEVEL%

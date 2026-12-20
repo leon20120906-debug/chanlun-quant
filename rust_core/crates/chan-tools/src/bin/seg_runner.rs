@@ -408,10 +408,14 @@ fn run_and_output(
     source: &mut dyn sources::DataSource,
     freq_str: &str,
     output: &PathBuf,
+    reconcile_stale_segments: bool,
 ) -> Result<()> {
     let freq = CFreq::parse(freq_str)?;
     let config = version5_config();
-    let (records, engine) = run_engine_from_source(source, config, freq)?;
+    let (records, mut engine) = run_engine_from_source(source, config, freq)?;
+    if reconcile_stale_segments {
+        engine.rebuild_one_shot_stale_segment_suffix()?;
+    }
     let segments = segment_rows(engine.context());
     let period_seconds = freq.to_seconds() as i64;
     let as_of_bar_time = records.last().map(|rec| fmt_dt(rec.dt));
@@ -596,6 +600,10 @@ struct Cli {
     #[arg(short, long, default_value = "segments.json")]
     output: PathBuf,
 
+    /// Reconcile stale internal normal segments against this complete one-shot input.
+    #[arg(long, default_value_t = false)]
+    reconcile_stale_segments: bool,
+
     /// K 线周期 (1m, 5m, 15m, 30m, 1h, 4h, 1d)
     #[arg(short, long, default_value = "1m")]
     freq: String,
@@ -656,11 +664,21 @@ fn main() -> Result<()> {
     match &cli.source {
         DataSourceCmd::Csv { file, limit } => {
             let mut source = CsvSource::new(file.clone(), *limit);
-            run_and_output(&mut source, &cli.freq, &cli.output)?;
+            run_and_output(
+                &mut source,
+                &cli.freq,
+                &cli.output,
+                cli.reconcile_stale_segments,
+            )?;
         }
         DataSourceCmd::Json { file } => {
             let mut source = JsonSource::new(file)?;
-            run_and_output(&mut source, &cli.freq, &cli.output)?;
+            run_and_output(
+                &mut source,
+                &cli.freq,
+                &cli.output,
+                cli.reconcile_stale_segments,
+            )?;
         }
         DataSourceCmd::JsonPrefixJournal {
             file,
@@ -668,6 +686,10 @@ fn main() -> Result<()> {
             replay_bars,
             rows_are_proven_closed,
         } => {
+            ensure!(
+                !cli.reconcile_stale_segments,
+                "--reconcile-stale-segments is not supported for prefix journal"
+            );
             let mut source = JsonSource::new(file)?;
             run_prefix_journal(
                 &mut source,
@@ -680,7 +702,12 @@ fn main() -> Result<()> {
         }
         DataSourceCmd::Pipe => {
             let mut source = JsonSource::new("-")?;
-            run_and_output(&mut source, &cli.freq, &cli.output)?;
+            run_and_output(
+                &mut source,
+                &cli.freq,
+                &cli.output,
+                cli.reconcile_stale_segments,
+            )?;
         }
         DataSourceCmd::Yfinance {
             symbol,
@@ -688,11 +715,21 @@ fn main() -> Result<()> {
             interval,
         } => {
             let mut source = YfinanceSource::new(symbol, period, interval);
-            run_and_output(&mut source, &cli.freq, &cli.output)?;
+            run_and_output(
+                &mut source,
+                &cli.freq,
+                &cli.output,
+                cli.reconcile_stale_segments,
+            )?;
         }
         DataSourceCmd::Python { script, args } => {
             let mut source = PythonSource::from_file(script, args.clone());
-            run_and_output(&mut source, &cli.freq, &cli.output)?;
+            run_and_output(
+                &mut source,
+                &cli.freq,
+                &cli.output,
+                cli.reconcile_stale_segments,
+            )?;
         }
     }
 

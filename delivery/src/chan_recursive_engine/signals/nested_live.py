@@ -336,6 +336,8 @@ def _validated_centers(
                 rejected.append(f"{lane}[{pos}]:not_mapping")
                 continue
             center = dict(value)
+            if center.get("watch_reason") == "r4f_common_watch_only":
+                continue
             local_members = [_positive_int(item) for item in (center.get("segment_indices") or [])]
             local_core = [_positive_int(item) for item in (center.get("core_segment_indices") or [])]
             if any(item is None for item in local_members + local_core) or len(local_core) < 3 or len(local_members) >= 9:

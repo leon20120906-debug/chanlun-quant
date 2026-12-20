@@ -1,4 +1,4 @@
-# V51 新电脑运行清单
+# V71 R4F 新电脑运行清单
 
 ## 1. 安装前置组件
 
@@ -50,6 +50,6 @@ run_mt5_sync_18_half_hourly.cmd
 .\.venv\Scripts\python.exe delivery\scripts\setup_new_machine.py --install-indicator
 ```
 
-用目标机器 MetaEditor 打开上一步打印的 `indicator_dir`（终端 `MQL5\Indicators\Free Indicators`）里的 `DrawChanSidepathL0L4.mq5` 和 `DrawChanSidepathCentersL0L4.mq5`，按 F7 编译。确认对应 `.ex5` 也在该终端目录，再刷新导航器并加载到品种图表；只编译项目目录会把产物留在项目内。
+用目标机器 MetaEditor 打开上一步打印的 `indicator_dir`（终端 `MQL5\Indicators\Free Indicators`）里的 `DrawChanLinesv1_v2.mq5`、`DrawChanSidepathCentersL0L4.mq5` 和 `DrawChanBspChart.mq5`，按 F7 编译。确认对应 `.ex5` 也在该终端目录，再刷新导航器并加载到品种图表；只编译项目目录会把产物留在项目内。
 
 失败时先看 `artifacts\mt5_sync_v24\logs`。预检通过只代表环境和配置可启动，不代表 broker 历史权限、品种映射或真实同步已经成功。

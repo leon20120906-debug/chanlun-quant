@@ -432,6 +432,8 @@ def _pending_l1_bsp_evidence(
     direction: str,
     bsp_context: L1ThirdBspContext,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    from .l0_whole_priority import selected_endpoint_policy
+
     indices = [int(row["idx"]) for row in source_rows]
     rescanned = rescan_l0_centers_within_preliminary_trends(
         source_rows,
@@ -444,6 +446,9 @@ def _pending_l1_bsp_evidence(
         }],
         core_segment_count=3,
         paired_extension_members=True,
+        allow_failed_breakout_return=(
+            selected_endpoint_policy() == "legacy_compatible"
+        ),
     )
     return rescanned, bsp_context.evaluate(
         candidate_rows=source_rows,

@@ -25,11 +25,20 @@ def append_transition(
     setup["state"] = str(to_state)
     setup["decision_cutoff_time"] = str(clock["as_of_bar_close_time"])
     setup["last_generation"] = int(clock["generation_seq"])
+    event_id = str(setup.get("event_id") or "")
+    if (
+        to_state == "CANCELLED" and event_id and reason != "rules_revision_changed"
+        and (setup.get("last_event") or {}).get("schema_version") == "chan_bsp_event_v1"
+    ):
+        retired = state.setdefault("retired_event_ids", [])
+        if event_id not in retired:
+            retired.append(event_id)
     state["signal_journal"].append(
         {
             "journal_seq": len(state["signal_journal"]) + 1,
+            **({"opportunity_id": setup["opportunity_id"]} if setup.get("opportunity_id") else {}),
             "hypothesis_id": str(setup["hypothesis_id"]),
-            "event_id": str(setup.get("event_id") or ""),
+            "event_id": event_id,
             "event_revision": str(setup.get("event_revision") or ""),
             "from_state": from_state,
             "to_state": str(to_state),

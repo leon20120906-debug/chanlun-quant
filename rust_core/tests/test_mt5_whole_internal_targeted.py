@@ -193,6 +193,26 @@ def _native_source() -> dict:
     }
 
 
+def test_short_verified_observer_window_recovers_only_from_same_close():
+    from mt5_sync_support.native_evidence import recover_short_window
+
+    full = _native_source()
+    cut = dict(full, strokes=full["strokes"][3:], segments=full["segments"][1:])
+    snapshot = {"dimension_3_interval_nesting": {
+        "steps": [{}, {}, {"evidence": {"terminal_l0_start": _stamp(1)}}],
+    }}
+    history = _rows(10)
+    def recover(source, response):
+        return recover_short_window(source, snapshot, closed_rows=history,
+                                    base_level="1M", loader=lambda: response)
+    restored = recover(cut, {"bar_count": 10, "terminal_source": full})
+    assert restored["strokes"] == full["strokes"] and len(cut["strokes"]) == 3
+    assert recover(restored, None) is restored
+    for mismatched in (dict(full, as_of_close_time=_stamp(11)), cut):
+        with pytest.raises(ValueError, match="native_target_recovery_unverified"):
+            recover(cut, {"bar_count": 10, "terminal_source": mismatched})
+
+
 def test_native_evidence_cache_requires_current_market_revision(tmp_path: Path) -> None:
     rows = _rows(10)
     source = _native_source()
@@ -223,6 +243,92 @@ def test_native_evidence_cache_requires_current_market_revision(tmp_path: Path) 
     assert current is not None
     assert [segment["idx"] for segment in current["segments"]] == [10, 11]
     assert stale is None
+
+    full = resolve_native_evidence(
+        terminal_source=source,
+        klines=rows,
+        base_level="1M",
+        symbol_dir=tmp_path,
+        stub=stub,
+        market_input_revision="market-current",
+        min_segments=2,
+        preserve_full_current=True,
+    )
+    assert full is source
+
+
+def test_native_evidence_cache_keeps_target_bounded_window(tmp_path: Path) -> None:
+    rows = _rows(10)
+    source = _native_source()
+    # Add two earlier, valid segments so the selected cache is wider than the
+    # ordinary two-segment minimum.
+    source["segments"] = [
+        {
+            "idx": 8,
+            "begin_bar_idx": 0,
+            "end_bar_idx": 1,
+            "t1": _stamp(0),
+            "t2": _stamp(1),
+            "constituent_stroke_indices": [-2],
+        },
+        {
+            "idx": 9,
+            "begin_bar_idx": 1,
+            "end_bar_idx": 2,
+            "t1": _stamp(1),
+            "t2": _stamp(2),
+            "constituent_stroke_indices": [-1],
+        },
+        *source["segments"],
+    ]
+    source["strokes"] = [
+        {
+            "idx": -2,
+            "begin_bar_idx": 0,
+            "end_bar_idx": 1,
+            "t1": _stamp(0),
+            "t2": _stamp(1),
+        },
+        {
+            "idx": -1,
+            "begin_bar_idx": 1,
+            "end_bar_idx": 2,
+            "t1": _stamp(1),
+            "t2": _stamp(2),
+        },
+        *source["strokes"],
+    ]
+    stub = "XAUUSD_KL_TYPE_K_1M"
+    state_path = tmp_path / f"{stub}_bsp_online_state.json"
+    cached = cached_native_evidence(
+        source,
+        "market-current",
+        min_segments=2,
+        earliest_time=_stamp(0),
+    )
+    assert cached["selection"] == {
+        "min_segments": 2,
+        "earliest_time": _stamp(0),
+        "segment_count": 4,
+    }
+    state_path.write_text(
+        json.dumps({"cached_native_evidence": cached}),
+        encoding="utf-8",
+    )
+
+    current = resolve_native_evidence(
+        terminal_source=None,
+        klines=rows,
+        base_level="1M",
+        symbol_dir=tmp_path,
+        stub=stub,
+        market_input_revision="market-current",
+        min_segments=2,
+    )
+
+    assert current is not None
+    assert [segment["idx"] for segment in current["segments"]] == [8, 9, 10, 11]
+    assert [stroke["idx"] for stroke in current["strokes"]] == [-2, -1, 0, 1, 2, 3, 4, 5]
 
 
 def _clock(minute: int) -> dict:

@@ -59,6 +59,24 @@ def resolve_mt5_files_dir(configured_value: str | Path | None) -> Path:
         "set environment variable MT5_FILES_DIR, or install/login MT5 first."
     )
 
+
+def resolve_mt5_terminal_executable(configured_value: str | Path | None) -> Path | None:
+    """Resolve an explicitly configured terminal executable.
+
+    AUTO/empty retains legacy discovery plus post-initialize data-path
+    verification.  A configured value is fail-closed and is passed to
+    ``MetaTrader5.initialize(path=...)`` by the broker.
+    """
+    raw = str(configured_value or "").strip()
+    if not raw or raw.upper() == "AUTO":
+        return None
+    path = Path(raw).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"MT5 terminal executable does not exist: {path}")
+    if path.suffix.lower() != ".exe":
+        raise ValueError(f"MT5 terminal executable must be an .exe file: {path}")
+    return path
+
 def _atomic_tmp_path(path: Path) -> Path:
     return path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
 
@@ -98,5 +116,14 @@ def _write_json_atomic(path: Path, payload: Any, *, ensure_ascii: bool = False, 
     return path
 
 def load_config(path: Path) -> dict:
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
+    """Load one JSON config consistently for preflight and runtime.
+
+    ``utf-8-sig`` accepts both ordinary UTF-8 and a leading BOM.  Keeping the
+    parser here prevents preflight/runtime disagreement for the same file.
+    """
+    resolved = Path(path).expanduser().resolve()
+    with resolved.open(encoding="utf-8-sig") as f:
+        value = json.load(f)
+    if not isinstance(value, dict):
+        raise ValueError(f"config root must be a JSON object: {resolved}")
+    return value

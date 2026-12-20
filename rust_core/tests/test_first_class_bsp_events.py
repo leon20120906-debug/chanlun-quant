@@ -29,8 +29,17 @@ def _bind_metrics(levels, metrics, revision="sha256:macd"):
             "segment_idx": idx, "segment_t1": row["t1"], "segment_t2": row["t2"],
             "source_root_l0_segment_indices": list(row["source_root_l0_segment_indices"]),
             "macd_revision": revision,
+            "macd_interval_source_complete": True,
+            "macd_interval_line_values_complete": True,
         })
     return metrics
+
+
+def _center_metrics(*indices):
+    return {
+        idx: {"dif_low": -0.2, "dif_high": 0.2, "dea_low": -0.1, "dea_high": 0.1, "bar_count": 1}
+        for idx in indices
+    }
 
 
 def _downtrend_fixture():
@@ -60,6 +69,7 @@ def _downtrend_fixture():
     ]
     metrics = {
         "L2": {
+            **_center_metrics(4, 5, 6),
             3: {"negative_area": 10.0, "macd_negative_peak_abs": 4.0, "dif_low": -5.0, "dea_low": -4.0, "bar_count": 30},
             7: {"negative_area": 4.0, "macd_negative_peak_abs": 2.0, "dif_low": -2.0, "dea_low": -1.5, "bar_count": 24},
         }
@@ -164,6 +174,7 @@ def test_first_class_compares_complete_connecting_leg_when_centers_are_separated
     )
     metrics = {
         "L2": {
+            **_center_metrics(6, 7, 8),
             5: {
                 "negative_area": 10.0,
                 "macd_negative_peak_abs": 4.0,
@@ -221,6 +232,7 @@ def test_detects_mirrored_first_sell_from_two_center_uptrend():
         center.update({"zd": 200 - old_zg, "zg": 200 - old_zd})
         center["parent_direction"] = "up"
     metrics = {"L2": {
+        **_center_metrics(4, 5, 6),
         3: {"positive_area": 10.0, "macd_positive_peak": 4.0, "dif_high": 5.0, "dea_high": 4.0, "bar_count": 30},
         7: {"positive_area": 4.0, "macd_positive_peak": 2.0, "dif_high": 2.0, "dea_high": 1.5, "bar_count": 24},
     }}

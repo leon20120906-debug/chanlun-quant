@@ -13,6 +13,12 @@ from chan_recursive_engine.io.data_sources import (
     TdxNoDataError, TdxTransportError, fetch_klines_from_source, parse_decimal_exact,
 )
 
+from .baostock_fallback import (
+    BaoStockResponseError,
+    BaoStockSessionNotUpdatedError,
+    BaoStockTransportError,
+    failed_response_error,
+)
 from .universe import normalize_cn_symbol
 
 
@@ -343,8 +349,17 @@ def combine_kline_batches(cached, fetched, *, start_dt: datetime, end_dt_exclusi
         requested_end = parse_datetime(requested.get("end_exclusive"))
         if requested_start is None or requested_end is None or requested_start > start_dt or requested_end < end_dt_exclusive:
             raise KlineValidationError("source_switch_requires_full_requested_range")
-        if cached and (not fetched or parse_datetime(fetched[0]["time"]) > parse_datetime(cached[0]["time"])
-                       or parse_datetime(fetched[-1]["time"]) < parse_datetime(cached[-1]["time"])):
+        cached_in_window = [
+            row
+            for row in cached
+            if (dt := parse_datetime(row.get("time"))) is not None
+            and start_dt <= dt < end_dt_exclusive
+        ]
+        if cached_in_window and (
+            not fetched
+            or parse_datetime(fetched[0]["time"]) > parse_datetime(cached_in_window[0]["time"])
+            or parse_datetime(fetched[-1]["time"]) < parse_datetime(cached_in_window[-1]["time"])
+        ):
             raise KlineValidationError("replacement_does_not_cover_cached_range")
         selected = fetched
     else:
@@ -359,7 +374,7 @@ def _fetch_baostock_fallback(*, symbol: str, start_dt: datetime, end_dt_exclusiv
         end_dt_exclusive=end_dt_exclusive, timeout_seconds=timeout_seconds)
     try:
         if response.get("status") != "SUCCEEDED":
-            raise KlineValidationError(str(response.get("error") or "baostock_fetch_failed"))
+            raise failed_response_error(response)
         if response.get("response_adjustflag") != "3":
             raise KlineValidationError("baostock_requires_unadjusted_response")
         fields = response.get("fields") or []
@@ -384,7 +399,9 @@ def _fetch_baostock_fallback(*, symbol: str, start_dt: datetime, end_dt_exclusiv
         validated = validate_kline_rows(rows, base_level="5M", bar_time_semantics="end", market="cn_sh_sz")
         target_date = (end_dt_exclusive - timedelta(days=1)).strftime("%Y-%m-%d")
         if not validated or validated[-1]["time"] != f"{target_date} 15:00:00":
-            raise KlineValidationError("baostock_requested_session_not_closed_or_updated")
+            raise BaoStockSessionNotUpdatedError(
+                "baostock_requested_session_not_closed_or_updated"
+            )
         if len(validated) < max(800, int(minimum_rows)):
             raise KlineValidationError(f"baostock_kline_count_below_{max(800, int(minimum_rows))}: {len(validated)}")
         return KlineBatch(validated, {"provider": "baostock", "price_adjustment": "unadjusted",
@@ -393,9 +410,17 @@ def _fetch_baostock_fallback(*, symbol: str, start_dt: datetime, end_dt_exclusiv
             "requested_range": {"start": start_dt.isoformat(), "end_exclusive": end_dt_exclusive.isoformat()},
             "evidence_path": str(evidence_path), "raw_sha256": response.get("raw_sha256")})
     except Exception as exc:
-        failure = exc if isinstance(exc, KlineValidationError) else KlineValidationError(str(exc))
+        typed_failures = (
+            BaoStockResponseError,
+            BaoStockSessionNotUpdatedError,
+            BaoStockTransportError,
+            KlineValidationError,
+        )
+        failure = exc if isinstance(exc, typed_failures) else KlineValidationError(str(exc))
         failure.failure_context = {**dict(getattr(failure, "failure_context", {}) or {}),
-            "fallback_provider": "baostock", "evidence_path": str(evidence_path)}
+            "fallback_provider": "baostock", "evidence_path": str(evidence_path),
+            "fallback_error_code": str(getattr(failure, "baostock_error_code", "") or ""),
+            "fallback_error_stage": str(getattr(failure, "baostock_error_stage", "") or "")}
         raise failure
 
 
@@ -459,7 +484,15 @@ def fetch_symbol_klines(
                     start_dt=fallback_start_dt or start_dt, end_dt_exclusive=end_dt_exclusive,
                     timeout_seconds=fallback_timeout_seconds, minimum_rows=fallback_min_rows)
             except Exception as fallback_error:
-                failure = KlineValidationError(f"tdx_and_baostock_failed: {fallback_error}")
+                message = f"tdx_and_baostock_failed: {fallback_error}"
+                if isinstance(fallback_error, BaoStockTransportError):
+                    failure = BaoStockTransportError(message)
+                elif isinstance(fallback_error, BaoStockSessionNotUpdatedError):
+                    failure = BaoStockSessionNotUpdatedError(message)
+                elif isinstance(fallback_error, BaoStockResponseError):
+                    failure = BaoStockResponseError(message)
+                else:
+                    failure = KlineValidationError(message)
                 failure.failure_context = {"primary_error": str(primary_error),
                     "primary_failure_context": dict(getattr(primary_error, "failure_context", {}) or {}),
                     "fallback_error": str(fallback_error),

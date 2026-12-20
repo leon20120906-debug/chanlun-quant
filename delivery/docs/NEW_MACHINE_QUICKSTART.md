@@ -1,6 +1,6 @@
-# 新电脑快速部署（V51）
+# 新电脑快速部署（V71 R4F）
 
-在仓库根目录执行 `setup_new_machine.cmd`。它检查 Python 3.11+ 64 位，创建 `.venv`，联网安装完整依赖，按锁文件构建两个 Rust 二进制，并运行 V51 离线 L0→L4 自检。它不会连接 broker、同步数据或覆盖 MT5 用户文件。
+在仓库根目录执行 `setup_new_machine.cmd`。它检查 Python 3.11+ 64 位，创建 `.venv`，联网安装完整依赖，按锁文件构建两个 Rust 二进制，并运行 V71 R4F 离线 L0→L2 自检。它不会连接 broker、同步数据或覆盖 MT5 用户文件。
 
 完整链路还需要 Rust stable MSVC、Visual Studio C++ Build Tools/Windows SDK，以及已安装并登录的 MT5。多终端时设置 `MT5_FILES_DIR` 指向所选终端的 `MQL5\Files`。
 

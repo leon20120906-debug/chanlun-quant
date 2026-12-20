@@ -1,0 +1,37 @@
+{
+  "schema_version": "v66_windows_offline_profile_v1",
+  "scope": "after_imports_and_preflight_through_original_job_finally",
+  "source_revision": "sha256:74a6ac8ce72bb5a4c53e6b3a605ae2a681719ef5361ebae92ff1f9b779dfa713",
+  "source_manifest_sha256": "1c63d594825eed2064d6623f51a0686ce505ce1c734ec01d983a7a3a871f9ceb",
+  "dataset_manifest_sha256": "e3de3b0b432f1bf3258588a83b6c4577b1235b490d08fe0eb07857d2bb645221",
+  "comparison_tool_manifest_sha256": "45867495a8295b321c0c7ad7b4aadc5ace239e54fa61a149bbb62421aea29f9a",
+  "entry_thresholds": [
+    700,
+    10,
+    10
+  ],
+  "gc_enabled": true,
+  "cpu_index": 4,
+  "interpreter": {
+    "implementation": "CPython",
+    "version": "3.12.14",
+    "os": "win32",
+    "machine": "AMD64",
+    "executable_sha256": "1a967738a234a3bd90e8fa8b925e20a994326e1eb8b74913026a9449a933e6db",
+    "dll_sha256": "46561f1d4e29afed8db6b8bcde7be110d56d6598ae78cc0cf10b2db8360d9c5e"
+  },
+  "windows_files": {
+    "win_runtime.py": "e8cdba91b5bac9061ef1ed81f263b7add6acc4db0f8bda39bc79aa61d8da1c0f",
+    "windows_run_symbol_full.py": "21f9cc139f3540a0fe90b4e225bce38fac60fc94d53fa79a9da3940e9c463569",
+    "windows_supervisor.py": "ad876652317b0d5f7f3025703ed1421d5da89434fc6eebf1e5c8ce5c20af1606"
+  },
+  "frozen_linux_files": {
+    "gc7000_profile.json": "ab1d1d0aa99e0eb5d90e917f74a1dbf935f2b028ef277d458b0a9561940257ef",
+    "gc7000_run_symbol_full.py": "40f29197784d38a849e2a2d70fa4cce1c96b55af231340cbe382e6a0ebbb1814",
+    "gc7000_runtime_profile.py": "5d2320e5793d7885c512938b2bad26b4bd57d26c2b4e872f2f97b82841f2ad45",
+    "run_symbol_full.py": "5f1572d5a515e3fb3448f2b11e262f5d7bb2e5616a39cc42a2e9e854e8a056d6",
+    "performance_observers.py": "0c5f6a739964c5dc5f931fc0882cea34ed5555792709945856180dd76dd384b3"
+  },
+  "profile_id": "P9-Windows-GC7000-v1",
+  "threshold0": 7000
+}

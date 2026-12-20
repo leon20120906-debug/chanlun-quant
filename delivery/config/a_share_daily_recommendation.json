@@ -1,5 +1,6 @@
 {
   "market": "cn_sh_sz",
+  "analysis_enabled": false,
   "base_level": "5M",
   "lookback_days": 183,
   "data_source": "tdx",
@@ -49,7 +50,7 @@
     "watch": true
   },
   "telegram": {
-    "enabled": true,
+    "enabled": false,
     "config_path": "config/telegram.local.json",
     "send_html": false,
     "send_csv": false,

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+if __name__ == "__main__":
+    raise SystemExit("A股分析与推送已停用。")
+
 import sys
 from pathlib import Path as _PathForBootstrap
 
@@ -36,6 +39,7 @@ from _paths import OUTPUT_ROOT, REPO_ROOT, RUST_CORE_ROOT, VER5_RELEASE_ROOT, ad
 add_project_paths()
 
 from a_share_scanner.causal import daily_snapshot_causal_gate  # noqa: E402
+from a_share_scanner.position_ledger import recheck_telegram_sell_holdings  # noqa: E402
 from a_share_scanner.production_runtime import (  # noqa: E402
     ArtifactValidationError,
     CalendarDataError,
@@ -53,7 +57,12 @@ from a_share_scanner.production_runtime import (  # noqa: E402
     validate_artifact,
     validate_artifacts,
 )
-from a_share_scanner.report import REPORT_FIELDS, _flat_candidate  # noqa: E402
+from a_share_scanner.report import (  # noqa: E402
+    REPORT_FIELDS,
+    _flat_candidate,
+    _target_display_values,
+    _target_reference_price,
+)
 from a_share_scanner.run_revision import (  # noqa: E402
     EXPECTED_ENDPOINT_POLICY,
     EXPECTED_INCREMENTAL_SCOPE,
@@ -97,6 +106,10 @@ from chan_recursive_engine.notify.telegram import TelegramClient, load_telegram_
 from chan_recursive_engine.a_share.universe import normalize_cn_symbol  # noqa: E402
 from chan_recursive_engine.a_share.cache_health import inspect_cache_health  # noqa: E402
 from a_share.run_daily_recommendation import (  # noqa: E402
+    _candidate_bucket,
+    _candidate_label,
+    _read_config,
+    _telegram_candidate_groups,
     bind_scoped_validation_scope,
     build_telegram_message,
 )
@@ -123,7 +136,7 @@ _DEFAULT_DISABLED_CAUSAL_COVERAGE = {
 
 
 def _lock_v43_environment() -> None:
-    """Pin every supervised stock run to the formal V43 execution profile."""
+    """Pin every supervised stock run to the current production execution profile."""
     os.environ["CHAN_L0_RULESET"] = EXPECTED_RULESET
     os.environ["CHAN_L0_ENDPOINT_POLICY"] = EXPECTED_ENDPOINT_POLICY
     os.environ["CHAN_INCREMENTAL_SCOPE"] = EXPECTED_INCREMENTAL_SCOPE
@@ -2192,8 +2205,8 @@ class _CandidateTableParser(HTMLParser):
 
 
 def _html_candidate_projection(candidate: Mapping[str, Any]) -> list[str]:
-    invalidation = candidate.get("invalidation")
-    invalidation_map = dict(invalidation) if isinstance(invalidation, Mapping) else {}
+    target_price, target_space, target_basis = _target_display_values(candidate)
+    reference_price = _target_reference_price(candidate)
     label = str(
         candidate.get("bsp_code")
         or candidate.get("bsp_label")
@@ -2217,13 +2230,18 @@ def _html_candidate_projection(candidate: Mapping[str, Any]) -> list[str]:
         str(candidate.get("first_observed_trade_date", "")),
         str(candidate.get("event_time", "")),
         str(candidate.get("event_price", "")),
-        str(invalidation_map.get("price", "")),
+        reference_price,
+        target_price,
+        target_space,
+        target_basis,
     ]
 
 
 def _html_sell_projection(signal: Mapping[str, Any]) -> list[str]:
     """Return the exact sell-summary row emitted by ``report.py``."""
     row = _flat_candidate(signal)
+    target_price, target_space, target_basis = _target_display_values(signal)
+    reference_price = _target_reference_price(signal)
     return [
         str(row.get("symbol", "")),
         str(row.get("name", "")),
@@ -2233,8 +2251,10 @@ def _html_sell_projection(signal: Mapping[str, Any]) -> list[str]:
         str(row.get("fractal_confirmation_time", "")),
         str(row.get("event_time", "")),
         str(row.get("event_price", "")),
-        str(row.get("current_price", "")),
-        str(row.get("invalidation_price", "")),
+        reference_price,
+        target_price,
+        target_space,
+        target_basis,
     ]
 
 
@@ -2278,7 +2298,8 @@ def _html_matches_canonical_candidates(
         sell_table, table = parser.tables
         sell_headers = [
             "代码", "名称", "卖点", "首次发出", "信号价",
-            "顶分型确认", "极值时间", "极值价格", "现价", "失效价",
+            "顶分型确认", "极值时间", "极值价格", "收盘参考价", "结构目标价",
+            "距现价空间", "取价依据",
         ]
         sell_header_rows = sell_table.get("header_rows") or []
         sell_data_rows = sell_table.get("data_rows") or []
@@ -2286,7 +2307,7 @@ def _html_matches_canonical_candidates(
             return False
         sell_header_cells = sell_header_rows[0].get("cells") or []
         if (
-            len(sell_header_cells) != 10
+            len(sell_header_cells) != 12
             or [parser._text(cell) for cell in sell_header_cells] != sell_headers
             or any(cell.get("tag") != "th" or cell.get("attrs") for cell in sell_header_cells)
         ):
@@ -2298,7 +2319,7 @@ def _html_matches_canonical_candidates(
             for sell_row in sell_data_rows:
                 sell_cells = sell_row.get("cells") or []
                 if (
-                    len(sell_cells) != 10
+                    len(sell_cells) != 12
                     or any(
                         cell.get("tag") != "td" or cell.get("attrs")
                         for cell in sell_cells
@@ -2317,7 +2338,7 @@ def _html_matches_canonical_candidates(
             if (
                 len(sell_cells) != 1
                 or sell_cells[0].get("tag") != "td"
-                or dict(sell_cells[0].get("attrs") or {}) != {"colspan": "10"}
+                or dict(sell_cells[0].get("attrs") or {}) != {"colspan": "12"}
                 or parser._text(sell_cells[0]) != "本次没有符合条件的卖点。"
             ):
                 return False
@@ -2325,13 +2346,14 @@ def _html_matches_canonical_candidates(
         table = parser.tables[0]
     expected_headers = [
         "排名", "代码", "名称", "方向", "买卖点", "候选状态",
-        "分析通道", "分析状态", "就绪状态", "首次观察交易日", "事件时间", "事件价", "失效价",
+        "分析通道", "分析状态", "就绪状态", "首次观察交易日", "事件时间", "事件价",
+        "收盘参考价", "结构目标价", "距现价空间", "取价依据",
     ]
     headers = table.get("header_rows") or []
     if len(headers) != 1:
         return False
     header_cells = headers[0].get("cells") or []
-    if len(header_cells) != 13:
+    if len(header_cells) != 16:
         return False
     if [parser._text(cell) for cell in header_cells] != expected_headers:
         return False
@@ -2349,7 +2371,7 @@ def _html_matches_canonical_candidates(
         attrs = dict(cells[0].get("attrs") or {})
         classes = set(str(attrs.get("class") or "").split())
         return (
-            attrs.get("colspan") == "13"
+            attrs.get("colspan") == "16"
             and "empty" in classes
             and parser._text(cells[0]) == "本交易日没有符合正式规则的候选。"
         )
@@ -2360,7 +2382,7 @@ def _html_matches_canonical_candidates(
     rows: list[list[str]] = []
     for index, row in enumerate(data_rows):
         cells = row.get("cells") or []
-        if len(cells) != 13:
+        if len(cells) != 16:
             return False
         lane_attr = str((cells[6].get("attrs") or {}).get("data-analysis-lane") or "")
         expected_lane = str(dict(candidates[index]).get("analysis_lane") or "")
@@ -2640,23 +2662,23 @@ def _message_semantic_projection(
     template can invalidate delivery identity without pretending old records
     are equivalent.
     """
-    candidates = [dict(item) for item in (candidate_report.get("candidates") or []) if isinstance(item, Mapping)]
+    display_groups = _telegram_candidate_groups(candidate_report.get("candidates") or [])
     summary_data = summary_report.get("summary") if isinstance(summary_report.get("summary"), Mapping) else summary_report
     groups: dict[str, list[dict[str, Any]]] = {}
+    group_counts: dict[str, int] = {}
     for side in ("buy", "sell"):
         for bucket in ("confirmed", "watch"):
             group_key = f"{side}:{bucket}"
-            group = [
-                item for item in candidates
-                if (str(item.get("side") or "").strip().lower() if str(item.get("side") or "").strip().lower() in {"buy", "sell"} else "buy") == side
-                and (str(item.get("candidate_bucket") or "").strip().lower() if str(item.get("candidate_bucket") or "").strip().lower() in {"confirmed", "watch"} else ("confirmed" if str(item.get("signal_bucket") or "").strip().lower() == "enter" else "watch")) == bucket
-            ]
+            zones = [display_groups[f"current_{bucket}_{side}"]]
+            if bucket == "confirmed":
+                zones.insert(0, display_groups[f"historical_confirmed_{side}"])
+            group_counts[f"{side}_{bucket}"] = sum(map(len, zones))
             groups[group_key] = [
                 {
                     "symbol": str(item.get("symbol") or ""),
                     "name": str(item.get("name") or ""),
-                    "label": str(item.get("bsp_label") or item.get("buy_label") or item.get("bsp_code") or item.get("buy_type") or ""),
-                    "state": str(item.get("candidate_bucket_label") or ("结构确认" if bucket == "confirmed" else "尾部观察")),
+                    "label": _candidate_label(item),
+                    "state": str(item.get("candidate_bucket_label") or ("结构确认" if _candidate_bucket(item) == "confirmed" else "尾部观察")),
                     "event_time": str(item.get("event_time") or item.get("anchor_time") or ""),
                     "event_price": str(item.get("event_price") or item.get("anchor_price") or ""),
                     "invalid_price": str((dict(item.get("invalidation")) if isinstance(item.get("invalidation"), Mapping) else {}).get("price") or item.get("invalid_price") or ""),
@@ -2668,7 +2690,7 @@ def _message_semantic_projection(
                     "first_observed_trade_date": str(item.get("first_observed_trade_date") or ""),
                     "historical_claim_revision": str(item.get("historical_claim_revision") or ""),
                 }
-                for item in group[:max_items_per_bucket]
+                for zone in zones for item in zone[:max_items_per_bucket]
             ]
     return {
         "schema_version": _MESSAGE_DIGEST_SCHEMA,
@@ -2678,11 +2700,8 @@ def _message_semantic_projection(
         "counts": {
             "success_count": summary_data.get("success_count", 0),
             "failure_count": summary_data.get("failure_count", 0),
-            "candidate_count": len(candidates),
-            "buy_confirmed": len([item for item in candidates if str(item.get("side") or "").lower() == "buy" and str(item.get("candidate_bucket") or "").lower() == "confirmed"]),
-            "buy_watch": len([item for item in candidates if str(item.get("side") or "").lower() == "buy" and str(item.get("candidate_bucket") or "").lower() == "watch"]),
-            "sell_confirmed": len([item for item in candidates if str(item.get("side") or "").lower() == "sell" and str(item.get("candidate_bucket") or "").lower() == "confirmed"]),
-            "sell_watch": len([item for item in candidates if str(item.get("side") or "").lower() == "sell" and str(item.get("candidate_bucket") or "").lower() == "watch"]),
+            "candidate_count": sum(group_counts.values()),
+            **group_counts,
         },
         "max_items_per_bucket": int(max_items_per_bucket),
         "displayed_candidates": groups,
@@ -2694,6 +2713,7 @@ def _canonical_reports_digest(
     *,
     child: Mapping[str, Any] | None = None,
     max_items_per_bucket: int | None = None,
+    notification_candidates: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     try:
         candidate_report = json.loads(Path(str(artifacts["json"]["path"])).read_text(encoding="utf-8"))
@@ -2702,9 +2722,22 @@ def _canonical_reports_digest(
         raise ArtifactValidationError("canonical reports cannot be read for semantic digest") from exc
     if not isinstance(candidate_report, Mapping) or not isinstance(summary_report, Mapping):
         raise ArtifactValidationError("canonical report roots must be objects")
+    if notification_candidates is not None:
+        candidate_report = {**candidate_report, "candidates": notification_candidates}
     limit = _message_limit_from_child(child) if max_items_per_bucket is None else max(0, int(max_items_per_bucket))
     basis = _message_semantic_projection(candidate_report, summary_report, max_items_per_bucket=limit)
     return hashlib.sha256(json.dumps(basis, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _notification_candidates_for_delivery(
+    candidates: Sequence[Mapping[str, Any]], *, config_path: Path,
+) -> list[Mapping[str, Any]]:
+    try:
+        ledger_path = _read_config(config_path).get("position_ledger_path")
+    except (OSError, ValueError):
+        ledger_path = None
+    # The supervised scan child also resolves relative paths from REPO_ROOT.
+    return recheck_telegram_sell_holdings(candidates, ledger_path, base_dir=REPO_ROOT)
 
 
 def _message_for_delivery(
@@ -2712,6 +2745,7 @@ def _message_for_delivery(
     *,
     run_dir: Path,
     artifacts: Mapping[str, Mapping[str, Any]] | None = None,
+    notification_candidates: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[str, str]:
     """Rebuild Telegram text from validated canonical reports.
 
@@ -2748,7 +2782,7 @@ def _message_for_delivery(
     message = build_telegram_message(
         trade_date=str(candidate_report.get("trade_date") or child.get("trade_date") or ""),
         summary=summary_report,
-        candidates=[dict(item) for item in candidates if isinstance(item, Mapping)],
+        candidates=candidates if notification_candidates is None else notification_candidates,
         max_items_per_bucket=max_items_per_bucket,
     )
     return message, hashlib.sha256(message.encode("utf-8")).hexdigest()
@@ -3393,8 +3427,11 @@ def _deliver_telegram(
     message: str,
     report_sha256: str,
     artifacts: Mapping[str, Mapping[str, Any]],
+    notification_candidates: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    canonical_reports_digest = _canonical_reports_digest(artifacts, child=child)
+    canonical_reports_digest = _canonical_reports_digest(
+        artifacts, child=child, notification_candidates=notification_candidates,
+    )
     if args.no_send or not getattr(args, "telegram_enabled", True):
         summary = {
             "enabled": False,
@@ -4227,7 +4264,15 @@ def _run_open_day(args: argparse.Namespace, *, trade_date: str, date_root: Path)
             causal_gate=causal_gate,
             historical_ledger=ledger_stage,
         )
-        message, message_sha = _message_for_delivery(child, run_dir=run_dir, artifacts=artifacts)
+        notification_candidates = None
+        if not args.no_send and getattr(args, "telegram_enabled", True):
+            notification_candidates = _notification_candidates_for_delivery(
+                candidates, config_path=args.config,
+            )
+        message, message_sha = _message_for_delivery(
+            child, run_dir=run_dir, artifacts=artifacts,
+            notification_candidates=notification_candidates,
+        )
         if getattr(args, "scoped_delivery_validation", False):
             scope = dict(getattr(args, "validation_scope", {}) or {})
             message = (
@@ -4280,6 +4325,7 @@ def _run_open_day(args: argparse.Namespace, *, trade_date: str, date_root: Path)
             message=message,
             report_sha256=message_sha,
             artifacts=artifacts,
+            notification_candidates=notification_candidates,
         )
         # The Telegram store has already recorded per-chunk transitions, but
         # the supervisor must also persist the complete outcome/reference set
@@ -4549,7 +4595,3 @@ def main(argv: list[str] | None = None) -> int:
     except CalendarDataError as exc:
         print(json.dumps({"ok": False, "reason": str(exc)}, ensure_ascii=False))
         return 2
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

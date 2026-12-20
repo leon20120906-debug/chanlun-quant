@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+if __name__ == "__main__":
+    raise SystemExit("A股分析与推送已停用。")
+
 import sys
 from pathlib import Path as _PathForBootstrap
 
@@ -58,6 +61,10 @@ from a_share_scanner.historical_ledger import (  # noqa: E402
     validate_ledger_proposal,
 )
 from a_share_scanner.production_runtime import now_shanghai, sha256_file  # noqa: E402
+from a_share_scanner.position_ledger import (  # noqa: E402
+    recheck_telegram_sell_holdings,
+    telegram_notification_items,
+)
 from a_share_scanner.run_revision import (  # noqa: E402
     load_run_revision_evidence,
     validate_current_run_revision,
@@ -174,6 +181,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # these and retain the existing CLI behavior.
     parser.add_argument("--run-id", default="", help="unique supervisor run identifier")
     parser.add_argument("--runtime-dir", type=Path, default=None, help="per-run runtime directory")
+    parser.add_argument(
+        "--log-dir",
+        type=Path,
+        default=None,
+        help="optional log directory override; omitted keeps the existing default",
+    )
     parser.add_argument("--progress-path", type=Path, default=None, help="atomic JSON progress heartbeat path")
     parser.add_argument("--l0-end-state-generation", type=Path, default=None,
                         help="read-only previous successful L0 end observation generation")
@@ -183,7 +196,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--run-revision-evidence",
         type=Path,
         default=None,
-        help="immutable V40 source/config revision captured by the local daily wrapper",
+        help="immutable current source/config revision captured by the local daily wrapper",
     )
     parser.add_argument("--base-level", default=None)
     parser.add_argument("--expected-stock-count", type=int, default=None)
@@ -426,6 +439,123 @@ def _as_int(value: Any, default: int = 0) -> int:
         return default
 
 
+_COVERAGE_GATE_FAILURE_FIELDS = (
+    "publication_policy",
+    "partial_results",
+    "failure_ratio_gate_applied",
+    "exact_once_results_passed",
+    "passed",
+    "reason",
+    "classification",
+    "min_success_ratio",
+    "max_failure_count",
+    "expected_stock_count",
+    "actual_stock_count",
+    "unique_stock_count",
+    "expected_count_passed",
+    "strict_production_gate",
+    "deterministic_failure_ratio",
+    "max_deterministic_failure_ratio",
+    "transient_failure_ratio",
+    "max_transient_failure_ratio",
+    "deterministic_failure_count",
+    "transient_failure_count",
+    "unknown_failure_count",
+    "retry_exhausted_count",
+)
+
+
+def _coverage_gate_failure_context(
+    scan_result: Mapping[str, Any],
+    *,
+    trade_date: str,
+    run_id: str,
+    run_revision_evidence: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Return only the small, terminal coverage evidence safe for child logs."""
+
+    gate_raw = scan_result.get("coverage_gate")
+    if not isinstance(gate_raw, Mapping) or gate_raw.get("passed") is not False:
+        return None
+    gate = {
+        key: gate_raw.get(key)
+        for key in _COVERAGE_GATE_FAILURE_FIELDS
+        if key in gate_raw
+    }
+    failure_classes = gate_raw.get("failure_classes")
+    if not isinstance(failure_classes, Mapping):
+        failure_classes = scan_result.get("failure_class_counts")
+    failure_classes = dict(failure_classes or {})
+    revision = scan_result.get("run_revision")
+    revision_map = dict(revision) if isinstance(revision, Mapping) else {}
+    evidence = dict(run_revision_evidence or {})
+    counts = {
+        "success_count": _as_int(scan_result.get("success_count")),
+        "failure_count": _as_int(scan_result.get("failure_count")),
+        "deterministic_failure_count": _as_int(
+            gate_raw.get(
+                "deterministic_failure_count",
+                failure_classes.get("deterministic"),
+            )
+        ),
+        "transient_failure_count": _as_int(
+            gate_raw.get("transient_failure_count", failure_classes.get("transient"))
+        ),
+        "unknown_failure_count": _as_int(
+            gate_raw.get("unknown_failure_count", failure_classes.get("unknown"))
+        ),
+        "retry_exhausted_count": _as_int(
+            gate_raw.get(
+                "retry_exhausted_count",
+                scan_result.get("retry_exhausted_count"),
+            )
+        ),
+    }
+    return {
+        "failure_stage": "coverage_gate",
+        "run_identity": {
+            "trade_date": str(trade_date),
+            "run_id": str(run_id),
+            "run_revision_id": str(
+                revision_map.get("run_revision_id")
+                or evidence.get("run_revision_id")
+                or ""
+            ),
+            "rule_version": str(
+                revision_map.get("rule_version")
+                or evidence.get("rule_version")
+                or ""
+            ),
+        },
+        "metrics": {
+            "stock_count": _as_int(scan_result.get("stock_count")),
+            "success_ratio": scan_result.get("success_ratio"),
+        },
+        "counts": counts,
+        "coverage_gate": gate,
+    }
+
+
+def _coverage_gate_runtime_reason(
+    context: Mapping[str, Any], *, diagnostics: Path
+) -> str:
+    gate = dict(context.get("coverage_gate") or {})
+    metrics = dict(context.get("metrics") or {})
+    counts = dict(context.get("counts") or {})
+    return (
+        "scan coverage gate failed: "
+        f"reason={gate.get('reason')} "
+        f"success_ratio={metrics.get('success_ratio')} "
+        f"min_success_ratio={gate.get('min_success_ratio')} "
+        f"deterministic_failure_count={counts.get('deterministic_failure_count')} "
+        f"deterministic_failure_ratio={gate.get('deterministic_failure_ratio')} "
+        f"max_deterministic_failure_ratio={gate.get('max_deterministic_failure_ratio')} "
+        f"transient_failure_count={counts.get('transient_failure_count')} "
+        f"unknown_failure_count={counts.get('unknown_failure_count')} "
+        f"diagnostics={diagnostics}"
+    )
+
+
 def _candidate_bucket(candidate: Mapping[str, Any]) -> str:
     value = str(candidate.get("candidate_bucket") or "").strip().lower()
     if value in {"confirmed", "watch"}:
@@ -647,6 +777,35 @@ def _format_candidate_line(
     )
 
 
+def _telegram_candidate_groups(
+    candidates: Sequence[Mapping[str, Any]],
+) -> dict[str, list[Mapping[str, Any]]]:
+    groups: dict[str, list[Mapping[str, Any]]] = {
+        key: []
+        for key in (
+            "historical_confirmed_buy",
+            "historical_confirmed_sell",
+            "current_confirmed_buy",
+            "current_confirmed_sell",
+            "current_watch_buy",
+            "current_watch_sell",
+        )
+    }
+    for item in telegram_notification_items(candidates):
+        lane = str(item.get("analysis_lane") or "").strip().lower()
+        side = _candidate_side(item)
+        if lane in _HISTORICAL_LANES:
+            key = f"historical_confirmed_{side}"
+        elif lane in {"current", "current_growth", "current_realtime", "current_prewatch", "causal", "online"}:
+            key = f"current_{_candidate_bucket(item)}_{side}"
+        else:
+            raise LedgerIntegrityError(
+                f"candidate has no publishable report zone: {lane or '<empty>'}"
+            )
+        groups[key].append(item)
+    return groups
+
+
 def build_telegram_message(
     *,
     trade_date: str,
@@ -672,45 +831,20 @@ def build_telegram_message(
             else max_watch_items
         ),
     )
-    historical_lanes = {
-        "historical_morphology", "historical", "retrospective_bootstrap"
-    }
-    groups: dict[str, list[dict[str, Any]]] = {
-        key: []
-        for key in (
-            "historical_confirmed_buy",
-            "historical_confirmed_sell",
-            "current_confirmed_buy",
-            "current_confirmed_sell",
-            "current_watch_buy",
-            "current_watch_sell",
-        )
-    }
-    for item in candidates:
-        lane = str(item.get("analysis_lane") or "").strip().lower()
-        side = _candidate_side(item)
-        bucket = _candidate_bucket(item)
-        if lane in historical_lanes:
-            key = f"historical_confirmed_{side}"
-        elif lane in {"current", "current_growth", "current_realtime", "current_prewatch", "causal", "online"}:
-            key = f"current_{bucket}_{side}"
-        else:
-            raise LedgerIntegrityError(
-                f"candidate has no publishable report zone: {lane or '<empty>'}"
-            )
-        if key not in groups:
-            raise LedgerIntegrityError(f"candidate report zone is invalid: {key}")
-        groups[key].append(dict(item))
+    groups = _telegram_candidate_groups(candidates)
     summary_data = dict(summary.get("summary") or summary)
+    has_sells = any(items for zone, items in groups.items() if zone.endswith("_sell"))
+    title = "沪深A股正式规则买卖点扫描" if has_sells else "沪深A股正式规则买点扫描"
+    second_class = "二买/二卖" if has_sells else "二买"
     lines = [
-        f"<b>沪深A股正式规则买卖点扫描 {html.escape(trade_date)}</b>",
+        f"<b>{title} {html.escape(trade_date)}</b>",
         "口径：收盘后5M｜股票池：沪深（不含北交所）｜规则：official sidepath L0-L4 + chan_bsp",
         (
             f"成功：{_as_int(summary_data.get('success_count'))}"
             f"｜失败：{_as_int(summary_data.get('failure_count'))}"
-            f"｜候选：{len(candidates)}"
+            f"｜候选：{sum(map(len, groups.values()))}"
         ),
-        "口径：历史二买/二卖按形态确认，不要求区间套；当下二买/二卖仍须实时一类锚点和区间套确认。",
+        f"口径：历史{second_class}按形态确认，不要求区间套；当下{second_class}仍须实时一类锚点和区间套确认。",
     ]
     section_meta = (
         ("historical_confirmed_buy", "historical_confirmed_buy | historical confirmed buy", limit_confirmed),
@@ -722,6 +856,8 @@ def build_telegram_message(
     )
     for zone, title, limit in section_meta:
         items = groups[zone]
+        if zone.endswith("_sell") and not items:
+            continue
         lines.extend(["", f"<b>[{title}]: {len(items)}</b>"])
         if items:
             lines.extend(
@@ -802,6 +938,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": False, "reason": "invalid trade date", "trade_date": raw_trade_date}, ensure_ascii=False))
         return 2
     production_mode = bool(str(args.run_id or "").strip() or args.runtime_dir is not None)
+    failure_run_id = str(
+        args.run_id or os.environ.get("A_SHARE_SUPERVISOR_RUN_ID") or ""
+    ).strip()
     runtime_dir = (Path(args.runtime_dir) if args.runtime_dir is not None else None)
     scoped_validation = bool(args.scoped_delivery_validation)
     validation_scope: dict[str, Any] | None = None
@@ -857,18 +996,22 @@ def main(argv: list[str] | None = None) -> int:
         runtime_dir.mkdir(parents=True, exist_ok=True)
         log_dir = runtime_dir
     else:
-        log_dir = DEFAULT_LOG_DIR / trade_date
+        log_dir = (
+            args.log_dir.resolve()
+            if args.log_dir is not None
+            else DEFAULT_LOG_DIR / trade_date
+        )
     log_dir.mkdir(parents=True, exist_ok=True)
     progress_path = (Path(args.progress_path) if args.progress_path is not None else (log_dir / "progress.json" if production_mode else None))
     # Never delete a same-day latest artifact.  A new production run has its
     # own directory; legacy mode only overwrites the current pointer.
     scan_result: Mapping[str, Any] | None = None
+    run_revision_evidence: dict[str, Any] | None = None
     try:
         config = resolve_daily_config(
             config_path=args.config,
             output_dir=args.output_dir,
         )
-        run_revision_evidence: dict[str, Any] | None = None
         if args.run_revision_evidence is not None:
             run_revision_evidence = load_run_revision_evidence(
                 args.run_revision_evidence
@@ -1019,12 +1162,19 @@ def main(argv: list[str] | None = None) -> int:
                     "results": list(result.get("results") or []),
                 },
             )
-            gate = dict(result.get("coverage_gate") or {})
+            gate_context = _coverage_gate_failure_context(
+                result,
+                trade_date=trade_date,
+                run_id=failure_run_id,
+                run_revision_evidence=run_revision_evidence,
+            )
+            if gate_context is None:
+                raise RuntimeError("scan publishability failed without coverage gate evidence")
             raise RuntimeError(
-                "scan coverage gate failed: "
-                f"success_ratio={result.get('success_ratio')} "
-                f"required={gate.get('min_success_ratio')} "
-                f"diagnostics={blocked_path}"
+                _coverage_gate_runtime_reason(
+                    gate_context,
+                    diagnostics=blocked_path,
+                )
             )
 
         ledger_payload: dict[str, Any] | None = None
@@ -1144,14 +1294,19 @@ def main(argv: list[str] | None = None) -> int:
                 ),
             },
         )
+        tg_conf = dict(config.get("telegram") or {})
+        send_enabled = not production_mode and not args.no_send and bool(tg_conf.get("enabled", True))
+        notification_candidates = list(report_scan["candidates"])
+        if send_enabled:
+            notification_candidates = recheck_telegram_sell_holdings(
+                notification_candidates, config.get("position_ledger_path"),
+            )
         message = build_telegram_message(
             trade_date=trade_date,
             summary=report_scan,
-            candidates=list(report_scan["candidates"]),
+            candidates=notification_candidates,
             max_items_per_bucket=_as_int(
-                dict(config.get("telegram") or {}).get(
-                    "max_items_per_bucket"
-                ),
+                tg_conf.get("max_items_per_bucket"),
                 20,
             ),
         )
@@ -1256,8 +1411,7 @@ def main(argv: list[str] | None = None) -> int:
             encoding="utf-8",
         )
 
-        tg_conf = dict(config.get("telegram") or {})
-        if not production_mode and not args.no_send and bool(tg_conf.get("enabled", True)):
+        if send_enabled:
             _send_telegram(
                 config,
                 telegram_config=args.telegram_config,
@@ -1272,7 +1426,7 @@ def main(argv: list[str] | None = None) -> int:
         error_path = log_dir / ("child_error.json" if production_mode else "latest_error.json")
         failure = {
             "ok": False,
-            "run_id": str(args.run_id or ""),
+            "run_id": failure_run_id,
             "runtime_dir": str(runtime_dir) if runtime_dir is not None else "",
             "schema_version": "a_share_production_run_manifest_v3" if production_mode else "a_share_daily_failure_v1",
             "trade_date": trade_date,
@@ -1283,24 +1437,15 @@ def main(argv: list[str] | None = None) -> int:
         }
         if validation_scope is not None:
             failure["validation_scope"] = dict(validation_scope)
-        if production_mode and isinstance(scan_result, Mapping):
-            coverage_gate = scan_result.get("coverage_gate")
-            if isinstance(coverage_gate, Mapping):
-                failure["coverage_gate"] = dict(coverage_gate)
-            coverage = scan_result.get("coverage")
-            if isinstance(coverage, Mapping):
-                failure["coverage"] = dict(coverage)
-            rows = scan_result.get("results")
-            if isinstance(rows, list):
-                failures = [item for item in rows if isinstance(item, Mapping) and item.get("ok") is False]
-                invalid = [item for item in failures if str(item.get("failure_code") or "").strip().lower() == "invalid_kline"]
-                failure["counts"] = {
-                    "universe_count": len(rows),
-                    "success_count": sum(1 for item in rows if isinstance(item, Mapping) and item.get("ok") is True),
-                    "failure_count": len(failures),
-                    "invalid_kline_count": len(invalid),
-                    "other_failure_count": len(failures) - len(invalid),
-                }
+        if isinstance(scan_result, Mapping):
+            gate_context = _coverage_gate_failure_context(
+                scan_result,
+                trade_date=trade_date,
+                run_id=failure_run_id,
+                run_revision_evidence=run_revision_evidence,
+            )
+            if gate_context is not None:
+                failure.update(gate_context)
             blocked = log_dir / "blocked_scan_diagnostics.json"
             if blocked.is_file():
                 failure["artifacts"] = {
@@ -1308,9 +1453,14 @@ def main(argv: list[str] | None = None) -> int:
                     "child_error": {"path": str(error_path.resolve())},
                 }
             failure["terminal_binding"] = {
-                "run_id": str(args.run_id or ""),
+                "run_id": failure_run_id,
                 "trade_date": trade_date,
-                "reason": "child_nonzero_exit",
+                "run_revision_id": str(
+                    dict(run_revision_evidence or {}).get("run_revision_id") or ""
+                ),
+                "reason": (
+                    "coverage_gate" if gate_context is not None else "child_nonzero_exit"
+                ),
             }
         _write_json(error_path, failure)
         if not production_mode and not args.no_send:
@@ -1338,7 +1488,3 @@ def main(argv: list[str] | None = None) -> int:
                 _write_json(error_path, failure)
         print(json.dumps(failure, ensure_ascii=False, indent=2))
         return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

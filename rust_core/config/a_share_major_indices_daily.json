@@ -1,5 +1,6 @@
 {
   "schema_version": "a_share_major_indices_daily_config_v1",
+  "analysis_enabled": false,
   "market": "cn",
   "data_source": "tdx",
   "instrument": "index",

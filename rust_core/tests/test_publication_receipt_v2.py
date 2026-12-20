@@ -33,11 +33,13 @@ def _seed_receipt_tree(
         (mt5_dir / name).write_text(json.dumps({"name": name}), encoding="utf-8")
 
     manifest = {
+        "output_scope": module.MT5_L2_OUTPUT_SCOPE,
         "revision": "sha256:manifest",
         "input_revision": "sha256:input",
         "quality_gate": {"sidepath_production_ready": True},
     }
     state = {
+        "output_scope": module.MT5_L2_OUTPUT_SCOPE,
         "revision": "sha256:state",
         "current_manifest_revision": "sha256:manifest",
         "market_input_revision": "sha256:market",
@@ -59,6 +61,8 @@ def _seed_receipt_tree(
         f"{stub}_bsp_online_state.json",
         f"{stub}_bsp_macd_early_warning_state.json",
         f"{stub}_bsp_prewatch_state.json",
+        f"{stub}_fractal_bsp_state.json",
+        f"{stub}_live_bsp.json",
         f"{stub}_market_structure_snapshot.json",
     ):
         (symbol_dir / name).write_text("{}", encoding="utf-8")
@@ -117,13 +121,29 @@ def _proof(module, paths: dict[str, Path], metadata: dict, **kwargs) -> tuple:
     )
 
 
+def test_old_signal_receipt_proves_only_structure_and_new_receipt_binds_the_compatibility_chart(tmp_path):
+    module, paths, metadata = _seed_receipt_tree(tmp_path)
+    new = json.loads(paths["receipt"].read_text(encoding="utf-8"))
+    chart = f"{metadata['stub']}_bsp_chart.json"
+    (paths["mt5_dir"] / chart).unlink()
+    assert not _proof(module, paths, metadata)[0]
+    old = {**new, "fractal_signal_revision": "old-l0"}
+    old.pop("bsp_analysis_path")
+    old["required_files"] = [row for row in new["required_files"] if row["name"] != chart]
+    old["self_revision"] = module._receipt_self_revision(old)
+    module._atomic_write_json_file(paths["receipt"], old)
+    assert _proof(module, paths, metadata)[0]
+    assert not module._bsp_receipt_rules_are_current(old)
+
+
 @pytest.mark.parametrize("symbol", ["XAUUSD", "EURUSD"])
 def test_legacy_checkpoint_migrates_without_retroactive_display_requirement(tmp_path, symbol):
     module, paths, metadata = _seed_receipt_tree(tmp_path, f"{symbol}_KL_TYPE_K_1M")
     stub = metadata["stub"]
     display_name = f"{stub}_live_nesting.json"
     receipt = json.loads(paths["receipt"].read_text(encoding="utf-8"))
-    receipt.pop("file_contract_version")
+    receipt["file_contract_version"] = 2
+    receipt.pop("bsp_analysis_path")
     receipt["required_files"] = [
         row for row in receipt["required_files"]
         if (row["scope"], row["name"]) != ("mt5", display_name)
@@ -134,9 +154,9 @@ def test_legacy_checkpoint_migrates_without_retroactive_display_requirement(tmp_
     display_path.unlink(missing_ok=True)
     before = paths["receipt"].read_bytes()
 
-    # Migration may consume the old checkpoint, but XAU cannot reuse it as
-    # a current cache hit or publish a new receipt without the new display.
-    assert _proof(module, paths, metadata)[0] is (symbol != "XAUUSD")
+    # Every symbol can migrate a verified v2 checkpoint. A current cache hit
+    # and a new receipt require the complete set of display files.
+    assert not _proof(module, paths, metadata)[0]
     assert module._verify_pending_checkpoint(
         symbol_dir=paths["symbol_dir"], mt5_dir=paths["mt5_dir"], stub=stub,
         previous_state=metadata["state"], baseline_bundle=None,
@@ -148,9 +168,8 @@ def test_legacy_checkpoint_migrates_without_retroactive_display_requirement(tmp_
         state=metadata["state"], market_input_revision="sha256:market",
         audit_names=[metadata["audit_name"]],
     )
-    if symbol == "XAUUSD":
-        assert module._build_publication_receipt(**build_kwargs) is None
-        display_path.write_text("{}", encoding="utf-8")
+    assert module._build_publication_receipt(**build_kwargs) is None
+    display_path.write_text("{}", encoding="utf-8")
     current = module._build_publication_receipt(**build_kwargs)
     assert current["file_contract_version"] == module.PUBLICATION_FILE_CONTRACT_VERSION
 
@@ -165,7 +184,8 @@ def test_legacy_checkpoint_compatibility_preserves_file_guards(tmp_path, failure
     stub = metadata["stub"]
     display = f"{stub}_live_nesting.json"
     if failure != "current_missing_display_entry":
-        receipt.pop("file_contract_version")
+        receipt["file_contract_version"] = 2
+        receipt.pop("bsp_analysis_path")
     if failure != "legacy_bound_display_missing":
         receipt["required_files"] = [
             row for row in receipt["required_files"]

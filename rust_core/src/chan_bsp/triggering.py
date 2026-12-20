@@ -71,6 +71,9 @@ def _invalidate_broken_second_class(
 def _second_class_trigger_gate(
     event: Mapping[str, Any],
     levels: Mapping[str, Any],
+    macd_metrics_by_level: Mapping[str, Mapping[int, Mapping[str, Any]]] | None = None,
+    *,
+    as_of_root_l0_idx: int,
 ) -> tuple[bool, str]:
     """Recompute 2B/2S anchor validity; never trust a legacy quality flag."""
     side = str(event.get("side") or "").lower()
@@ -130,7 +133,7 @@ def _second_class_trigger_gate(
     ):
         return False, "second_class_return_leg_geometry_missing_or_ambiguous"
     return_pos, row = matches[0]
-    departure_pos, _ = departure_matches[0]
+    departure_pos, departure_row = departure_matches[0]
     if departure_pos < 1 or return_pos != departure_pos + 1:
         return False, "second_class_anchor_departure_return_sequence_inconsistent"
     anchor_row = target_rows[departure_pos - 1]
@@ -145,7 +148,12 @@ def _second_class_trigger_gate(
         _finite_number(anchor_row.get("p2")),
         _finite_number(anchor_row.get("low" if side == "buy" else "high")),
     ]
-    if any(value is None for value in [*return_values, *anchor_values]):
+    departure_values = [
+        _finite_number(departure_row.get("p1")),
+        _finite_number(departure_row.get("p2")),
+        _finite_number(departure_row.get("high" if side == "buy" else "low")),
+    ]
+    if any(value is None for value in [*return_values, *anchor_values, *departure_values]):
         return False, "second_class_return_leg_geometry_missing_or_non_finite"
     actual_return = (
         min(float(value) for value in return_values if value is not None)
@@ -157,17 +165,26 @@ def _second_class_trigger_gate(
         if side == "buy"
         else max(float(value) for value in anchor_values if value is not None)
     )
+    actual_departure = (
+        max(float(value) for value in departure_values if value is not None)
+        if side == "buy"
+        else min(float(value) for value in departure_values if value is not None)
+    )
     if round(actual_return, 8) != round(returned, 8):
         return False, "second_class_return_extreme_mismatches_authoritative_geometry"
     if round(actual_first, 8) != round(first_structural, 8):
         return False, "second_class_first_extreme_mismatches_authoritative_geometry"
 
-    from .second_class import _second_class_extreme_gate
+    from .second_class import _evaluate_completed_second_class_return
 
-    gate = _second_class_extreme_gate(
+    gate = _evaluate_completed_second_class_return(
         side=side,
         first_extreme=actual_first,
-        return_extreme=actual_return,
+        departure_extreme=actual_departure,
+        return_leg=row,
+        levels=levels,
+        macd_metrics_by_level=macd_metrics_by_level,
+        as_of_root_l0_idx=as_of_root_l0_idx,
     )
     return bool(gate["passed"]), str(gate["reason"] or "")
 
@@ -195,6 +212,7 @@ def trigger_confirmed_bsp_event(
     as_of_root_l0_idx: int,
     decision_revision: str,
     max_context_level: str = "L4",
+    macd_metrics_by_level: Mapping[str, Mapping[int, Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Trigger every valid BSP, using higher levels for sizing—not validity.
 
@@ -206,7 +224,14 @@ def trigger_confirmed_bsp_event(
     if (
         str(result.get("analysis_state") or "") != "NESTING_CONFIRMED"
         or str(dict(result.get("locator_confirmation") or {}).get("status") or "") != "CONFIRMED"
-        or dict(result.get("locator_confirmation") or {}).get("is_current_snapshot_tail") is not True
+        or not (
+            dict(result.get("locator_confirmation") or {}).get(
+                "is_current_snapshot_tail"
+            ) is True
+            or dict(result.get("locator_confirmation") or {}).get(
+                "is_current_observation"
+            ) is True
+        )
     ):
         return result
     side = str(result.get("side") or "").lower()
@@ -214,7 +239,12 @@ def trigger_confirmed_bsp_event(
     if side not in {"buy", "sell"} or family not in {"first", "second", "third"}:
         return result
     if family == "second":
-        valid_second, invalid_reason = _second_class_trigger_gate(result, levels)
+        valid_second, invalid_reason = _second_class_trigger_gate(
+            result,
+            levels,
+            macd_metrics_by_level=macd_metrics_by_level,
+            as_of_root_l0_idx=int(as_of_root_l0_idx),
+        )
         if not valid_second:
             return _invalidate_broken_second_class(
                 result,
@@ -264,7 +294,12 @@ def trigger_confirmed_bsp_event(
         if item.get("level") in {"L3", "L4"}
     )
     higher_level_adjustment = strategic_adjustment + l2_trend_adjustment + l2_phase_adjustment
-    setup_quality_adjustment = 0
+    setup_quality_adjustment = (
+        10
+        if family == "second"
+        and dict(result.get("second_third_merge") or {}).get("merged") is True
+        else 0
+    )
     score = base_score + higher_level_adjustment + setup_quality_adjustment
     score = max(0, min(100, score))
     if score >= 80:
@@ -297,7 +332,14 @@ def trigger_confirmed_bsp_event(
         "l2_context": l2_context,
         "higher_level_context": contexts,
         "locator_confirmation_id": str(dict(result.get("locator_confirmation") or {}).get("confirmation_id") or ""),
-        "triggered_at": str(result.get("detected_at") or result.get("observed_at") or dict(result.get("locator_confirmation") or {}).get("confirmed_at") or result.get("event_time") or ""),
+        "triggered_at": str(
+            result.get("confirmation_known_at")
+            or result.get("detected_at")
+            or result.get("observed_at")
+            or dict(result.get("locator_confirmation") or {}).get("confirmed_at")
+            or result.get("event_time")
+            or ""
+        ),
     }
     result["delivery"] = {
         "status": "LOCAL_AUDIT_PENDING",

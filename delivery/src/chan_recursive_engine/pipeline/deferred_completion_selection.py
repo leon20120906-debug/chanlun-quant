@@ -116,9 +116,31 @@ def active_completion_selection_prefix(
     return _SELECTION_PREFIXES.get().get(_level(base_level))
 
 
+@contextmanager
+def suspend_completion_selection_controls(base_level: str) -> Iterator[None]:
+    """Hide one level's outer prefix/capture during an internal native replay."""
+    level = _level(base_level)
+    prefixes = dict(_SELECTION_PREFIXES.get())
+    captures = dict(_CAPTURE_SINKS.get())
+    prefixes.pop(level, None)
+    captures.pop(level, None)
+    prefix_token = _SELECTION_PREFIXES.set(prefixes)
+    capture_token = _CAPTURE_SINKS.set(captures)
+    try:
+        yield
+    finally:
+        _CAPTURE_SINKS.reset(capture_token)
+        _SELECTION_PREFIXES.reset(prefix_token)
+
+
 def completion_frontier_capture_active(base_level: str) -> bool:
     """Return whether compact capture is active for this exact level."""
     return _level(base_level) in _CAPTURE_SINKS.get()
+
+
+def active_completion_frontier_mapping(base_level: str) -> MutableMapping[str, Any] | None:
+    sink = _CAPTURE_SINKS.get().get(_level(base_level))
+    return sink if isinstance(sink, MutableMapping) and not callable(sink) else None
 
 
 def emit_completion_frontier(base_level: str, payload: dict[str, Any]) -> None:

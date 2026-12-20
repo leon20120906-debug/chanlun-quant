@@ -1496,6 +1496,8 @@ def run_major_indices_daily(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Execute one isolated 8/8 run and atomically promote success only."""
+    if config.get("analysis_enabled") is False:
+        raise RuntimeError("A股指数分析已停用")
     cfg = dict(config)
     _validate_runtime_config(cfg)
     indices = validate_index_universe(cfg.get("indices"))
@@ -1743,6 +1745,8 @@ def run_major_indices_daily(
 
 def run_major_indices_daily_locked(**kwargs: Any) -> dict[str, Any]:
     config = dict(kwargs["config"])
+    if config.get("analysis_enabled") is False:
+        raise RuntimeError("A股指数分析已停用")
     lock_path = Path(str(config["state_root"])) / "major_indices_daily.lock"
     with RunLock(lock_path):
         return run_major_indices_daily(**kwargs)

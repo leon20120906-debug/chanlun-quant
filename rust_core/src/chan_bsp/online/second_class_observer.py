@@ -10,7 +10,7 @@ from .l0_trend_turn_anchor import (
     EVIDENCE_SEMANTICS,
     validate_realtime_l0_trend_turn_anchor_current_structure,
 )
-from .tail_locator import strict_tail_l0_divergence_evidence
+from .tail_locator import _leg_extreme, strict_tail_l0_divergence_evidence
 from .tail_projection import (
     evaluate_tail_l0_movement_watch_eligibility,
     project_active_l1_tail,
@@ -168,7 +168,13 @@ def observe_prospective_second_class_setups(
         return []
     l0 = _rows(levels.get("L0"))
     l1 = sorted(_rows(levels.get("L1")), key=lambda row: min(_roots(row), default=10**18))
+    all_l0_roots = [root for row in l0 for root in _roots(row)]
     l0_by_root = {root: row for row in l0 for root in _roots(row)}
+    if len(all_l0_roots) != len(l0_by_root):
+        return []
+    tail_roots = list(tail.get("root_l0_segment_indices") or [])
+    if not tail_roots or any(root not in l0_by_root for root in tail_roots):
+        return []
     fingerprints = {
         _idx(row): source_fingerprint([l0_by_root[root] for root in _roots(row)])
         for row in l1
@@ -240,6 +246,13 @@ def observe_prospective_second_class_setups(
         causal_seen.add(key)
         anchor_sources.append((anchor, "small_level_to_large_level_engineering"))
 
+    from ..second_class import (
+        _legs_are_continuous,
+        _second_class_extreme_gate,
+        _second_class_first_extreme,
+        _valid_three_leg_roots,
+    )
+
     events: list[dict[str, Any]] = []
     emitted_tail_keys: set[tuple[str, str]] = set()
     for anchor, anchor_path in anchor_sources:
@@ -261,21 +274,20 @@ def observe_prospective_second_class_setups(
         departure = l1[anchor_pos + 1]
         expected_anchor_direction = "down" if side == "buy" else "up"
         expected_departure_direction = "up" if side == "buy" else "down"
-        tail_roots = list(tail.get("root_l0_segment_indices") or [])
         departure_roots = _roots(departure)
+        # The tail's public coordinates are rounded for display. Use its
+        # original L0 start and full envelope for the same gate as completion.
+        return_start = l0_by_root[tail_roots[0]]
         if (
-            anchor_leg.get("is_sure") is not True
-            or departure.get("is_sure") is not True
+            not _confirmed(anchor_leg)
+            or not _confirmed(departure)
             or _direction(anchor_leg) != expected_anchor_direction
             or _direction(departure) != expected_departure_direction
             or str(tail.get("direction") or "") != expected_anchor_direction
-            or not departure_roots
-            or not tail_roots
-            or max(departure_roots) + 1 != min(tail_roots)
-            or str(anchor_leg.get("t2") or "") != str(departure.get("t1") or "")
-            or str(departure.get("t2") or "") != str(tail.get("t1") or "")
-            or abs(float(anchor_leg.get("p2") or 0.0) - float(departure.get("p1") or 0.0)) > 1e-10
-            or abs(float(departure.get("p2") or 0.0) - float(tail.get("p1") or 0.0)) > 1e-10
+            or not _valid_three_leg_roots(
+                [_roots(anchor_leg), departure_roots, tail_roots], int(as_of_root_l0_idx)
+            )
+            or not _legs_are_continuous([anchor_leg, departure, return_start])
         ):
             continue
         if is_causal:
@@ -290,22 +302,20 @@ def observe_prospective_second_class_setups(
         departure_fp = fingerprints.get(_idx(departure), "")
         if not departure_fp:
             continue
-        # Reuse the formal detector's hard anchor rule before any L0 locator
-        # work.  The projected tail's full high/low catches an intratail break
-        # that an endpoint-only comparison would miss.
-        from ..second_class import (
-            _second_class_extreme_gate,
-            _second_class_first_extreme,
-        )
-
         first_extreme = _second_class_first_extreme(anchor, anchor_leg, side)
-        return_extreme = tail.get("low" if side == "buy" else "high")
-        extreme_gate = _second_class_extreme_gate(
-            side=side,
-            first_extreme=first_extreme,
-            return_extreme=return_extreme,
-        )
-        if extreme_gate["passed"] is not True:
+        return_extremes = [_leg_extreme(l0_by_root[root], high=side == "sell") for root in tail_roots]
+        if first_extreme is None or any(price is None for price in return_extremes):
+            continue
+        return_extreme = min(return_extremes) if side == "buy" else max(return_extremes)
+        extremes = {
+            "side": side,
+            "first_extreme": first_extreme,
+            "return_extreme": return_extreme,
+            "departure_extreme": _leg_extreme(departure, high=side == "buy"),
+        }
+        extreme_gate = _second_class_extreme_gate(**extremes)
+        needs_internal_divergence = extreme_gate.get("awaiting_internal_l0_divergence") is True
+        if not extreme_gate["passed"] and not needs_internal_divergence:
             continue
         locator = (
             strict_tail_l0_divergence_evidence(
@@ -322,8 +332,10 @@ def observe_prospective_second_class_setups(
                 "is_current_snapshot_tail": True,
             }
         )
-        positioning_ready = str(locator.get("status") or "") == "CONFIRMED"
-        positioning_wait = str(locator.get("status") or "") == "PENDING"
+        if needs_internal_divergence and locator.get("status") == "CONFIRMED":
+            extreme_gate = _second_class_extreme_gate(**extremes, internal_l0_divergence_verified=True)
+        positioning_ready = bool(extreme_gate["passed"] and locator.get("status") == "CONFIRMED")
+        positioning_wait = needs_internal_divergence or locator.get("status") == "PENDING"
         readiness_status = (
             "PROVISIONAL_L0_READY"
             if positioning_ready
@@ -373,7 +385,7 @@ def observe_prospective_second_class_setups(
             "state": "PROSPECTIVE_TAIL_RESEARCH",
             "structure_time": str(tail.get("t1") or ""),
             "event_time": str(tail.get("t2") or ""),
-            "event_price": float(tail.get("low") if side == "buy" else tail.get("high")),
+            "event_price": round(return_extreme, 8),
             "formal_bsp": False,
             "is_prospective": True,
             "projection_layer": "prospective_tail",
@@ -416,7 +428,16 @@ def observe_prospective_second_class_setups(
                 "source_fingerprint": str(tail.get("source_fingerprint") or ""),
             },
             "prospective_tail": tail,
-            "structural_candidate": {"first_return_ordinal": 1},
+            "structural_candidate": {
+                "first_return_ordinal": 1,
+                "first_extreme": round(first_extreme, 8),
+                "return_extreme": round(return_extreme, 8),
+                "extreme_not_broken": not needs_internal_divergence,
+            },
+            **(
+                {"quality": {"sub_anchor_l0_divergence_verified": positioning_ready}}
+                if needs_internal_divergence else {}
+            ),
             "readiness": {
                 "status": readiness_status,
                 "blocker": (

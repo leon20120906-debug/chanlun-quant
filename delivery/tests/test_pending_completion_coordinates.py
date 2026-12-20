@@ -80,3 +80,38 @@ def test_nested_completion_and_qualification_ranges_shift_without_touching_prove
     for key in ("source_root_l0_segment_indices", "root_range", "unrelated"):
         assert shifted[key] == payload[key]
     assert proof["confirmation_root_range"] == [10, 12]
+
+
+def test_incremental_cross_boundary_reference_keeps_global_roots_and_protects_every_member():
+    # A five-member observation with one extension pair. The root identities
+    # belong to a lower level and already use that level's full-history indices.
+    reference = {
+        "completed_candidate_range": [1, 3],
+        "reference_source_indices": [3, 4, 5, 6, 7],
+        "reference_left_owned_indices": [3],
+        "reference_right_owned_indices": [4, 5, 6, 7],
+        "reference_extension_pairs": [{"segment_indices": [6, 7]}],
+        "absorbed_direct_reverse_range": [4, 8],
+        "leave_seg_idx": 8, "confirm_seg_idx": 9, "confirmation_effective_seg_idx": 9,
+        "reference_root_l0_segment_indices": [203, 217, 222, 236, 240],
+        "leave_root_l0_segment_indices": [247], "confirm_root_l0_segment_indices": [251],
+    }
+    shifted = frozen._shift_local_coordinates(reference, 100)
+    assert shifted["confirm_seg_idx"] == 109
+    assert shifted["reference_source_indices"] == [103, 104, 105, 106, 107]
+    assert shifted["reference_left_owned_indices"] == [103]
+    assert shifted["reference_right_owned_indices"] == [104, 105, 106, 107]
+    assert shifted["reference_extension_pairs"][0]["segment_indices"] == [106, 107]
+    assert shifted["absorbed_direct_reverse_range"] == [104, 108]
+    for key in ("reference_root_l0_segment_indices", "leave_root_l0_segment_indices", "confirm_root_l0_segment_indices"):
+        assert shifted[key] == reference[key]
+    assert frozen._explicit_local_dependency_indices(shifted) == set(range(101, 110))
+
+    released = frozen._shift_local_coordinates({
+        "cross_boundary_reference_reservation_release": {
+            "failed_retrace_seg_idx": 9, "absorbed_direct_reverse_range": [4, 8],
+            "evidence_confirmation_asof_seg_idx": 9,
+        }
+    }, 100)
+    assert released["cross_boundary_reference_reservation_release"]["failed_retrace_seg_idx"] == 109
+    assert frozen._explicit_local_dependency_indices(released) == set(range(104, 110))

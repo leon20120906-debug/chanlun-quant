@@ -327,7 +327,7 @@ def detect_third_class_events(
                 "target_critical_leg_root_l0_range": [min(return_roots), max(return_roots)],
                 "invalidation": {
                     "rule": "pullback_reenters_center", "price": round(zg if side == "buy" else zd, 8),
-                    "operator": "<" if side == "buy" else ">",
+                    "operator": "<=" if side == "buy" else ">=",
                     "reference": "center.zg" if side == "buy" else "center.zd", "tolerance": 0.0,
                 },
                 "evidence": {
@@ -455,12 +455,12 @@ def detect_third_class_events(
         }
         if departure_direction == "up" and return_direction == "down" and float(departure.get("p2") or 0.0) > zg:
             pullback_low = _low(return_leg)
-            return_outside = pullback_low >= zg
+            return_outside = pullback_low > zg
             bsp_type, side, invalidation_price = "third_buy", "buy", zg
             evidence["pullback_low"] = round(pullback_low, 8)
         elif departure_direction == "down" and return_direction == "up" and float(departure.get("p2") or 0.0) < zd:
             pullback_high = _high(return_leg)
-            return_outside = pullback_high <= zd
+            return_outside = pullback_high < zd
             bsp_type, side, invalidation_price = "third_sell", "sell", zd
             evidence["pullback_high"] = round(pullback_high, 8)
         if not bsp_type or not return_outside:
@@ -667,7 +667,7 @@ def detect_third_class_events(
                 "invalidation": {
                     "rule": "pullback_reenters_center",
                     "price": round(invalidation_price, 8),
-                    "operator": "<" if side == "buy" else ">",
+                    "operator": "<=" if side == "buy" else ">=",
                     "reference": "center.zg" if side == "buy" else "center.zd",
                     "tolerance": 0.0,
                 },

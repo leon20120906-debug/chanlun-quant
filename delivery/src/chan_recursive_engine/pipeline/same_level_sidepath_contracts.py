@@ -4,12 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import marshal
 import math
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from .pending_segment_preview import mt5_segment_display_revision_core
+from .streamed_receipt_json import canonical_revision, typed_content_revision
+from .fixed_core_member_continuity import (
+    bridge_source_fields_were_explicit, fixed_core_pair_facts,
+)
+from .same_level_recursive import (
+    MT5_L2_CENTER_LEVELS,
+    MT5_L2_OUTPUT_SCOPE,
+    MT5_L2_SEGMENT_LEVELS,
+)
 
 
 STRICT_CENTER_PARENT_LEVELS = (("L0", "L1"), ("L1", "L2"), ("L2", "L3"), ("L3", "L4"))
@@ -170,7 +180,10 @@ def _contract_structural_binding(
         for key, value in dict(bundle).items()
         if str(key) not in {"contract_proof", "validated_contract_proof"}
     }
-    publication_payload_digest = _revision(publication_payload)
+    try:
+        publication_payload_digest = typed_content_revision(publication_payload)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        publication_payload_digest = _revision(publication_payload)
     return (
         manifest_revision,
         generation_revision,
@@ -377,6 +390,135 @@ def _coordinate_units(
     ]
 
 
+def mt5_parent_role_levels(
+    payloads: Mapping[str, Mapping[str, Any]], rule_version: str,
+) -> list[str]:
+    return [
+        level for level, _parent in STRICT_CENTER_PARENT_LEVELS
+        if payloads.get(level, {}).get("rule_version") == rule_version
+        and isinstance(payloads[level].get("rules"), Mapping)
+        and payloads[level]["rules"].get("endpoint_policy") == "legacy_compatible"
+    ]
+
+
+def project_mt5_formal_centers(
+    *,
+    source_level: str,
+    parent_level: str,
+    source_segments: Sequence[Mapping[str, Any]],
+    parent_segments: Sequence[Mapping[str, Any]],
+    final_units: Sequence[Mapping[str, Any]],
+    formal_coordinate_units: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Use the confirmed parent's selected roles for drawing, in formal coordinates."""
+    if not parent_segments:
+        return []
+    source_by_idx = {int(row["idx"]): row for row in source_segments}
+    last_child = source_by_idx[max(source_by_idx)]
+    last_parent_idx = max(int(row["idx"]) for row in parent_segments)
+    walks = {unit["final_unit_id"]: unit for unit in final_units if unit.get("unit_type") == "walk"}
+    formal_walks = {
+        unit["final_unit_id"]: unit
+        for unit in formal_coordinate_units
+        if unit.get("unit_type") == "walk"
+    }
+
+    def envelope(row: Mapping[str, Any]) -> tuple[float, float]:
+        p1, p2 = float(row["p1"]), float(row["p2"])
+        low = float(row["low"]) if _finite(row.get("low")) else min(p1, p2)
+        high = float(row["high"]) if _finite(row.get("high")) else max(p1, p2)
+        return min(low, p1, p2), max(high, p1, p2)
+
+    centers: list[dict[str, Any]] = []
+    for parent in parent_segments:
+        indices = list(parent["source_level_local_indices"])
+        if len(indices) == 1:
+            continue  # A single-segment turn cannot contain a center.
+        parent_idx = int(parent["idx"])
+        unit_id = parent["source_final_unit_id"]
+        walk = walks.get(unit_id)
+        formal_walk = formal_walks.get(unit_id)
+        direction = str(parent.get("direction") or parent.get("dir") or "").lower()
+        if (
+            walk is None
+            or formal_walk is None
+            or list(formal_walk["segment_indices"]) != indices
+            or len(walk["segment_indices"]) != len(indices)
+            or walk.get("direction") != direction
+            or parent.get("is_sure") is not True
+        ):
+            raise ValueError(f"{parent_level}.{parent_idx}: formal center parent identity mismatch")
+
+        roles = walk.get("l0_whole_priority_role_facts")
+        if (
+            not isinstance(roles, Mapping)
+            or roles.get("valid") is not True
+            or roles.get("protected_structure_violations")
+            or not isinstance(roles.get("centers"), list)
+        ):
+            raise ValueError(f"{parent_level}.{parent_idx}: confirmed center roles are missing or invalid")
+        if not roles["centers"]:
+            continue
+        excluded = {
+            offset
+            for key in ("connector_relative_offsets", "leave_relative_offsets", "terminal_leave_relative_offsets")
+            for offset in roles.get(key) or []
+        }
+        child_rows = [source_by_idx[index] for index in indices]
+        # Lifecycle uses this parent's children and the global child tail.
+        lifecycle_sources = [*child_rows, last_child]
+        previous_member_end = 0
+        for selected in roles["centers"]:
+            core = list(selected["core_relative_offsets"])
+            members = list(selected["member_relative_offsets"])
+            extension = list(selected["extension_relative_offsets"])
+            if (
+                len(core) != 3
+                or members != core + extension
+                or not _strict_contiguous(members)
+                or members[0] <= previous_member_end
+                or members[-1] >= len(indices)
+                or excluded.intersection(members)
+            ):
+                raise ValueError(f"{parent_level}.{parent_idx}: invalid selected center membership")
+            previous_member_end = members[-1]
+            member_rows = [child_rows[offset] for offset in members]
+            if any(row.get("is_sure") is not True for row in member_rows):
+                raise ValueError(f"{parent_level}.{parent_idx}: unconfirmed selected center member")
+            lows, highs = zip(*(envelope(row) for row in member_rows))
+            zd, zg = float(selected["zd"]), float(selected["zg"])
+            if zd > zg or zd != max(lows[:3]) or zg != min(highs[:3]):
+                raise ValueError(f"{parent_level}.{parent_idx}: selected center bounds disagree with its core")
+
+            member_indices = [indices[offset] for offset in members]
+            end_idx = member_indices[-1]
+            center = {
+                "center_id": len(centers),
+                "start_seg_idx": member_indices[0],
+                "end_seg_idx": end_idx,
+                "segment_indices": member_indices,
+                "segment_count": len(member_indices),
+                "zd": zd,
+                "zg": zg,
+                "dd": min(lows),
+                "gg": max(highs),
+                "parent_level": parent_level,
+                "parent_segment_idx": parent_idx,
+                "parent_segment_name": str(parent.get("name") or ""),
+                "parent_trend_id": parent_idx,
+                "parent_direction": direction,
+                "source_level": source_level,
+                "scope_rule": "confirmed_parent_center_members",
+                "leave_seg_idx": end_idx + 1 if end_idx < indices[-1] else None,
+            }
+            center.update(derive_center_lifecycle_metadata(
+                center=center, parent=parent, source_segments=lifecycle_sources,
+                parent_is_global_last=parent_idx == last_parent_idx,
+            ))
+            centers.append(center)
+    return centers
+
+
 def _single_chain_compact_segment(row: Mapping[str, Any]) -> dict[str, Any]:
     compact: dict[str, Any] = {}
     for key in _SINGLE_CHAIN_SEGMENT_FIELDS:
@@ -491,6 +633,9 @@ def _single_authoritative_chain_errors(
 
     errors: list[str] = []
     manifest = bundle.get("manifest") or {}
+    scoped = manifest.get("output_scope") == MT5_L2_OUTPUT_SCOPE
+    execution_levels = MT5_L2_SEGMENT_LEVELS if scoped else ("L0", "L1", "L2", "L3")
+    terminal = "L3" if scoped else "L4"
     evidence_revisions = manifest.get("analysis_chain_evidence_revisions") or {}
     levels_payload = bundle.get("levels") or {}
     if not isinstance(evidence_revisions, Mapping):
@@ -528,11 +673,49 @@ def _single_authoritative_chain_errors(
         errors.append(
             "single authoritative chain: analysis_report marker is missing"
         )
+    if report.get("output_scope") != manifest.get("output_scope"):
+        errors.append("single authoritative chain: report output scope disagrees with manifest")
+    report_entries = [entry for entry in report.get("levels") or [] if isinstance(entry, Mapping)]
     entries = {
         str(entry.get("level") or ""): entry
-        for entry in report.get("levels") or []
-        if isinstance(entry, Mapping)
+        for entry in report_entries
     }
+    if scoped:
+        if report.get("requested_max_level") != len(execution_levels):
+            errors.append("MT5 output scope: invalid report projection target")
+        actual_levels = tuple(entry.get("level") for entry in report_entries)
+        runs = manifest.get("level_runs") or []
+        if (
+            actual_levels != execution_levels[:len(actual_levels)]
+            or tuple(run.get("level") for run in runs) != actual_levels
+        ):
+            errors.append("MT5 output scope: only actual L0-L2 execution may be recorded")
+        for number, (entry, run) in enumerate(zip(report_entries, runs)):
+            if (
+                entry.get("next_level") != f"L{number + 1}"
+                or run.get("next_level") != entry.get("next_level")
+                or run.get("input_segment_count") != entry.get("input_segment_count")
+                or run.get("output_segment_count") != len(segments_by_level.get(f"L{number + 1}") or [])
+            ):
+                errors.append(f"MT5 output scope: {entry.get('level')} execution summary mismatch")
+        for level in (*execution_levels, terminal, "L4"):
+            evidence = (levels_payload.get(level) or {}).get("authoritative_chain_evidence") or {}
+            if not isinstance(evidence, Mapping):
+                continue  # Missing/invalid evidence was rejected above.
+            if (
+                evidence.get("entry") != entries.get(level)
+                or evidence.get("output_scope") != MT5_L2_OUTPUT_SCOPE
+                or evidence.get("requested_max_level") != len(execution_levels)
+            ):
+                errors.append(f"MT5 output scope: {level} evidence disagrees with report")
+            expected_status = (
+                "executed" if level in entries else "terminal_output" if level == terminal
+                else "not_executed_no_input"
+            )
+            for lane in ("formal", "watch"):
+                context = ((coordinate_context.get(lane) or {}).get("levels") or {}).get(level) or {}
+                if context.get("execution_status") != expected_status:
+                    errors.append(f"MT5 output scope: {lane} {level} execution status mismatch")
 
     l0_map: dict[int, int] = {}
     expected_l0: list[dict[str, Any]] = []
@@ -553,8 +736,7 @@ def _single_authoritative_chain_errors(
         )
     formal_maps: dict[str, dict[int, int]] = {"L0": l0_map}
 
-    for level_number in range(4):
-        level = f"L{level_number}"
+    for level_number, level in enumerate(execution_levels):
         next_level = f"L{level_number + 1}"
         entry = entries.get(level)
         if not isinstance(entry, Mapping):
@@ -658,11 +840,11 @@ def _single_authoritative_chain_errors(
             )
         formal_maps[next_level] = next_map
 
-    terminal_formal = _coordinate_units(coordinate_context, "formal", "L4")
-    terminal_watch = _coordinate_units(coordinate_context, "watch", "L4")
+    terminal_formal = _coordinate_units(coordinate_context, "formal", terminal)
+    terminal_watch = _coordinate_units(coordinate_context, "watch", terminal)
     if terminal_formal or terminal_watch:
         errors.append(
-            "single authoritative chain: terminal L4 cannot contain execution units"
+            f"single authoritative chain: terminal {terminal} cannot contain execution units"
         )
     return errors
 
@@ -686,9 +868,56 @@ def _expected_pending_preview(
 ) -> list[dict[str, Any]]:
     """Independently bind the preview to a live cut and actual root endpoint extreme."""
     if parent_level == "L0":
-        return []
+        rows = list(watch.get("L0") or [])
+        formal = list(segments.get("L0") or [])
+        if not formal or not rows or rows[-1].get("is_sure") is not False:
+            return []
+        suffix_start = len(rows) - 1
+        while suffix_start > 0 and rows[suffix_start - 1].get("is_sure") is False:
+            suffix_start -= 1
+        if suffix_start == 0 or rows[suffix_start - 1].get("is_sure") is not True:
+            return []
+        def normalize_time(value: Any) -> str:
+            return str(value or "").strip().replace("T", " ").replace("-", ".")
+        anchor = formal[-1]
+        previous = rows[suffix_start - 1]
+        if (
+            normalize_time(anchor.get("t2")) != normalize_time(previous.get("t2"))
+            or abs(float(anchor["p2"]) - float(previous["p2"])) > 1e-8
+        ):
+            return []
+        preview = []
+        for row in rows[suffix_start:]:
+            start_time = normalize_time(row.get("t1"))
+            end_time = normalize_time(row.get("t2"))
+            start_price = round(float(row["p1"]), 8)
+            end_price = round(float(row["p2"]), 8)
+            if (
+                normalize_time(previous.get("t2")) != start_time
+                or abs(float(previous["p2"]) - start_price) > 1e-8
+                or not start_time
+                or not end_time
+                or start_time >= end_time
+                or start_price == end_price
+            ):
+                return []
+            source_idx = int(row["idx"])
+            preview.append({
+                "name": f"pending_L0_{source_idx}",
+                "t1": start_time, "p1": start_price,
+                "t2": end_time, "p2": end_price,
+                "color": "red", "is_sure": False, "display_only": True,
+                "line_style": "dash",
+                "direction": "up" if end_price > start_price else "down",
+                "source_level": "L0", "source_lane": "watch",
+                "source_start_segment_idx": source_idx,
+                "endpoint_basis": "canonical_root_l0_unconfirmed_suffix",
+            })
+            previous = row
+        return preview
     source_level = f"L{int(parent_level[1:]) - 1}"
-    normalize_time = lambda value: str(value or "").replace("T", " ").replace("-", ".")
+    def normalize_time(value: Any) -> str:
+        return str(value or "").replace("T", " ").replace("-", ".")
     for lane, lane_rows in (("formal", segments), ("watch", watch)):
         pending = [
             unit for unit in _coordinate_units(coordinate, lane, source_level)
@@ -885,7 +1114,7 @@ def _malformed_container_errors(bundle: Any) -> list[str]:
 
     combined = require_mapping(bundle, "mt5_combined_display", "mt5_combined_display")
     if combined is not None:
-        for field in ("limits", "counts", "segments", "centers", "watch_centers"):
+        for field in ("limits", "counts", "segments", "preview_segments", "centers", "watch_centers"):
             require_mapping(combined, field, f"mt5_combined_display.{field}")
 
     generation = require_mapping(bundle, "mt5_generation", "mt5_generation")
@@ -905,8 +1134,104 @@ def _contract_validation_result(
         "warning_count": len(warnings),
         "errors": errors,
         "warnings": warnings,
-        "bundle_revision": _revision(bundle),
+        "bundle_revision": canonical_revision(bundle),
     }
+
+
+def _v65_fixed_core_member_sequence_valid(
+    center: Mapping[str, Any],
+    members: Sequence[Mapping[str, Any]],
+    level_payload: Mapping[str, Any],
+    report_payload: Mapping[str, Any],
+) -> bool:
+    """Rebuild the V65 exception to per-row fixed-core overlap, read-only.
+
+    Only the persisted, manifest-bound authoritative rule profile can grant
+    this exception.  The caller still validates that evidence and the real
+    parent scope/direction.  A pair is judged against the member envelope
+    frozen *before* it; rejected or incomplete pairs cannot be skipped.
+    """
+    evidence = level_payload.get("authoritative_chain_evidence") or {}
+    if not isinstance(evidence, Mapping):
+        return False
+    entry = evidence.get("entry") or {}
+    if not isinstance(entry, Mapping):
+        return False
+    payload = entry.get("payload") or {}
+    if not isinstance(payload, Mapping):
+        return False
+    rules = payload.get("rules") or {}
+    if not isinstance(rules, Mapping):
+        return False
+    rule_version = payload.get("rule_version")
+    if not isinstance(rule_version, str) or not isinstance(report_payload, Mapping):
+        return False
+    report_rules = report_payload.get("rules") or {}
+    if not isinstance(report_rules, Mapping):
+        return False
+    if (
+        evidence.get("analysis_chain") != SINGLE_AUTHORITATIVE_CHAIN
+        or rule_version not in {
+            "ver9_legal_whole_priority_v65_failed_breakout_member_continuity",
+            "ver9_legal_whole_priority_v66_completeness_and_nine_member_upgrade",
+            "ver9_legal_whole_priority_v67_independent_short_reverse_completion",
+            "ver9_legal_whole_priority_v68_confirmed_reverse_bsp_boundary",
+            "ver9_legal_whole_priority_v69_single_center_directional_endpoint",
+            "ver9_legal_whole_priority_v70_earlier_extreme_boundary",
+            "ver9_v71_r4f_guarded_chronological",
+        }
+        or rules.get("engine") != rule_version
+        or rules.get("endpoint_policy") != "legacy_compatible"
+        or report_payload.get("rule_version") != rule_version
+        or report_rules.get("engine") != rule_version
+        or report_rules.get("endpoint_policy") != "legacy_compatible"
+    ):
+        return False
+    # This exception cannot legitimize an un-upgraded nine-member center.
+    # Ordinary all-overlap centers continue through the historical check.
+    if len(members) not in {5, 7}:
+        return False
+    try:
+        indices = [int(row["idx"]) for row in members]
+        core_indices = [int(value) for value in center.get("core_segment_indices") or []]
+        direction = str(center.get("parent_direction") or "").lower()
+        if (
+            direction not in {"up", "down"}
+            or indices != list(range(indices[0], indices[-1] + 1))
+            or core_indices != indices[:3]
+            or any(row.get("is_sure") is not True for row in members)
+            or any(not bridge_source_fields_were_explicit(row) for row in members)
+        ):
+            return False
+        lows = [float(row["low"]) for row in members]
+        highs = [float(row["high"]) for row in members]
+        zd, zg = float(center["zd"]), float(center["zg"])
+        if (
+            not all(math.isfinite(value) for value in [zd, zg, *lows, *highs])
+            or any(low > high for low, high in zip(lows, highs))
+            or zd != max(lows[:3])
+            or zg != min(highs[:3])
+            or zd > zg
+        ):
+            return False
+        member_dd, member_gg = min(lows[:3]), max(highs[:3])
+        for position in range(3, len(members), 2):
+            pair = fixed_core_pair_facts(
+                members[position], members[position + 1],
+                zd=zd, zg=zg,
+                member_dd=member_dd, member_gg=member_gg,
+                walk_direction=direction, allow_failed_breakout_return=True,
+            )
+            if not pair["accepted"]:
+                return False
+            member_dd = float(pair["post_pair_member_dd"])
+            member_gg = float(pair["post_pair_member_gg"])
+        return bool(
+            float(center["dd"]) == member_dd
+            and float(center["gg"]) == member_gg
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
@@ -932,6 +1257,13 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
         for level in expected_levels
     }
     manifest = bundle.get("manifest") or {}
+    output_scope = manifest.get("output_scope")
+    mt5_l2_scope = output_scope == MT5_L2_OUTPUT_SCOPE
+    if output_scope is not None and not mt5_l2_scope:
+        errors.append("manifest: invalid output_scope")
+    mt5_segment_levels = MT5_L2_SEGMENT_LEVELS if mt5_l2_scope else expected_levels
+    mt5_center_levels = MT5_L2_CENTER_LEVELS if mt5_l2_scope else expected_levels
+    terminal = "L3" if mt5_l2_scope else "L4"
     coordinate_context = manifest.get("coordinate_context") or {}
     coordinate_core = {
         key: value for key, value in coordinate_context.items() if key != "revision"
@@ -966,9 +1298,9 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                 errors.append(
                     f"coordinate_context {lane} {level}: unavailable execution evidence"
                 )
-            if execution_status == "terminal_output" and level != "L4":
+            if execution_status == "terminal_output" and level != terminal:
                 errors.append(
-                    f"coordinate_context {lane} {level}: terminal_output is only valid for L4"
+                    f"coordinate_context {lane} {level}: terminal_output is only valid for {terminal}"
                 )
             if execution_status == "not_executed_no_input" and rows:
                 errors.append(
@@ -1379,6 +1711,20 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                             f"{level} watch center {pos}: {field} disagrees "
                             "with actual parent scope"
                         )
+    center_rule_report = bundle.get("analysis_report") or {}
+    center_rule_entries = (
+        center_rule_report.get("levels") or []
+        if isinstance(center_rule_report, Mapping) else []
+    )
+    center_rule_payloads: dict[str, Mapping[str, Any]] = {}
+    for level in expected_levels:
+        matches = [
+            entry for entry in center_rule_entries
+            if isinstance(entry, Mapping) and entry.get("level") == level
+        ]
+        center_rule_payloads[level] = (
+            matches[0].get("payload") or {} if len(matches) == 1 else {}
+        )
     for level in expected_levels:
         level_segment_count = len((levels.get(level) or {}).get("segments") or [])
         level_segment_map = segment_maps[level]
@@ -1462,7 +1808,9 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                 or float(member.get("low") or min(float(member.get("p1") or 0.0), float(member.get("p2") or 0.0))) > zg + 1e-10
                 for member in members
                 if member is not None
-            ) and not bool(center.get("watch_only")):
+            ) and not bool(center.get("watch_only")) and not _v65_fixed_core_member_sequence_valid(
+                center, members, levels.get(level) or {}, center_rule_payloads[level]
+            ):
                 errors.append(f"{level} center {pos}: member does not overlap fixed center range")
 
     # Formal lifecycle evidence is always taken from the persisted formal
@@ -1762,6 +2110,60 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
 
     mt5_segments = bundle.get("mt5_segments_by_level") or {}
     mt5_centers = bundle.get("mt5_centers_by_level") or {}
+    manifest = bundle.get("manifest") or {}
+    l0_preview_contract = manifest.get("mt5_l0_preview_contract")
+    from .same_level_delivery import sidepath_algorithm_revision
+
+    current_revision_scope = (
+        {"output_scope": manifest.get("output_scope")}
+        if manifest.get("output_scope") is not None else {}
+    )
+    current_algorithm_revision = sidepath_algorithm_revision(**current_revision_scope)
+    historical_l0_preview_contract = (
+        l0_preview_contract is None
+        and manifest.get("algorithm_revision") != current_algorithm_revision
+    )
+    if l0_preview_contract not in {None, "root_l0_unconfirmed_suffix_v1"}:
+        errors.append("L0 MT5: unknown preview contract")
+    elif l0_preview_contract is None and not historical_l0_preview_contract:
+        errors.append("L0 MT5: current preview contract marker is missing")
+    elif l0_preview_contract == "root_l0_unconfirmed_suffix_v1":
+        l0_display = mt5_segments.get("L0") or {}
+        if "preview_segments" not in l0_display:
+            errors.append("L0 MT5: current preview_segments field is missing")
+        if type(l0_display.get("preview_segment_count")) is not int:
+            errors.append("L0 MT5: current preview_segment_count field is missing")
+    if mt5_l2_scope and (
+        set(mt5_segments) != set(expected_levels) or set(mt5_centers) != set(expected_levels)
+    ):
+        errors.append("MT5 output scope: segment and center payloads must retain all five slots")
+    parent_levels = dict(STRICT_CENTER_PARENT_LEVELS)
+    role_payloads: dict[str, Mapping[str, Any]] = {}
+    for level in parent_levels:
+        evidence = (levels.get(level) or {}).get("authoritative_chain_evidence")
+        entry = evidence.get("entry") if isinstance(evidence, Mapping) else None
+        payload = entry.get("payload") if isinstance(entry, Mapping) else None
+        if isinstance(payload, Mapping):
+            role_payloads[level] = payload
+
+    from .l0_whole_priority import RULE_VERSION
+
+    role_version = manifest.get("mt5_formal_center_role_version")
+    role_levels = [
+        level for level in mt5_parent_role_levels(role_payloads, role_version)
+        if level in mt5_center_levels
+    ] if isinstance(role_version, str) else []
+    if role_version is not None and (
+        not role_levels or manifest.get("analysis_chain") != SINGLE_AUTHORITATIVE_CHAIN
+    ):
+        errors.append("MT5 centers: invalid confirmed parent role version")
+    if role_version != RULE_VERSION and any(
+        level in mt5_center_levels for level in mt5_parent_role_levels(role_payloads, RULE_VERSION)
+    ):
+        from .same_level_delivery import sidepath_algorithm_revision
+
+        if mt5_l2_scope or manifest.get("algorithm_revision") == sidepath_algorithm_revision():
+            errors.append("MT5 centers: current delivery must use confirmed parent roles")
     for level in expected_levels:
         display = mt5_segments.get(level) or {}
         rows = display.get("segments") or []
@@ -1773,12 +2175,16 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
             preview = display["preview_segments"]
             if int(display.get("preview_segment_count") or 0) != len(preview):
                 errors.append(f"{level} MT5: preview_segment_count mismatch")
-            expected_preview = _expected_pending_preview(
-                level, segments_by_level, watch_segments_by_level, coordinate_context,
+            expected_preview = (
+                []
+                if level == "L0" and historical_l0_preview_contract
+                else _expected_pending_preview(
+                    level, segments_by_level, watch_segments_by_level, coordinate_context,
+                ) if level in mt5_segment_levels else []
             )
             if preview != expected_preview:
                 errors.append(f"{level} MT5: preview disagrees with pending source and current extreme")
-        source_segments = segments_by_level[level]
+        source_segments = segments_by_level[level] if level in mt5_segment_levels else []
         if len(rows) != len(source_segments):
             errors.append(f"{level} MT5: row count disagrees with formal segments")
         for pos, row in enumerate(rows):
@@ -1796,6 +2202,15 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
         center_payload = mt5_centers.get(level) or {}
         center_rows = center_payload.get("centers") or []
         preview_center_rows = center_payload.get("preview_centers")
+        if mt5_l2_scope:
+            for payload, field, count_field in (
+                (display, "segments", "segment_count"),
+                (display, "preview_segments", "preview_segment_count"),
+                (center_payload, "centers", "center_count"),
+                (center_payload, "preview_centers", "preview_center_count"),
+            ):
+                if not isinstance(payload.get(field), list) or type(payload.get(count_field)) is not int:
+                    errors.append(f"{level} MT5: {field} and {count_field} must be explicit")
         if center_payload.get("schema_version") != "mt5_centers_v1":
             errors.append(f"{level} MT5 centers: invalid schema")
         if int(center_payload.get("center_count") or 0) != len(center_rows):
@@ -1811,7 +2226,26 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
         }
         if str(center_payload.get("revision") or "") != _revision(center_revision_core):
             errors.append(f"{level} MT5 centers: revision mismatch")
-        source_center_rows = list(centers_by_level.get(level) or [])
+        if level not in mt5_center_levels:
+            source_center_rows = []
+        elif level in role_levels:
+            parent_level = parent_levels[level]
+            try:
+                # This entry is bound to the manifest and survives loading
+                # the per-level delivery files without the full bundle.
+                source_center_rows = project_mt5_formal_centers(
+                    source_level=level,
+                    parent_level=parent_level,
+                    source_segments=segments_by_level[level],
+                    parent_segments=segments_by_level[parent_level],
+                    final_units=role_payloads[level]["final_units"],
+                    formal_coordinate_units=_coordinate_units(coordinate_context, "formal", level),
+                )
+            except (KeyError, TypeError, ValueError, IndexError, OverflowError) as exc:
+                errors.append(f"{level} MT5 centers: cannot project confirmed parent roles ({exc})")
+                source_center_rows = []
+        else:
+            source_center_rows = list(centers_by_level.get(level) or [])
         if len(center_rows) != len(source_center_rows):
             errors.append(
                 f"{level} MT5 centers: row count disagrees with official centers"
@@ -1822,7 +2256,7 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                 errors.append(f"{level} MT5 center {pos}: missing {missing}")
             elif not row["start_time"] or not row["end_time"]:
                 errors.append(f"{level} MT5 center {pos}: empty time range")
-            if level in {child for child, _parent in STRICT_CENTER_PARENT_LEVELS}:
+            if level in parent_levels:
                 if pos >= len(source_center_rows):
                     errors.append(f"{level} MT5 center {pos}: unexpected extra row")
                     continue
@@ -1869,7 +2303,7 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                         )
 
         expected_preview_sources = []
-        for center in watch_centers_by_level.get(level) or []:
+        for center in (watch_centers_by_level.get(level) or []) if level in mt5_center_levels else []:
             member_indices = [
                 value for value in center.get("segment_indices") or []
                 if value is not None
@@ -1911,12 +2345,27 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
                 "segment_count", "parent_level", "parent_segment_idx", "parent_segment_name",
                 "parent_trend_id", "parent_direction", "source_level", "scope_rule",
                 "lifecycle_state", "watch_reason",
+                *(
+                    (
+                        "has_in_parent_leave", "is_live_tail", "eligible_for_leave_based_bsp",
+                        "parent_is_global_last", "parent_is_sure", "parent_reaches_child_tail",
+                        "terminal_child_is_sure", "leave_is_sure", "parent_pending",
+                        "parent_pending_unit_id", "parent_pending_side",
+                        "parent_source_level_local_indices",
+                        "parent_source_root_l0_segment_indices", "parent_scope_fingerprint",
+                    ) if mt5_l2_scope else ()
+                ),
             ):
                 expected_value = source_center.get(field)
                 if field in {"zd", "zg", "dd", "gg"}:
                     expected_value = float(expected_value)
                 if field == "watch_reason":
                     expected_value = str(expected_value or "")
+                if field in {
+                    "has_in_parent_leave", "is_live_tail", "eligible_for_leave_based_bsp",
+                    "parent_is_global_last", "parent_reaches_child_tail",
+                }:
+                    expected_value = bool(expected_value)
                 if row.get(field) != expected_value:
                     errors.append(f"{level} MT5 preview center {pos}: {field} mismatch")
             start_idx = int(source_center.get("start_seg_idx") or 0)
@@ -1961,6 +2410,19 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
             )
     combined_watch_centers = combined.get("watch_centers") or {}
     combined_counts = combined.get("counts") or {}
+    if mt5_l2_scope:
+        for field in ("segments", "preview_segments", "centers", "preview_centers", "watch_centers"):
+            by_level = combined.get(field)
+            if (
+                not isinstance(by_level, Mapping)
+                or set(by_level) != set(expected_levels)
+                or any(not isinstance(rows, list) for rows in by_level.values())
+            ):
+                errors.append(f"combined MT5 display: {field} must retain all five array slots")
+            for level in expected_levels:
+                count_name = level if field == "segments" else f"{level}_{field}"
+                if type(combined_counts.get(count_name)) is not int:
+                    errors.append(f"combined MT5 display: {count_name} count must be explicit")
     for level in expected_levels:
         segment_limit = int(limits.get(level) or 0)
         center_limit = int(limits.get("centers") or 0)
@@ -1992,7 +2454,7 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
         watch_limit = int(limits.get("centers") or 0)
         expected_watch_centers = (
             list(watch_centers_by_level.get(level) or [])[-watch_limit:]
-            if watch_limit
+            if watch_limit and level in mt5_center_levels
             else []
         )
         if list(combined_watch_centers.get(level) or []) != expected_watch_centers:
@@ -2016,7 +2478,6 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
     if generation.get("combined_display_revision") != combined.get("revision"):
         errors.append("MT5 generation: combined display revision mismatch")
 
-    manifest = bundle.get("manifest") or {}
     analysis_report = bundle.get("analysis_report") or {}
     report_chain = str(
         ((analysis_report.get("rules") or {}).get("analysis_chain") or "")
@@ -2025,7 +2486,9 @@ def validate_l0_to_l4_sidepath_bundle(bundle: Mapping[str, Any]) -> dict[str, An
     )
     manifest_chain = str(manifest.get("analysis_chain") or "")
     if (
-        manifest_chain == SINGLE_AUTHORITATIVE_CHAIN
+        mt5_l2_scope
+        or (isinstance(analysis_report, Mapping) and analysis_report.get("output_scope") is not None)
+        or manifest_chain == SINGLE_AUTHORITATIVE_CHAIN
         or report_chain == SINGLE_AUTHORITATIVE_CHAIN
     ):
         if manifest_chain != SINGLE_AUTHORITATIVE_CHAIN:

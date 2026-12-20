@@ -242,11 +242,32 @@ def test_legacy_dir_only_endpoint_audit_does_not_require_v22_direction_field():
 
 
 def test_all_unconfirmed_input_remains_pending_not_historical_prefix():
+    from chan_recursive_engine.pipeline.v26_tail_scope import use_cold_full_initialization
+    from chan_recursive_engine.production_api import (
+        build_official_sidepath_snapshot,
+        prepare_official_same_level_bundle,
+        validate_l0_to_l4_sidepath_bundle,
+    )
+
     rows = atoms([100, 90, 95])
     for row in rows:
         row["is_sure"] = False
-    payload = classify_l0_whole_priority(rows)
-    assert len(payload["final_units"]) == 1
-    unit = payload["final_units"][0]
-    assert unit["unit_type"] == "boundary_pending"
-    assert "historical_prefix_range" not in unit
+    for cold in (False, True):
+        with use_cold_full_initialization(enabled=cold):
+            payload = classify_l0_whole_priority(rows)
+            bundle = prepare_official_same_level_bundle(
+                build_official_sidepath_snapshot(rows, symbol="cold-empty", base_level="5M")
+            )
+        assert len(payload["final_units"]) == 1
+        unit = payload["final_units"][0]
+        assert unit["unit_type"] == "boundary_pending"
+        assert "historical_prefix_range" not in unit
+        assert validate_l0_to_l4_sidepath_bundle(bundle)["passed"] is True
+        assert bundle["levels"]["L1"]["segments"] == []
+
+    invalid_origin = atoms([100, 90, 110])
+    for row in invalid_origin:
+        row["is_sure"] = False
+    with use_cold_full_initialization(enabled=True):
+        blocked = classify_l0_whole_priority(invalid_origin)
+    assert blocked["final_units"][0]["unit_type"] == "residual"

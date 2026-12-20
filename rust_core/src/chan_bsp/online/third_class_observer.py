@@ -328,14 +328,14 @@ def observe_prospective_third_class_setups(
             departure_direction == "up"
             and return_direction == "down"
             and float(departure.get("p2") or 0.0) > zg
-            and float(candidate_tail.get("low") or 0.0) >= zg
+            and float(candidate_tail.get("low") or 0.0) > zg
         ):
             side = "buy"
         elif (
             departure_direction == "down"
             and return_direction == "up"
             and float(departure.get("p2") or 0.0) < zd
-            and float(candidate_tail.get("high") or 0.0) <= zd
+            and float(candidate_tail.get("high") or 0.0) < zd
         ):
             side = "sell"
         if not side:

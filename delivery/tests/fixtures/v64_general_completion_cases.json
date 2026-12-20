@@ -1,0 +1,2940 @@
+{
+  "scope": "Original saved-seg user examples; no confirmation flags edited. Not historical OHLC first-knowable replay.",
+  "cases": {
+    "gold": {
+      "source": "extended_tail_validation_20261115/incremental/fix_verification/xau_identical/baseline_input.json",
+      "source_sha256": "dac1ce96f9e6421de3bb41c41f598c9b487213d723c92ee2d72c0916adc506c9",
+      "source_indices": [
+        1,
+        24
+      ],
+      "segments": [
+        {
+          "idx": 1,
+          "begin_idx": 4,
+          "end_idx": 44,
+          "t1": "2021-01-27 11:23",
+          "t2": "2021-01-27 12:03",
+          "p1": 1846.31,
+          "p2": 1844.97,
+          "high": 1846.31,
+          "low": 1844.97,
+          "dir": "DOWN",
+          "is_sure": false,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 0,
+          "name": "seg1",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            1
+          ],
+          "source_level_local_indices": [
+            1
+          ]
+        },
+        {
+          "idx": 2,
+          "begin_idx": 44,
+          "end_idx": 76,
+          "t1": "2021-01-27 12:03",
+          "t2": "2021-01-27 12:35",
+          "p1": 1844.97,
+          "p2": 1847.46,
+          "high": 1847.46,
+          "low": 1844.97,
+          "dir": "UP",
+          "is_sure": false,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 1,
+          "name": "seg2",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            2
+          ],
+          "source_level_local_indices": [
+            2
+          ]
+        },
+        {
+          "idx": 3,
+          "begin_idx": 76,
+          "end_idx": 176,
+          "t1": "2021-01-27 12:35",
+          "t2": "2021-01-27 14:15",
+          "p1": 1847.46,
+          "p2": 1837.23,
+          "high": 1847.46,
+          "low": 1837.23,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 2,
+          "name": "seg3",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            3
+          ],
+          "source_level_local_indices": [
+            3
+          ]
+        },
+        {
+          "idx": 4,
+          "begin_idx": 176,
+          "end_idx": 285,
+          "t1": "2021-01-27 14:15",
+          "t2": "2021-01-27 16:04",
+          "p1": 1837.23,
+          "p2": 1844.65,
+          "high": 1844.65,
+          "low": 1837.23,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 3,
+          "name": "seg4",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            4
+          ],
+          "source_level_local_indices": [
+            4
+          ]
+        },
+        {
+          "idx": 5,
+          "begin_idx": 285,
+          "end_idx": 326,
+          "t1": "2021-01-27 16:04",
+          "t2": "2021-01-27 16:45",
+          "p1": 1844.65,
+          "p2": 1831.11,
+          "high": 1844.65,
+          "low": 1831.11,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 4,
+          "name": "seg5",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            5
+          ],
+          "source_level_local_indices": [
+            5
+          ]
+        },
+        {
+          "idx": 6,
+          "begin_idx": 326,
+          "end_idx": 407,
+          "t1": "2021-01-27 16:45",
+          "t2": "2021-01-27 18:06",
+          "p1": 1831.11,
+          "p2": 1850.37,
+          "high": 1850.37,
+          "low": 1831.11,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 5,
+          "name": "seg6",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            6
+          ],
+          "source_level_local_indices": [
+            6
+          ]
+        },
+        {
+          "idx": 7,
+          "begin_idx": 407,
+          "end_idx": 494,
+          "t1": "2021-01-27 18:06",
+          "t2": "2021-01-27 19:33",
+          "p1": 1850.37,
+          "p2": 1842.95,
+          "high": 1850.37,
+          "low": 1842.95,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 6,
+          "name": "seg7",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            7
+          ],
+          "source_level_local_indices": [
+            7
+          ]
+        },
+        {
+          "idx": 8,
+          "begin_idx": 494,
+          "end_idx": 582,
+          "t1": "2021-01-27 19:33",
+          "t2": "2021-01-27 21:01",
+          "p1": 1842.95,
+          "p2": 1848.65,
+          "high": 1848.65,
+          "low": 1842.95,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 7,
+          "name": "seg8",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            8
+          ],
+          "source_level_local_indices": [
+            8
+          ]
+        },
+        {
+          "idx": 9,
+          "begin_idx": 582,
+          "end_idx": 833,
+          "t1": "2021-01-27 21:01",
+          "t2": "2021-01-28 02:12",
+          "p1": 1848.65,
+          "p2": 1836.39,
+          "high": 1848.65,
+          "low": 1836.39,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 8,
+          "name": "seg9",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            9
+          ],
+          "source_level_local_indices": [
+            9
+          ]
+        },
+        {
+          "idx": 10,
+          "begin_idx": 833,
+          "end_idx": 886,
+          "t1": "2021-01-28 02:12",
+          "t2": "2021-01-28 03:05",
+          "p1": 1836.39,
+          "p2": 1840.31,
+          "high": 1840.31,
+          "low": 1836.39,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 0,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 9,
+          "name": "seg10",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            10
+          ],
+          "source_level_local_indices": [
+            10
+          ]
+        },
+        {
+          "idx": 11,
+          "begin_idx": 886,
+          "end_idx": 993,
+          "t1": "2021-01-28 03:05",
+          "t2": "2021-01-28 04:52",
+          "p1": 1840.31,
+          "p2": 1835.0,
+          "high": 1840.31,
+          "low": 1835.0,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 0,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 10,
+          "name": "seg11",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            11
+          ],
+          "source_level_local_indices": [
+            11
+          ]
+        },
+        {
+          "idx": 12,
+          "begin_idx": 993,
+          "end_idx": 1091,
+          "t1": "2021-01-28 04:52",
+          "t2": "2021-01-28 06:30",
+          "p1": 1835.0,
+          "p2": 1838.55,
+          "high": 1838.55,
+          "low": 1835.0,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 0,
+          "strict_structure_type": "CENTER",
+          "strict_structure_owner_zs_idx": 0,
+          "source_original_idx": 11,
+          "name": "seg12",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            12
+          ],
+          "source_level_local_indices": [
+            12
+          ]
+        },
+        {
+          "idx": 13,
+          "begin_idx": 1091,
+          "end_idx": 1277,
+          "t1": "2021-01-28 06:30",
+          "t2": "2021-01-28 09:36",
+          "p1": 1838.55,
+          "p2": 1833.82,
+          "high": 1838.55,
+          "low": 1833.82,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 0,
+          "source_original_idx": 12,
+          "name": "seg13",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            13
+          ],
+          "source_level_local_indices": [
+            13
+          ]
+        },
+        {
+          "idx": 14,
+          "begin_idx": 1277,
+          "end_idx": 1491,
+          "t1": "2021-01-28 09:36",
+          "t2": "2021-01-28 13:10",
+          "p1": 1833.82,
+          "p2": 1843.42,
+          "high": 1843.42,
+          "low": 1833.82,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 0,
+          "source_original_idx": 13,
+          "name": "seg14",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            14
+          ],
+          "source_level_local_indices": [
+            14
+          ]
+        },
+        {
+          "idx": 15,
+          "begin_idx": 1491,
+          "end_idx": 1542,
+          "t1": "2021-01-28 13:10",
+          "t2": "2021-01-28 14:01",
+          "p1": 1843.42,
+          "p2": 1838.53,
+          "high": 1843.42,
+          "low": 1838.53,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 1,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 0,
+          "source_original_idx": 14,
+          "name": "seg15",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            15
+          ],
+          "source_level_local_indices": [
+            15
+          ]
+        },
+        {
+          "idx": 16,
+          "begin_idx": 1542,
+          "end_idx": 1593,
+          "t1": "2021-01-28 14:01",
+          "t2": "2021-01-28 14:52",
+          "p1": 1838.53,
+          "p2": 1842.17,
+          "high": 1842.17,
+          "low": 1838.53,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CENTER",
+          "structure_owner_zs_idx": 1,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 0,
+          "source_original_idx": 15,
+          "name": "seg16",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            16
+          ],
+          "source_level_local_indices": [
+            16
+          ]
+        },
+        {
+          "idx": 17,
+          "begin_idx": 1593,
+          "end_idx": 1631,
+          "t1": "2021-01-28 14:52",
+          "t2": "2021-01-28 15:30",
+          "p1": 1842.17,
+          "p2": 1837.38,
+          "high": 1842.17,
+          "low": 1837.38,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 1,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 0,
+          "source_original_idx": 16,
+          "name": "seg17",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            17
+          ],
+          "source_level_local_indices": [
+            17
+          ]
+        },
+        {
+          "idx": 18,
+          "begin_idx": 1631,
+          "end_idx": 1748,
+          "t1": "2021-01-28 15:30",
+          "t2": "2021-01-28 17:27",
+          "p1": 1837.38,
+          "p2": 1863.84,
+          "high": 1863.84,
+          "low": 1837.38,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 1,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 0,
+          "source_original_idx": 17,
+          "name": "seg18",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            18
+          ],
+          "source_level_local_indices": [
+            18
+          ]
+        },
+        {
+          "idx": 19,
+          "begin_idx": 1748,
+          "end_idx": 1910,
+          "t1": "2021-01-28 17:27",
+          "t2": "2021-01-28 20:09",
+          "p1": 1863.84,
+          "p2": 1834.69,
+          "high": 1863.84,
+          "low": 1834.69,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 1,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 0,
+          "source_original_idx": 18,
+          "name": "seg19",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            19
+          ],
+          "source_level_local_indices": [
+            19
+          ]
+        },
+        {
+          "idx": 20,
+          "begin_idx": 1910,
+          "end_idx": 1992,
+          "t1": "2021-01-28 20:09",
+          "t2": "2021-01-28 21:31",
+          "p1": 1834.69,
+          "p2": 1844.76,
+          "high": 1844.76,
+          "low": 1834.69,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 1,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 0,
+          "source_original_idx": 19,
+          "name": "seg20",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20
+          ],
+          "source_level_local_indices": [
+            20
+          ]
+        },
+        {
+          "idx": 21,
+          "begin_idx": 1992,
+          "end_idx": 2081,
+          "t1": "2021-01-28 21:31",
+          "t2": "2021-01-28 23:00",
+          "p1": 1844.76,
+          "p2": 1840.24,
+          "high": 1844.76,
+          "low": 1840.24,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 1,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20,
+          "name": "seg21",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            21
+          ],
+          "source_level_local_indices": [
+            21
+          ]
+        },
+        {
+          "idx": 22,
+          "begin_idx": 2081,
+          "end_idx": 2204,
+          "t1": "2021-01-28 23:00",
+          "t2": "2021-01-29 02:03",
+          "p1": 1840.24,
+          "p2": 1845.14,
+          "high": 1845.14,
+          "low": 1840.24,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1,
+          "source_original_idx": 21,
+          "name": "seg22",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            22
+          ],
+          "source_level_local_indices": [
+            22
+          ]
+        },
+        {
+          "idx": 23,
+          "begin_idx": 2204,
+          "end_idx": 2330,
+          "t1": "2021-01-29 02:03",
+          "t2": "2021-01-29 04:09",
+          "p1": 1845.14,
+          "p2": 1841.78,
+          "high": 1845.14,
+          "low": 1841.78,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1,
+          "source_original_idx": 22,
+          "name": "seg23",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            23
+          ],
+          "source_level_local_indices": [
+            23
+          ]
+        },
+        {
+          "idx": 24,
+          "begin_idx": 2330,
+          "end_idx": 2353,
+          "t1": "2021-01-29 04:09",
+          "t2": "2021-01-29 04:32",
+          "p1": 1841.78,
+          "p2": 1843.26,
+          "high": 1843.26,
+          "low": 1841.78,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CENTER",
+          "strict_structure_owner_zs_idx": 1,
+          "source_original_idx": 23,
+          "name": "seg24",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            24
+          ],
+          "source_level_local_indices": [
+            24
+          ]
+        }
+      ]
+    },
+    "btc": {
+      "source": "extended_tail_validation_20261115/real_cases/bitcoin_recent80_input.json",
+      "source_sha256": "c1b0d5a8842d47febcaf9ad9d0745d57b5e86f1ae397bcdc5e36dc60af7cf969",
+      "source_indices": [
+        20282,
+        20361
+      ],
+      "segments": [
+        {
+          "idx": 20282,
+          "begin_idx": 1991266,
+          "end_idx": 1991567,
+          "t1": "2026-09-11 09:14",
+          "t2": "2026-09-11 14:15",
+          "p1": 77368.26,
+          "p2": 76699.77,
+          "high": 77368.26,
+          "low": 76699.77,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3734,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1373,
+          "source_original_idx": 20281,
+          "name": "seg20282",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20282
+          ],
+          "source_level_local_indices": [
+            20282
+          ]
+        },
+        {
+          "idx": 20283,
+          "begin_idx": 1991567,
+          "end_idx": 1991663,
+          "t1": "2026-09-11 14:15",
+          "t2": "2026-09-11 15:51",
+          "p1": 76699.77,
+          "p2": 78074.45,
+          "high": 78074.45,
+          "low": 76699.77,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3734,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1373,
+          "source_original_idx": 20282,
+          "name": "seg20283",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20283
+          ],
+          "source_level_local_indices": [
+            20283
+          ]
+        },
+        {
+          "idx": 20284,
+          "begin_idx": 1991663,
+          "end_idx": 1991978,
+          "t1": "2026-09-11 15:51",
+          "t2": "2026-09-11 21:06",
+          "p1": 78074.45,
+          "p2": 76845.76,
+          "high": 78074.45,
+          "low": 76845.76,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3734,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1373,
+          "source_original_idx": 20283,
+          "name": "seg20284",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20284
+          ],
+          "source_level_local_indices": [
+            20284
+          ]
+        },
+        {
+          "idx": 20285,
+          "begin_idx": 1991978,
+          "end_idx": 1992104,
+          "t1": "2026-09-11 21:06",
+          "t2": "2026-09-11 23:12",
+          "p1": 76845.76,
+          "p2": 77436.95,
+          "high": 77436.95,
+          "low": 76845.76,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1373,
+          "source_original_idx": 20284,
+          "name": "seg20285",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20285
+          ],
+          "source_level_local_indices": [
+            20285
+          ]
+        },
+        {
+          "idx": 20286,
+          "begin_idx": 1992104,
+          "end_idx": 1992144,
+          "t1": "2026-09-11 23:12",
+          "t2": "2026-09-11 23:52",
+          "p1": 77436.95,
+          "p2": 77161.88,
+          "high": 77436.95,
+          "low": 77161.88,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3735,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1373,
+          "source_original_idx": 20285,
+          "name": "seg20286",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20286
+          ],
+          "source_level_local_indices": [
+            20286
+          ]
+        },
+        {
+          "idx": 20287,
+          "begin_idx": 1992144,
+          "end_idx": 1992286,
+          "t1": "2026-09-11 23:52",
+          "t2": "2026-09-12 13:16",
+          "p1": 77161.88,
+          "p2": 77353.63,
+          "high": 77353.63,
+          "low": 77161.88,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3735,
+          "strict_structure_type": "CENTER",
+          "strict_structure_owner_zs_idx": 1373,
+          "source_original_idx": 20286,
+          "name": "seg20287",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20287
+          ],
+          "source_level_local_indices": [
+            20287
+          ]
+        },
+        {
+          "idx": 20288,
+          "begin_idx": 1992286,
+          "end_idx": 1992356,
+          "t1": "2026-09-12 13:16",
+          "t2": "2026-09-12 14:28",
+          "p1": 77353.63,
+          "p2": 77259.63,
+          "high": 77353.63,
+          "low": 77259.63,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CENTER",
+          "structure_owner_zs_idx": 3735,
+          "strict_structure_type": "CENTER",
+          "strict_structure_owner_zs_idx": 1373,
+          "source_original_idx": 20287,
+          "name": "seg20288",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20288
+          ],
+          "source_level_local_indices": [
+            20288
+          ]
+        },
+        {
+          "idx": 20289,
+          "begin_idx": 1992356,
+          "end_idx": 1992558,
+          "t1": "2026-09-12 14:28",
+          "t2": "2026-09-12 17:53",
+          "p1": 77259.63,
+          "p2": 77463.83,
+          "high": 77463.83,
+          "low": 77259.63,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3736,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1373,
+          "source_original_idx": 20288,
+          "name": "seg20289",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20289
+          ],
+          "source_level_local_indices": [
+            20289
+          ]
+        },
+        {
+          "idx": 20290,
+          "begin_idx": 1992558,
+          "end_idx": 1992632,
+          "t1": "2026-09-12 17:53",
+          "t2": "2026-09-12 19:07",
+          "p1": 77463.83,
+          "p2": 77311.54,
+          "high": 77463.83,
+          "low": 77311.54,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3736,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20289,
+          "name": "seg20290",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20290
+          ],
+          "source_level_local_indices": [
+            20290
+          ]
+        },
+        {
+          "idx": 20291,
+          "begin_idx": 1992632,
+          "end_idx": 1992692,
+          "t1": "2026-09-12 19:07",
+          "t2": "2026-09-12 20:08",
+          "p1": 77311.54,
+          "p2": 77357.35,
+          "high": 77357.35,
+          "low": 77311.54,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CENTER",
+          "structure_owner_zs_idx": 3736,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20290,
+          "name": "seg20291",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20291
+          ],
+          "source_level_local_indices": [
+            20291
+          ]
+        },
+        {
+          "idx": 20292,
+          "begin_idx": 1992692,
+          "end_idx": 1992779,
+          "t1": "2026-09-12 20:08",
+          "t2": "2026-09-12 21:37",
+          "p1": 77357.35,
+          "p2": 77088.64,
+          "high": 77357.35,
+          "low": 77088.64,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3737,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20291,
+          "name": "seg20292",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20292
+          ],
+          "source_level_local_indices": [
+            20292
+          ]
+        },
+        {
+          "idx": 20293,
+          "begin_idx": 1992779,
+          "end_idx": 1993183,
+          "t1": "2026-09-12 21:37",
+          "t2": "2026-09-13 04:23",
+          "p1": 77088.64,
+          "p2": 77293.07,
+          "high": 77293.07,
+          "low": 77088.64,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3737,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20292,
+          "name": "seg20293",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20293
+          ],
+          "source_level_local_indices": [
+            20293
+          ]
+        },
+        {
+          "idx": 20294,
+          "begin_idx": 1993183,
+          "end_idx": 1993332,
+          "t1": "2026-09-13 04:23",
+          "t2": "2026-09-13 06:59",
+          "p1": 77293.07,
+          "p2": 77150.97,
+          "high": 77293.07,
+          "low": 77150.97,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CENTER",
+          "structure_owner_zs_idx": 3737,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20293,
+          "name": "seg20294",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20294
+          ],
+          "source_level_local_indices": [
+            20294
+          ]
+        },
+        {
+          "idx": 20295,
+          "begin_idx": 1993332,
+          "end_idx": 1993463,
+          "t1": "2026-09-13 06:59",
+          "t2": "2026-09-13 09:14",
+          "p1": 77150.97,
+          "p2": 77281.55,
+          "high": 77281.55,
+          "low": 77150.97,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20294,
+          "name": "seg20295",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20295
+          ],
+          "source_level_local_indices": [
+            20295
+          ]
+        },
+        {
+          "idx": 20296,
+          "begin_idx": 1993463,
+          "end_idx": 1993507,
+          "t1": "2026-09-13 09:14",
+          "t2": "2026-09-13 09:59",
+          "p1": 77281.55,
+          "p2": 77032.3,
+          "high": 77281.55,
+          "low": 77032.3,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20295,
+          "name": "seg20296",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20296
+          ],
+          "source_level_local_indices": [
+            20296
+          ]
+        },
+        {
+          "idx": 20297,
+          "begin_idx": 1993507,
+          "end_idx": 1993571,
+          "t1": "2026-09-13 09:59",
+          "t2": "2026-09-13 11:03",
+          "p1": 77032.3,
+          "p2": 77125.83,
+          "high": 77125.83,
+          "low": 77032.3,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20296,
+          "name": "seg20297",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20297
+          ],
+          "source_level_local_indices": [
+            20297
+          ]
+        },
+        {
+          "idx": 20298,
+          "begin_idx": 1993571,
+          "end_idx": 1993608,
+          "t1": "2026-09-13 11:03",
+          "t2": "2026-09-13 11:40",
+          "p1": 77125.83,
+          "p2": 76716.32,
+          "high": 77125.83,
+          "low": 76716.32,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20297,
+          "name": "seg20298",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20298
+          ],
+          "source_level_local_indices": [
+            20298
+          ]
+        },
+        {
+          "idx": 20299,
+          "begin_idx": 1993608,
+          "end_idx": 1993634,
+          "t1": "2026-09-13 11:40",
+          "t2": "2026-09-13 12:06",
+          "p1": 76716.32,
+          "p2": 76841.36,
+          "high": 76841.36,
+          "low": 76716.32,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3738,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20298,
+          "name": "seg20299",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20299
+          ],
+          "source_level_local_indices": [
+            20299
+          ]
+        },
+        {
+          "idx": 20300,
+          "begin_idx": 1993634,
+          "end_idx": 1993750,
+          "t1": "2026-09-13 12:06",
+          "t2": "2026-09-13 14:02",
+          "p1": 76841.36,
+          "p2": 76449.13,
+          "high": 76841.36,
+          "low": 76449.13,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3738,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20299,
+          "name": "seg20300",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20300
+          ],
+          "source_level_local_indices": [
+            20300
+          ]
+        },
+        {
+          "idx": 20301,
+          "begin_idx": 1993750,
+          "end_idx": 1993838,
+          "t1": "2026-09-13 14:02",
+          "t2": "2026-09-13 15:30",
+          "p1": 76449.13,
+          "p2": 76812.44,
+          "high": 76812.44,
+          "low": 76449.13,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3738,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20300,
+          "name": "seg20301",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20301
+          ],
+          "source_level_local_indices": [
+            20301
+          ]
+        },
+        {
+          "idx": 20302,
+          "begin_idx": 1993838,
+          "end_idx": 1993894,
+          "t1": "2026-09-13 15:30",
+          "t2": "2026-09-13 16:26",
+          "p1": 76812.44,
+          "p2": 76506.64,
+          "high": 76812.44,
+          "low": 76506.64,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3738,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20301,
+          "name": "seg20302",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20302
+          ],
+          "source_level_local_indices": [
+            20302
+          ]
+        },
+        {
+          "idx": 20303,
+          "begin_idx": 1993894,
+          "end_idx": 1993973,
+          "t1": "2026-09-13 16:26",
+          "t2": "2026-09-13 17:45",
+          "p1": 76506.64,
+          "p2": 77197.95,
+          "high": 77197.95,
+          "low": 76506.64,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3738,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20302,
+          "name": "seg20303",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20303
+          ],
+          "source_level_local_indices": [
+            20303
+          ]
+        },
+        {
+          "idx": 20304,
+          "begin_idx": 1993973,
+          "end_idx": 1994008,
+          "t1": "2026-09-13 17:45",
+          "t2": "2026-09-13 18:20",
+          "p1": 77197.95,
+          "p2": 76964.52,
+          "high": 77197.95,
+          "low": 76964.52,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20303,
+          "name": "seg20304",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20304
+          ],
+          "source_level_local_indices": [
+            20304
+          ]
+        },
+        {
+          "idx": 20305,
+          "begin_idx": 1994008,
+          "end_idx": 1994370,
+          "t1": "2026-09-13 18:20",
+          "t2": "2026-09-14 00:22",
+          "p1": 76964.52,
+          "p2": 77397.83,
+          "high": 77397.83,
+          "low": 76964.52,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20304,
+          "name": "seg20305",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20305
+          ],
+          "source_level_local_indices": [
+            20305
+          ]
+        },
+        {
+          "idx": 20306,
+          "begin_idx": 1994370,
+          "end_idx": 1994488,
+          "t1": "2026-09-14 00:22",
+          "t2": "2026-09-14 02:20",
+          "p1": 77397.83,
+          "p2": 76579.6,
+          "high": 77397.83,
+          "low": 76579.6,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3739,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20305,
+          "name": "seg20306",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20306
+          ],
+          "source_level_local_indices": [
+            20306
+          ]
+        },
+        {
+          "idx": 20307,
+          "begin_idx": 1994488,
+          "end_idx": 1994536,
+          "t1": "2026-09-14 02:20",
+          "t2": "2026-09-14 03:08",
+          "p1": 76579.6,
+          "p2": 77002.6,
+          "high": 77002.6,
+          "low": 76579.6,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3739,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20306,
+          "name": "seg20307",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20307
+          ],
+          "source_level_local_indices": [
+            20307
+          ]
+        },
+        {
+          "idx": 20308,
+          "begin_idx": 1994536,
+          "end_idx": 1994623,
+          "t1": "2026-09-14 03:08",
+          "t2": "2026-09-14 04:35",
+          "p1": 77002.6,
+          "p2": 76587.47,
+          "high": 77002.6,
+          "low": 76587.47,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CENTER",
+          "structure_owner_zs_idx": 3739,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20307,
+          "name": "seg20308",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20308
+          ],
+          "source_level_local_indices": [
+            20308
+          ]
+        },
+        {
+          "idx": 20309,
+          "begin_idx": 1994623,
+          "end_idx": 1994731,
+          "t1": "2026-09-14 04:35",
+          "t2": "2026-09-14 06:23",
+          "p1": 76587.47,
+          "p2": 77810.6,
+          "high": 77810.6,
+          "low": 76587.47,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3740,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20308,
+          "name": "seg20309",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20309
+          ],
+          "source_level_local_indices": [
+            20309
+          ]
+        },
+        {
+          "idx": 20310,
+          "begin_idx": 1994731,
+          "end_idx": 1994920,
+          "t1": "2026-09-14 06:23",
+          "t2": "2026-09-14 09:32",
+          "p1": 77810.6,
+          "p2": 77326.6,
+          "high": 77810.6,
+          "low": 77326.6,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CENTER",
+          "structure_owner_zs_idx": 3740,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20309,
+          "name": "seg20310",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20310
+          ],
+          "source_level_local_indices": [
+            20310
+          ]
+        },
+        {
+          "idx": 20311,
+          "begin_idx": 1994920,
+          "end_idx": 1995033,
+          "t1": "2026-09-14 09:32",
+          "t2": "2026-09-14 11:25",
+          "p1": 77326.6,
+          "p2": 77921.97,
+          "high": 77921.97,
+          "low": 77326.6,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3740,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20310,
+          "name": "seg20311",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20311
+          ],
+          "source_level_local_indices": [
+            20311
+          ]
+        },
+        {
+          "idx": 20312,
+          "begin_idx": 1995033,
+          "end_idx": 1995094,
+          "t1": "2026-09-14 11:25",
+          "t2": "2026-09-14 12:26",
+          "p1": 77921.97,
+          "p2": 77548.7,
+          "high": 77921.97,
+          "low": 77548.7,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20311,
+          "name": "seg20312",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20312
+          ],
+          "source_level_local_indices": [
+            20312
+          ]
+        },
+        {
+          "idx": 20313,
+          "begin_idx": 1995094,
+          "end_idx": 1995399,
+          "t1": "2026-09-14 12:26",
+          "t2": "2026-09-14 17:31",
+          "p1": 77548.7,
+          "p2": 78649.67,
+          "high": 78649.67,
+          "low": 77548.7,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20312,
+          "name": "seg20313",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20313
+          ],
+          "source_level_local_indices": [
+            20313
+          ]
+        },
+        {
+          "idx": 20314,
+          "begin_idx": 1995399,
+          "end_idx": 1995433,
+          "t1": "2026-09-14 17:31",
+          "t2": "2026-09-14 18:05",
+          "p1": 78649.67,
+          "p2": 78257.56,
+          "high": 78649.67,
+          "low": 78257.56,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20313,
+          "name": "seg20314",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20314
+          ],
+          "source_level_local_indices": [
+            20314
+          ]
+        },
+        {
+          "idx": 20315,
+          "begin_idx": 1995433,
+          "end_idx": 1995603,
+          "t1": "2026-09-14 18:05",
+          "t2": "2026-09-14 20:55",
+          "p1": 78257.56,
+          "p2": 79023.45,
+          "high": 79023.45,
+          "low": 78257.56,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20314,
+          "name": "seg20315",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20315
+          ],
+          "source_level_local_indices": [
+            20315
+          ]
+        },
+        {
+          "idx": 20316,
+          "begin_idx": 1995603,
+          "end_idx": 1995623,
+          "t1": "2026-09-14 20:55",
+          "t2": "2026-09-14 21:15",
+          "p1": 79023.45,
+          "p2": 78818.93,
+          "high": 79023.45,
+          "low": 78818.93,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20315,
+          "name": "seg20316",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20316
+          ],
+          "source_level_local_indices": [
+            20316
+          ]
+        },
+        {
+          "idx": 20317,
+          "begin_idx": 1995623,
+          "end_idx": 1995656,
+          "t1": "2026-09-14 21:15",
+          "t2": "2026-09-14 21:48",
+          "p1": 78818.93,
+          "p2": 79305.52,
+          "high": 79305.52,
+          "low": 78818.93,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3741,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20316,
+          "name": "seg20317",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20317
+          ],
+          "source_level_local_indices": [
+            20317
+          ]
+        },
+        {
+          "idx": 20318,
+          "begin_idx": 1995656,
+          "end_idx": 1995706,
+          "t1": "2026-09-14 21:48",
+          "t2": "2026-09-14 22:38",
+          "p1": 79305.52,
+          "p2": 78935.69,
+          "high": 79305.52,
+          "low": 78935.69,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CENTER",
+          "structure_owner_zs_idx": 3741,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20317,
+          "name": "seg20318",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20318
+          ],
+          "source_level_local_indices": [
+            20318
+          ]
+        },
+        {
+          "idx": 20319,
+          "begin_idx": 1995706,
+          "end_idx": 1995751,
+          "t1": "2026-09-14 22:38",
+          "t2": "2026-09-14 23:23",
+          "p1": 78935.69,
+          "p2": 79563.73,
+          "high": 79563.73,
+          "low": 78935.69,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3741,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20318,
+          "name": "seg20319",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20319
+          ],
+          "source_level_local_indices": [
+            20319
+          ]
+        },
+        {
+          "idx": 20320,
+          "begin_idx": 1995751,
+          "end_idx": 1996038,
+          "t1": "2026-09-14 23:23",
+          "t2": "2026-09-15 04:10",
+          "p1": 79563.73,
+          "p2": 77724.58,
+          "high": 79563.73,
+          "low": 77724.58,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20319,
+          "name": "seg20320",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20320
+          ],
+          "source_level_local_indices": [
+            20320
+          ]
+        },
+        {
+          "idx": 20321,
+          "begin_idx": 1996038,
+          "end_idx": 1996078,
+          "t1": "2026-09-15 04:10",
+          "t2": "2026-09-15 04:50",
+          "p1": 77724.58,
+          "p2": 78038.62,
+          "high": 78038.62,
+          "low": 77724.58,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20320,
+          "name": "seg20321",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20321
+          ],
+          "source_level_local_indices": [
+            20321
+          ]
+        },
+        {
+          "idx": 20322,
+          "begin_idx": 1996078,
+          "end_idx": 1996459,
+          "t1": "2026-09-15 04:50",
+          "t2": "2026-09-15 11:11",
+          "p1": 78038.62,
+          "p2": 76634.94,
+          "high": 78038.62,
+          "low": 76634.94,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20321,
+          "name": "seg20322",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20322
+          ],
+          "source_level_local_indices": [
+            20322
+          ]
+        },
+        {
+          "idx": 20323,
+          "begin_idx": 1996459,
+          "end_idx": 1996507,
+          "t1": "2026-09-15 11:11",
+          "t2": "2026-09-15 11:59",
+          "p1": 76634.94,
+          "p2": 76938.02,
+          "high": 76938.02,
+          "low": 76634.94,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20322,
+          "name": "seg20323",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20323
+          ],
+          "source_level_local_indices": [
+            20323
+          ]
+        },
+        {
+          "idx": 20324,
+          "begin_idx": 1996507,
+          "end_idx": 1996535,
+          "t1": "2026-09-15 11:59",
+          "t2": "2026-09-15 12:27",
+          "p1": 76938.02,
+          "p2": 76804.41,
+          "high": 76938.02,
+          "low": 76804.41,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CENTER",
+          "structure_owner_zs_idx": 3742,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20323,
+          "name": "seg20324",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20324
+          ],
+          "source_level_local_indices": [
+            20324
+          ]
+        },
+        {
+          "idx": 20325,
+          "begin_idx": 1996535,
+          "end_idx": 1996637,
+          "t1": "2026-09-15 12:27",
+          "t2": "2026-09-15 14:09",
+          "p1": 76804.41,
+          "p2": 77153.73,
+          "high": 77153.73,
+          "low": 76804.41,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3742,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20324,
+          "name": "seg20325",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20325
+          ],
+          "source_level_local_indices": [
+            20325
+          ]
+        },
+        {
+          "idx": 20326,
+          "begin_idx": 1996637,
+          "end_idx": 1996787,
+          "t1": "2026-09-15 14:09",
+          "t2": "2026-09-15 16:39",
+          "p1": 77153.73,
+          "p2": 76071.14,
+          "high": 77153.73,
+          "low": 76071.14,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3742,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20325,
+          "name": "seg20326",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20326
+          ],
+          "source_level_local_indices": [
+            20326
+          ]
+        },
+        {
+          "idx": 20327,
+          "begin_idx": 1996787,
+          "end_idx": 1996808,
+          "t1": "2026-09-15 16:39",
+          "t2": "2026-09-15 17:00",
+          "p1": 76071.14,
+          "p2": 76620.49,
+          "high": 76620.49,
+          "low": 76071.14,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3743,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20326,
+          "name": "seg20327",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20327
+          ],
+          "source_level_local_indices": [
+            20327
+          ]
+        },
+        {
+          "idx": 20328,
+          "begin_idx": 1996808,
+          "end_idx": 1996860,
+          "t1": "2026-09-15 17:00",
+          "t2": "2026-09-15 17:52",
+          "p1": 76620.49,
+          "p2": 75536.41,
+          "high": 76620.49,
+          "low": 75536.41,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3743,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20327,
+          "name": "seg20328",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20328
+          ],
+          "source_level_local_indices": [
+            20328
+          ]
+        },
+        {
+          "idx": 20329,
+          "begin_idx": 1996860,
+          "end_idx": 1996924,
+          "t1": "2026-09-15 17:52",
+          "t2": "2026-09-15 18:56",
+          "p1": 75536.41,
+          "p2": 76533.81,
+          "high": 76533.81,
+          "low": 75536.41,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3743,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1374,
+          "source_original_idx": 20328,
+          "name": "seg20329",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20329
+          ],
+          "source_level_local_indices": [
+            20329
+          ]
+        },
+        {
+          "idx": 20330,
+          "begin_idx": 1996924,
+          "end_idx": 1996997,
+          "t1": "2026-09-15 18:56",
+          "t2": "2026-09-15 20:09",
+          "p1": 76533.81,
+          "p2": 76117.15,
+          "high": 76533.81,
+          "low": 76117.15,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CENTER",
+          "structure_owner_zs_idx": 3743,
+          "strict_structure_type": "CENTER",
+          "strict_structure_owner_zs_idx": 1374,
+          "source_original_idx": 20329,
+          "name": "seg20330",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20330
+          ],
+          "source_level_local_indices": [
+            20330
+          ]
+        },
+        {
+          "idx": 20331,
+          "begin_idx": 1996997,
+          "end_idx": 1997077,
+          "t1": "2026-09-15 20:09",
+          "t2": "2026-09-15 21:29",
+          "p1": 76117.15,
+          "p2": 77116.52,
+          "high": 77116.52,
+          "low": 76117.15,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3743,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1374,
+          "source_original_idx": 20330,
+          "name": "seg20331",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20331
+          ],
+          "source_level_local_indices": [
+            20331
+          ]
+        },
+        {
+          "idx": 20332,
+          "begin_idx": 1997077,
+          "end_idx": 1997309,
+          "t1": "2026-09-15 21:29",
+          "t2": "2026-09-16 01:21",
+          "p1": 77116.52,
+          "p2": 75076.19,
+          "high": 77116.52,
+          "low": 75076.19,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1374,
+          "source_original_idx": 20331,
+          "name": "seg20332",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20332
+          ],
+          "source_level_local_indices": [
+            20332
+          ]
+        },
+        {
+          "idx": 20333,
+          "begin_idx": 1997309,
+          "end_idx": 1997370,
+          "t1": "2026-09-16 01:21",
+          "t2": "2026-09-16 02:22",
+          "p1": 75076.19,
+          "p2": 75870.67,
+          "high": 75870.67,
+          "low": 75076.19,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3744,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20332,
+          "name": "seg20333",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20333
+          ],
+          "source_level_local_indices": [
+            20333
+          ]
+        },
+        {
+          "idx": 20334,
+          "begin_idx": 1997370,
+          "end_idx": 1997472,
+          "t1": "2026-09-16 02:22",
+          "t2": "2026-09-16 04:04",
+          "p1": 75870.67,
+          "p2": 75623.1,
+          "high": 75870.67,
+          "low": 75623.1,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CENTER",
+          "structure_owner_zs_idx": 3744,
+          "strict_structure_type": "CENTER",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20333,
+          "name": "seg20334",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20334
+          ],
+          "source_level_local_indices": [
+            20334
+          ]
+        },
+        {
+          "idx": 20335,
+          "begin_idx": 1997472,
+          "end_idx": 1997493,
+          "t1": "2026-09-16 04:04",
+          "t2": "2026-09-16 04:25",
+          "p1": 75623.1,
+          "p2": 75880.14,
+          "high": 75880.14,
+          "low": 75623.1,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3744,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20334,
+          "name": "seg20335",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20335
+          ],
+          "source_level_local_indices": [
+            20335
+          ]
+        },
+        {
+          "idx": 20336,
+          "begin_idx": 1997493,
+          "end_idx": 1997524,
+          "t1": "2026-09-16 04:25",
+          "t2": "2026-09-16 04:56",
+          "p1": 75880.14,
+          "p2": 75381.33,
+          "high": 75880.14,
+          "low": 75381.33,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3745,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20335,
+          "name": "seg20336",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20336
+          ],
+          "source_level_local_indices": [
+            20336
+          ]
+        },
+        {
+          "idx": 20337,
+          "begin_idx": 1997524,
+          "end_idx": 1997610,
+          "t1": "2026-09-16 04:56",
+          "t2": "2026-09-16 06:22",
+          "p1": 75381.33,
+          "p2": 75993.33,
+          "high": 75993.33,
+          "low": 75381.33,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3745,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20336,
+          "name": "seg20337",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20337
+          ],
+          "source_level_local_indices": [
+            20337
+          ]
+        },
+        {
+          "idx": 20338,
+          "begin_idx": 1997610,
+          "end_idx": 1997712,
+          "t1": "2026-09-16 06:22",
+          "t2": "2026-09-16 08:04",
+          "p1": 75993.33,
+          "p2": 75599.52,
+          "high": 75993.33,
+          "low": 75599.52,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3745,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20337,
+          "name": "seg20338",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20338
+          ],
+          "source_level_local_indices": [
+            20338
+          ]
+        },
+        {
+          "idx": 20339,
+          "begin_idx": 1997712,
+          "end_idx": 1997769,
+          "t1": "2026-09-16 08:04",
+          "t2": "2026-09-16 09:01",
+          "p1": 75599.52,
+          "p2": 75949.11,
+          "high": 75949.11,
+          "low": 75599.52,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3745,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20338,
+          "name": "seg20339",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20339
+          ],
+          "source_level_local_indices": [
+            20339
+          ]
+        },
+        {
+          "idx": 20340,
+          "begin_idx": 1997769,
+          "end_idx": 1997807,
+          "t1": "2026-09-16 09:01",
+          "t2": "2026-09-16 09:39",
+          "p1": 75949.11,
+          "p2": 75733.94,
+          "high": 75949.11,
+          "low": 75733.94,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3745,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20339,
+          "name": "seg20340",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20340
+          ],
+          "source_level_local_indices": [
+            20340
+          ]
+        },
+        {
+          "idx": 20341,
+          "begin_idx": 1997807,
+          "end_idx": 1997832,
+          "t1": "2026-09-16 09:39",
+          "t2": "2026-09-16 10:04",
+          "p1": 75733.94,
+          "p2": 76005.34,
+          "high": 76005.34,
+          "low": 75733.94,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3745,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20340,
+          "name": "seg20341",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20341
+          ],
+          "source_level_local_indices": [
+            20341
+          ]
+        },
+        {
+          "idx": 20342,
+          "begin_idx": 1997832,
+          "end_idx": 1997914,
+          "t1": "2026-09-16 10:04",
+          "t2": "2026-09-16 11:26",
+          "p1": 76005.34,
+          "p2": 75267.61,
+          "high": 76005.34,
+          "low": 75267.61,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3745,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20341,
+          "name": "seg20342",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20342
+          ],
+          "source_level_local_indices": [
+            20342
+          ]
+        },
+        {
+          "idx": 20343,
+          "begin_idx": 1997914,
+          "end_idx": 1998010,
+          "t1": "2026-09-16 11:26",
+          "t2": "2026-09-16 13:02",
+          "p1": 75267.61,
+          "p2": 75955.59,
+          "high": 75955.59,
+          "low": 75267.61,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3746,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20342,
+          "name": "seg20343",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20343
+          ],
+          "source_level_local_indices": [
+            20343
+          ]
+        },
+        {
+          "idx": 20344,
+          "begin_idx": 1998010,
+          "end_idx": 1998033,
+          "t1": "2026-09-16 13:02",
+          "t2": "2026-09-16 13:25",
+          "p1": 75955.59,
+          "p2": 75836.62,
+          "high": 75955.59,
+          "low": 75836.62,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CENTER",
+          "structure_owner_zs_idx": 3746,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20343,
+          "name": "seg20344",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20344
+          ],
+          "source_level_local_indices": [
+            20344
+          ]
+        },
+        {
+          "idx": 20345,
+          "begin_idx": 1998033,
+          "end_idx": 1998132,
+          "t1": "2026-09-16 13:25",
+          "t2": "2026-09-16 15:04",
+          "p1": 75836.62,
+          "p2": 76211.95,
+          "high": 76211.95,
+          "low": 75836.62,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3746,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20344,
+          "name": "seg20345",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20345
+          ],
+          "source_level_local_indices": [
+            20345
+          ]
+        },
+        {
+          "idx": 20346,
+          "begin_idx": 1998132,
+          "end_idx": 1998261,
+          "t1": "2026-09-16 15:04",
+          "t2": "2026-09-16 17:13",
+          "p1": 76211.95,
+          "p2": 75338.83,
+          "high": 76211.95,
+          "low": 75338.83,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3747,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20345,
+          "name": "seg20346",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20346
+          ],
+          "source_level_local_indices": [
+            20346
+          ]
+        },
+        {
+          "idx": 20347,
+          "begin_idx": 1998261,
+          "end_idx": 1998355,
+          "t1": "2026-09-16 17:13",
+          "t2": "2026-09-16 18:47",
+          "p1": 75338.83,
+          "p2": 75867.98,
+          "high": 75867.98,
+          "low": 75338.83,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CENTER",
+          "structure_owner_zs_idx": 3747,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20346,
+          "name": "seg20347",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20347
+          ],
+          "source_level_local_indices": [
+            20347
+          ]
+        },
+        {
+          "idx": 20348,
+          "begin_idx": 1998355,
+          "end_idx": 1998524,
+          "t1": "2026-09-16 18:47",
+          "t2": "2026-09-16 21:36",
+          "p1": 75867.98,
+          "p2": 74965.64,
+          "high": 75867.98,
+          "low": 74965.64,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3747,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20347,
+          "name": "seg20348",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20348
+          ],
+          "source_level_local_indices": [
+            20348
+          ]
+        },
+        {
+          "idx": 20349,
+          "begin_idx": 1998524,
+          "end_idx": 1998614,
+          "t1": "2026-09-16 21:36",
+          "t2": "2026-09-16 23:06",
+          "p1": 74965.64,
+          "p2": 76325.99,
+          "high": 76325.99,
+          "low": 74965.64,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3747,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20348,
+          "name": "seg20349",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20349
+          ],
+          "source_level_local_indices": [
+            20349
+          ]
+        },
+        {
+          "idx": 20350,
+          "begin_idx": 1998614,
+          "end_idx": 1998780,
+          "t1": "2026-09-16 23:06",
+          "t2": "2026-09-17 01:52",
+          "p1": 76325.99,
+          "p2": 75570.96,
+          "high": 76325.99,
+          "low": 75570.96,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3747,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20349,
+          "name": "seg20350",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20350
+          ],
+          "source_level_local_indices": [
+            20350
+          ]
+        },
+        {
+          "idx": 20351,
+          "begin_idx": 1998780,
+          "end_idx": 1998945,
+          "t1": "2026-09-17 01:52",
+          "t2": "2026-09-17 04:37",
+          "p1": 75570.96,
+          "p2": 76681.92,
+          "high": 76681.92,
+          "low": 75570.96,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3748,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1375,
+          "source_original_idx": 20350,
+          "name": "seg20351",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20351
+          ],
+          "source_level_local_indices": [
+            20351
+          ]
+        },
+        {
+          "idx": 20352,
+          "begin_idx": 1998945,
+          "end_idx": 1999118,
+          "t1": "2026-09-17 04:37",
+          "t2": "2026-09-17 07:30",
+          "p1": 76681.92,
+          "p2": 76090.57,
+          "high": 76681.92,
+          "low": 76090.57,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3748,
+          "strict_structure_type": "CONNECTOR",
+          "source_original_idx": 20351,
+          "name": "seg20352",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20352
+          ],
+          "source_level_local_indices": [
+            20352
+          ]
+        },
+        {
+          "idx": 20353,
+          "begin_idx": 1999118,
+          "end_idx": 1999279,
+          "t1": "2026-09-17 07:30",
+          "t2": "2026-09-17 10:11",
+          "p1": 76090.57,
+          "p2": 76580.29,
+          "high": 76580.29,
+          "low": 76090.57,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "CENTER",
+          "structure_owner_zs_idx": 3748,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1376,
+          "source_original_idx": 20352,
+          "name": "seg20353",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20353
+          ],
+          "source_level_local_indices": [
+            20353
+          ]
+        },
+        {
+          "idx": 20354,
+          "begin_idx": 1999279,
+          "end_idx": 1999343,
+          "t1": "2026-09-17 10:11",
+          "t2": "2026-09-17 11:15",
+          "p1": 76580.29,
+          "p2": 76292.41,
+          "high": 76580.29,
+          "low": 76292.41,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "CENTER",
+          "structure_owner_zs_idx": 3749,
+          "strict_structure_type": "CENTER",
+          "strict_structure_owner_zs_idx": 1376,
+          "source_original_idx": 20353,
+          "name": "seg20354",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20354
+          ],
+          "source_level_local_indices": [
+            20354
+          ]
+        },
+        {
+          "idx": 20355,
+          "begin_idx": 1999343,
+          "end_idx": 1999425,
+          "t1": "2026-09-17 11:15",
+          "t2": "2026-09-17 12:37",
+          "p1": 76292.41,
+          "p2": 76671.98,
+          "high": 76671.98,
+          "low": 76292.41,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3749,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1376,
+          "source_original_idx": 20354,
+          "name": "seg20355",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20355
+          ],
+          "source_level_local_indices": [
+            20355
+          ]
+        },
+        {
+          "idx": 20356,
+          "begin_idx": 1999425,
+          "end_idx": 1999496,
+          "t1": "2026-09-17 12:37",
+          "t2": "2026-09-17 13:48",
+          "p1": 76671.98,
+          "p2": 76176.1,
+          "high": 76671.98,
+          "low": 76176.1,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3749,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1376,
+          "source_original_idx": 20355,
+          "name": "seg20356",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20356
+          ],
+          "source_level_local_indices": [
+            20356
+          ]
+        },
+        {
+          "idx": 20357,
+          "begin_idx": 1999496,
+          "end_idx": 1999598,
+          "t1": "2026-09-17 13:48",
+          "t2": "2026-09-17 15:30",
+          "p1": 76176.1,
+          "p2": 77065.85,
+          "high": 77065.85,
+          "low": 76176.1,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3749,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1376,
+          "source_original_idx": 20356,
+          "name": "seg20357",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20357
+          ],
+          "source_level_local_indices": [
+            20357
+          ]
+        },
+        {
+          "idx": 20358,
+          "begin_idx": 1999598,
+          "end_idx": 1999667,
+          "t1": "2026-09-17 15:30",
+          "t2": "2026-09-17 16:39",
+          "p1": 77065.85,
+          "p2": 75927.32,
+          "high": 77065.85,
+          "low": 75927.32,
+          "dir": "DOWN",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3749,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1376,
+          "source_original_idx": 20357,
+          "name": "seg20358",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20358
+          ],
+          "source_level_local_indices": [
+            20358
+          ]
+        },
+        {
+          "idx": 20359,
+          "begin_idx": 1999667,
+          "end_idx": 1999716,
+          "t1": "2026-09-17 16:39",
+          "t2": "2026-09-17 17:28",
+          "p1": 75927.32,
+          "p2": 76967.27,
+          "high": 76967.27,
+          "low": 75927.32,
+          "dir": "UP",
+          "is_sure": true,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3749,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1376,
+          "source_original_idx": 20358,
+          "name": "seg20359",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20359
+          ],
+          "source_level_local_indices": [
+            20359
+          ]
+        },
+        {
+          "idx": 20360,
+          "begin_idx": 1999716,
+          "end_idx": 1999761,
+          "t1": "2026-09-17 17:28",
+          "t2": "2026-09-17 18:13",
+          "p1": 76967.27,
+          "p2": 76177.42,
+          "high": 76967.27,
+          "low": 76177.42,
+          "dir": "DOWN",
+          "is_sure": false,
+          "structure_type": "EXPANSION",
+          "structure_owner_zs_idx": 3749,
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1376,
+          "source_original_idx": 20359,
+          "name": "seg20360",
+          "direction": "down",
+          "source_root_l0_segment_indices": [
+            20360
+          ],
+          "source_level_local_indices": [
+            20360
+          ]
+        },
+        {
+          "idx": 20361,
+          "begin_idx": 1999761,
+          "end_idx": 1999811,
+          "t1": "2026-09-17 18:13",
+          "t2": "2026-09-17 19:03",
+          "p1": 76177.42,
+          "p2": 76717.44,
+          "high": 76717.44,
+          "low": 76177.42,
+          "dir": "UP",
+          "is_sure": false,
+          "structure_type": "CONNECTOR",
+          "strict_structure_type": "EXPANSION",
+          "strict_structure_owner_zs_idx": 1376,
+          "source_original_idx": 20360,
+          "name": "seg20361",
+          "direction": "up",
+          "source_root_l0_segment_indices": [
+            20361
+          ],
+          "source_level_local_indices": [
+            20361
+          ]
+        }
+      ]
+    },
+    "eur": {
+      "source": "chan_v64/chan_py_ver9_V64/review/v63_whole_pending_20261115/eur_source.json",
+      "source_sha256": "12c0955e1e9747eedc41354841f26f2f3356c398a3319988bf842465af762192",
+      "source_indices": [
+        70,
+        95
+      ],
+      "segments": [
+        {
+          "idx": 70,
+          "t1": "2025-01-08 21:29:00",
+          "t2": "2025-01-09 02:34:00",
+          "p1": 1.03237,
+          "p2": 1.03042,
+          "low": 1.03042,
+          "high": 1.03237,
+          "direction": "down",
+          "is_sure": true
+        },
+        {
+          "idx": 71,
+          "t1": "2025-01-09 02:34:00",
+          "t2": "2025-01-09 05:11:00",
+          "p1": 1.03042,
+          "p2": 1.03208,
+          "low": 1.03042,
+          "high": 1.03208,
+          "direction": "up",
+          "is_sure": true
+        },
+        {
+          "idx": 72,
+          "t1": "2025-01-09 05:11:00",
+          "t2": "2025-01-09 06:12:00",
+          "p1": 1.03208,
+          "p2": 1.0305,
+          "low": 1.0305,
+          "high": 1.03208,
+          "direction": "down",
+          "is_sure": true
+        },
+        {
+          "idx": 73,
+          "t1": "2025-01-09 06:12:00",
+          "t2": "2025-01-09 07:18:00",
+          "p1": 1.0305,
+          "p2": 1.03122,
+          "low": 1.0305,
+          "high": 1.03122,
+          "direction": "up",
+          "is_sure": true
+        },
+        {
+          "idx": 74,
+          "t1": "2025-01-09 07:18:00",
+          "t2": "2025-01-09 08:14:00",
+          "p1": 1.03122,
+          "p2": 1.02964,
+          "low": 1.02964,
+          "high": 1.03122,
+          "direction": "down",
+          "is_sure": true
+        },
+        {
+          "idx": 75,
+          "t1": "2025-01-09 08:14:00",
+          "t2": "2025-01-09 08:50:00",
+          "p1": 1.02964,
+          "p2": 1.03077,
+          "low": 1.02964,
+          "high": 1.03077,
+          "direction": "up",
+          "is_sure": true
+        },
+        {
+          "idx": 76,
+          "t1": "2025-01-09 08:50:00",
+          "t2": "2025-01-09 10:04:00",
+          "p1": 1.03077,
+          "p2": 1.02829,
+          "low": 1.02829,
+          "high": 1.03077,
+          "direction": "down",
+          "is_sure": true
+        },
+        {
+          "idx": 77,
+          "t1": "2025-01-09 10:04:00",
+          "t2": "2025-01-09 11:18:00",
+          "p1": 1.02829,
+          "p2": 1.03168,
+          "low": 1.02829,
+          "high": 1.03168,
+          "direction": "up",
+          "is_sure": true
+        },
+        {
+          "idx": 78,
+          "t1": "2025-01-09 11:18:00",
+          "t2": "2025-01-09 13:20:00",
+          "p1": 1.03168,
+          "p2": 1.02961,
+          "low": 1.02961,
+          "high": 1.03168,
+          "direction": "down",
+          "is_sure": true
+        },
+        {
+          "idx": 79,
+          "t1": "2025-01-09 13:20:00",
+          "t2": "2025-01-09 13:52:00",
+          "p1": 1.02961,
+          "p2": 1.03037,
+          "low": 1.02961,
+          "high": 1.03037,
+          "direction": "up",
+          "is_sure": true
+        },
+        {
+          "idx": 80,
+          "t1": "2025-01-09 13:52:00",
+          "t2": "2025-01-09 14:41:00",
+          "p1": 1.03037,
+          "p2": 1.02955,
+          "low": 1.02955,
+          "high": 1.03037,
+          "direction": "down",
+          "is_sure": true
+        },
+        {
+          "idx": 81,
+          "t1": "2025-01-09 14:41:00",
+          "t2": "2025-01-09 17:29:00",
+          "p1": 1.02955,
+          "p2": 1.03046,
+          "low": 1.02955,
+          "high": 1.03046,
+          "direction": "up",
+          "is_sure": true
+        },
+        {
+          "idx": 82,
+          "t1": "2025-01-09 17:29:00",
+          "t2": "2025-01-09 18:35:00",
+          "p1": 1.03046,
+          "p2": 1.02903,
+          "low": 1.02903,
+          "high": 1.03046,
+          "direction": "down",
+          "is_sure": true
+        },
+        {
+          "idx": 83,
+          "t1": "2025-01-09 18:35:00",
+          "t2": "2025-01-09 20:47:00",
+          "p1": 1.02903,
+          "p2": 1.03019,
+          "low": 1.02903,
+          "high": 1.03019,
+          "direction": "up",
+          "is_sure": true
+        },
+        {
+          "idx": 84,
+          "t1": "2025-01-09 20:47:00",
+          "t2": "2025-01-09 21:59:00",
+          "p1": 1.03019,
+          "p2": 1.02972,
+          "low": 1.02972,
+          "high": 1.03019,
+          "direction": "down",
+          "is_sure": true
+        },
+        {
+          "idx": 85,
+          "t1": "2025-01-09 21:59:00",
+          "t2": "2025-01-09 22:44:00",
+          "p1": 1.02972,
+          "p2": 1.03032,
+          "low": 1.02972,
+          "high": 1.03032,
+          "direction": "up",
+          "is_sure": true
+        },
+        {
+          "idx": 86,
+          "t1": "2025-01-09 22:44:00",
+          "t2": "2025-01-10 00:00:00",
+          "p1": 1.03032,
+          "p2": 1.02968,
+          "low": 1.02968,
+          "high": 1.03032,
+          "direction": "down",
+          "is_sure": true
+        },
+        {
+          "idx": 87,
+          "t1": "2025-01-10 00:00:00",
+          "t2": "2025-01-10 01:02:00",
+          "p1": 1.02968,
+          "p2": 1.03008,
+          "low": 1.02968,
+          "high": 1.03008,
+          "direction": "up",
+          "is_sure": true
+        },
+        {
+          "idx": 88,
+          "t1": "2025-01-10 01:02:00",
+          "t2": "2025-01-10 02:32:00",
+          "p1": 1.03008,
+          "p2": 1.02917,
+          "low": 1.02917,
+          "high": 1.03008,
+          "direction": "down",
+          "is_sure": true
+        },
+        {
+          "idx": 89,
+          "t1": "2025-01-10 02:32:00",
+          "t2": "2025-01-10 05:14:00",
+          "p1": 1.02917,
+          "p2": 1.03029,
+          "low": 1.02917,
+          "high": 1.03029,
+          "direction": "up",
+          "is_sure": true
+        },
+        {
+          "idx": 90,
+          "t1": "2025-01-10 05:14:00",
+          "t2": "2025-01-10 06:42:00",
+          "p1": 1.03029,
+          "p2": 1.0293,
+          "low": 1.0293,
+          "high": 1.03029,
+          "direction": "down",
+          "is_sure": true
+        },
+        {
+          "idx": 91,
+          "t1": "2025-01-10 06:42:00",
+          "t2": "2025-01-10 07:23:00",
+          "p1": 1.0293,
+          "p2": 1.0297,
+          "low": 1.0293,
+          "high": 1.0297,
+          "direction": "up",
+          "is_sure": true
+        },
+        {
+          "idx": 92,
+          "t1": "2025-01-10 07:23:00",
+          "t2": "2025-01-10 09:00:00",
+          "p1": 1.0297,
+          "p2": 1.02805,
+          "low": 1.02805,
+          "high": 1.0297,
+          "direction": "down",
+          "is_sure": true
+        },
+        {
+          "idx": 93,
+          "t1": "2025-01-10 09:00:00",
+          "t2": "2025-01-10 10:41:00",
+          "p1": 1.02805,
+          "p2": 1.03113,
+          "low": 1.02805,
+          "high": 1.03113,
+          "direction": "up",
+          "is_sure": true
+        },
+        {
+          "idx": 94,
+          "t1": "2025-01-10 10:41:00",
+          "t2": "2025-01-10 11:03:00",
+          "p1": 1.03113,
+          "p2": 1.02984,
+          "low": 1.02984,
+          "high": 1.03113,
+          "direction": "down",
+          "is_sure": true
+        },
+        {
+          "idx": 95,
+          "t1": "2025-01-10 11:03:00",
+          "t2": "2025-01-10 14:32:00",
+          "p1": 1.02984,
+          "p2": 1.03089,
+          "low": 1.02984,
+          "high": 1.03089,
+          "direction": "up",
+          "is_sure": true
+        }
+      ]
+    }
+  }
+}

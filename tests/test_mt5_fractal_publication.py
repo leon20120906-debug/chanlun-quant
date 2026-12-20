@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 import sys
 from pathlib import Path
@@ -33,22 +34,28 @@ def _markers() -> list[dict]:
             "event_id": "fractal-buy-1",
             "bsp_code": "1B",
             "side": "buy",
+            "target_level": "L1",
             "signal_time": "2026.10.20 10:10:00",
             "signal_price": 14.8,
             "event_time": "2026.10.20 10:05:00",
             "event_price": 14.73,
             "fractal_confirmation_time": "2026.10.20 10:10:00",
+            "evidence_confirmation_time": "2026.10.20 10:10:00",
+            "confirmation_time": "2026.10.20 10:10:00",
             "state": "TRIGGERED",
         },
         {
             "event_id": "fractal-sell-1",
             "bsp_code": "1S",
             "side": "sell",
+            "target_level": "L1",
             "signal_time": "2026.10.20 10:25:00",
             "signal_price": 15.2,
             "event_time": "2026.10.20 10:20:00",
             "event_price": 15.3,
             "fractal_confirmation_time": "2026.10.20 10:25:00",
+            "evidence_confirmation_time": "2026.10.20 10:25:00",
+            "confirmation_time": "2026.10.20 10:25:00",
             "state": "TRIGGERED",
         },
     ]
@@ -74,6 +81,9 @@ def test_safe_empty_placeholder_is_generation_bound() -> None:
 
     assert display["status"] == "unavailable"
     assert display["markers"] == []
+    assert display["near_markers"] == []
+    assert display["target_level"] == "L1"
+    assert display["analysis_path"] == "v70_right_edge_live_bsp"
     assert display["source_generation_revision"] == GENERATION
     assert display["execution_allowed"] is False
     assert display["formal_bsp"] is True
@@ -106,6 +116,9 @@ def test_stage_publishes_actual_1b_1s_markers_in_active_group_without_trading_fi
 
     assert destination == mt5_dir / "XAUUSD_1M_fractal_bsp.json"
     assert destination.is_file()
+    retired = json.loads((mt5_dir / "XAUUSD_1M_bsp_chart.json").read_text(encoding="utf-8"))
+    assert retired["status"] == "unavailable"
+    assert retired["history"] == retired["predictions"] == []
     assert [(row["bsp_code"], row["side"]) for row in display["markers"]] == [
         ("1B", "buy"),
         ("1S", "sell"),
@@ -113,7 +126,9 @@ def test_stage_publishes_actual_1b_1s_markers_in_active_group_without_trading_fi
     assert len(journal["transactions"]) == 1
     transaction = journal["transactions"][0]["canonical_transaction"]
     assert transaction.committed is True
-    assert Path(transaction.entries[-1]["destination"]).resolve() == destination.resolve()
+    assert {Path(row["destination"]).name for row in transaction.entries} == {
+        "XAUUSD_1M_fractal_bsp.json", "XAUUSD_1M_bsp_chart.json"
+    }
     assert not (mt5_dir / "XAUUSD_1M_bsp_live.json").exists()
     assert not (mt5_dir / "XAUUSD_1M_ea_signal.json").exists()
 
@@ -124,6 +139,7 @@ def test_stage_publishes_actual_1b_1s_markers_in_active_group_without_trading_fi
         (lambda payload: payload.update({"schema_version": "wrong"}), "schema_version"),
         (lambda payload: payload.update({"execution_allowed": True}), "execution_allowed"),
         (lambda payload: payload.update({"formal_completion": True}), "formal_completion"),
+        (lambda payload: payload.update({"target_level": "L0"}), "target_level"),
         (lambda payload: payload.update({"revision": "sha256:" + "0" * 64}), "revision"),
         (
             lambda payload: payload.update(
@@ -192,6 +208,22 @@ def test_watch_replay_and_reversed_times_are_not_formal_markers() -> None:
     assert any("state must be TRIGGERED" in error for error in errors)
     assert any("replay_only" in error for error in errors)
     assert any("event_time <=" in error for error in errors)
+
+
+def test_near_marker_is_explicitly_nonformal_and_separate() -> None:
+    display = build_fractal_bsp_display(
+        near_markers=[{
+            "event_id": "near-buy-1", "bsp_code": "2B", "side": "buy",
+            "target_level": "L1", "event_time": "2026.10.20 10:20:00",
+            "event_price": 14.75, "formal_bsp": False, "state": "NEAR",
+            "missing_confirmation": ["endpoint_fractal_confirmation"],
+        }],
+        symbol="XAUUSD", base_level="1M",
+        source_generation_revision=GENERATION,
+    )
+    assert display["markers"] == []
+    assert display["near_markers"][0]["formal_bsp"] is False
+    assert validate_fractal_bsp_display(display, GENERATION) == []
 
 
 @pytest.mark.parametrize("symbol", ["美国原油 - 现货.", "天然气 - 现货.", "中国A50指数 Micro", "XAUUSD"])

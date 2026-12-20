@@ -8,10 +8,17 @@ from datetime import datetime
 from typing import Any, Mapping, Sequence
 
 from .events import BSP_RULES_REVISION, bsp_event_revision, business_revision_payload
+from .trade_opportunities import (
+    bind_trade_opportunity_evidence,
+    paired_opportunity_id,
+    same_trade_return,
+    trade_opportunity_candidates,
+)
 from .execution_policy import current_execution_policy, ea_export_authorized
-from .first_class import detect_first_class_events
+from .first_class import detect_consolidation_divergence_events, detect_first_class_events
 from .market_structure_snapshot import build_current_l1_structure_snapshot
 from .promoter import promote_with_locator_confirmation
+from .online.observation_summary import reconcile_l1_observation_summary
 from .second_class import detect_second_class_events
 from .third_class import detect_third_class_events
 from .triggering import trigger_confirmed_bsp_event
@@ -167,7 +174,10 @@ def _eligible_first_anchor(event: Mapping[str, Any]) -> bool:
         str(event.get("bsp_family") or "") == "first"
         and str(event.get("analysis_state") or "") in {"NESTING_CONFIRMED", "TRIGGERED"}
         and str(locator.get("status") or "") == "CONFIRMED"
-        and locator.get("is_current_snapshot_tail") is True
+        and (
+            locator.get("is_current_snapshot_tail") is True
+            or locator.get("is_current_observation") is True
+        )
         and as_of.get("verified") is True
         and str(readiness.get("status") or "") == "NESTING_CONFIRMED"
         and str(dict(event.get("revisions") or {}).get("bsp_rules_revision") or "") == BSP_RULES_REVISION
@@ -242,6 +252,53 @@ def _merge_confirmed_first_anchor_ledger(
     )
 
 
+def _classify_trigger_freshness(
+    events: list[dict[str, Any]], latest_market_time: str,
+    latest_market_dt: datetime | None, expiry: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    triggered = [event for event in events if str(event.get("analysis_state") or "") == "TRIGGERED"]
+    actionable: list[dict[str, Any]] = []
+    local_audit_fresh: list[dict[str, Any]] = []
+    for event in triggered:
+        triggered_at = str(dict(event.get("trigger") or {}).get("triggered_at") or "")
+        triggered_dt = _parse_time(triggered_at)
+        age_minutes = (
+            (latest_market_dt - triggered_dt).total_seconds() / 60.0
+            if latest_market_dt is not None and triggered_dt is not None
+            else None
+        )
+        fresh = age_minutes is not None and 0.0 <= age_minutes <= expiry
+        event["freshness"] = {
+            "fresh": fresh,
+            "age_minutes": round(age_minutes, 6) if age_minutes is not None else None,
+            "expire_minutes": expiry,
+            "latest_market_time": latest_market_time,
+        }
+        authorization = dict(event.get("execution_authorization") or {})
+        if fresh and authorization.get("ea_export_allowed") is True:
+            event["actionability"] = {
+                "status": "ACTIVE",
+                "reason": "confirmed_fresh_and_execution_authorized",
+            }
+            actionable.append(event)
+        elif fresh:
+            event["actionability"] = {
+                "status": "LOCAL_AUDIT_ONLY",
+                "reason": "fresh_structural_trigger_execution_blocked",
+            }
+            event["delivery"] = {
+                "status": "LOCAL_AUDIT_PENDING",
+                "idempotency_key": str(event.get("event_id") or ""),
+                "ea_export_allowed": False,
+            }
+            local_audit_fresh.append(event)
+        else:
+            event["actionability"] = {"status": "EXPIRED", "reason": "missing_market_clock_or_signal_expired"}
+            event["delivery"] = {"status": "BLOCKED", "reason": "signal_not_fresh"}
+        event["event_revision"] = bsp_event_revision(event)
+    return triggered, actionable, local_audit_fresh
+
+
 def build_official_bsp_event_bundle(
     *,
     bundle: Mapping[str, Any],
@@ -252,9 +309,14 @@ def build_official_bsp_event_bundle(
     contract_validation: Mapping[str, Any] | None = None,
     first_class_anchor_ledger: Sequence[Mapping[str, Any]] | None = None,
     l0_trend_turn_anchor_ledger: Sequence[Mapping[str, Any]] | None = None,
+    prior_trade_opportunities: Sequence[Mapping[str, Any]] = (),
     macd_rows: Sequence[Mapping[str, Any]] | None = None,
     bundle_revision: str | None = None,
     terminal_source: Mapping[str, Any] | None = None,
+    current_l1_candidates_only: bool = False,
+    _stroke_terminal_source: Mapping[str, Any] | None = None,
+    prior_l1_observation_summary: Mapping[str, Any] | None = None,
+    observation_prefix_continuity_verified: bool = False,
 ) -> dict[str, Any]:
     """Analyze the committed official snapshot without falling back to legacy BSP."""
     input_validation = dict(contract_validation or {})
@@ -307,6 +369,14 @@ def build_official_bsp_event_bundle(
     else:
         kline_rows = [dict(row) for row in klines if isinstance(row, Mapping)]
     latest_market_time, latest_market_dt = _market_time(kline_rows)
+    l1_observation_market_time = latest_market_time
+    if current_l1_candidates_only and kline_rows:
+        from mt5_sync_support.closed_bars import kline_close_time
+
+        l1_observation_market_time = kline_close_time(
+            kline_rows[-1],
+            base_level=base_level,
+        ).strftime("%Y-%m-%d %H:%M:%S")
     metrics_by_level: dict[str, Mapping[int, Mapping[str, Any]]] = {}
     shared_macd_rows: Sequence[Mapping[str, Any]] = ()
     macd_diagnostics: dict[str, Any] = {
@@ -337,6 +407,7 @@ def build_official_bsp_event_bundle(
             }
     l0_macd_revision = str(next(iter((metrics_by_level.get("L0") or {}).values()), {}).get("macd_revision") or "")
     first_structural: list[dict[str, Any]] = []
+    consolidation_divergence_events: list[dict[str, Any]] = []
     third_structural: list[dict[str, Any]] = []
     l0_trend_turn_anchor_candidates: list[dict[str, Any]] = []
     target_levels = ["L1"] if _segments(levels, "L1") else []
@@ -349,17 +420,24 @@ def build_official_bsp_event_bundle(
             level_revisions=level_revisions, center_revision=_canonical_revision(centers_by_level.get(level) or []),
             generation_revision=generation_revision, snapshot_revision=snapshot_revision,
         )
-        level_metrics = metrics_by_level.get(level) or {}
-        macd_revision = str(next(iter(level_metrics.values()), {}).get("macd_revision") or "")
         first_structural.extend(
             detect_first_class_events(
                 macd_metrics_by_level=metrics_by_level,
-                macd_revision=macd_revision,
+                macd_revision=str(getattr(shared_macd_rows, "macd_revision", "") or ""),
                 require_stable_parent_scope=True,
                 enumerate_history=True,
                 **common,
             )
         )
+        if not current_l1_candidates_only:
+            level_metrics = metrics_by_level.get(level) or {}
+            macd_revision = str(next(iter(level_metrics.values()), {}).get("macd_revision") or "")
+            consolidation_divergence_events.extend(
+                detect_consolidation_divergence_events(
+                    macd_metrics_by_level=metrics_by_level, macd_revision=macd_revision,
+                    require_stable_parent_scope=True, **common,
+                )
+            )
         third_structural.extend(
             detect_third_class_events(
                 require_stable_center_identity=True,
@@ -386,17 +464,27 @@ def build_official_bsp_event_bundle(
             )
         )
 
+    tracked_observation_event_ids: set[str] = set()
+
     def promote_and_trigger(event: Mapping[str, Any]) -> dict[str, Any]:
         promoted = promote_with_locator_confirmation(
             event=_as_current_growth_candidate(event),
             levels=levels, macd_metrics_by_level=metrics_by_level,
             as_of_root_l0_idx=cutoff, input_snapshot_mode="current_live_snapshot",
             locator_revision=l0_macd_revision,
+            terminal_source=_stroke_terminal_source if _stroke_terminal_source is not None else terminal_source,
+            confirmation_known_at=(
+                l1_observation_market_time
+                if str(event.get("event_id") or "")
+                in tracked_observation_event_ids
+                else None
+            ),
         )
         triggered_event = trigger_confirmed_bsp_event(
             event=promoted, levels=levels, centers_by_level=centers_by_level,
             as_of_root_l0_idx=cutoff,
             decision_revision="l1-bsp-l2-regime-risk-v2", max_context_level="L4",
+            macd_metrics_by_level=metrics_by_level,
         )
         if str(triggered_event.get("analysis_state") or "") == "TRIGGERED":
             triggered_event["formal_bsp"] = True
@@ -452,6 +540,7 @@ def build_official_bsp_event_bundle(
             level_revisions=level_revisions, generation_revision=generation_revision,
             snapshot_revision=snapshot_revision,
             l0_trend_turn_anchor_ledger=incoming_l0_trend_turn_anchor_ledger,
+            macd_metrics_by_level=metrics_by_level,
         ))
     # The small-to-large path is causal, but it is not a lower-level first
     # class anchor.  Keep its acceptance gate independent from the normal
@@ -528,19 +617,23 @@ def build_official_bsp_event_bundle(
         *second_structural,
         *third_structural,
     ]
-    historical_morphology_events = sorted(
-        [
-            _as_historical_morphology_event(event)
-            for event in all_structural
-            if _is_historical_morphology_event(
-                event,
-                current_root_l0_idx=cutoff,
-            )
-        ],
-        key=lambda event: (
-            str(event.get("event_time") or ""),
-            str(event.get("event_id") or ""),
-        ),
+    (
+        l1_observation_summary,
+        tracked_observation_event_ids,
+        l1_observation_diagnostics,
+    ) = reconcile_l1_observation_summary(
+        events=all_structural,
+        prior_summary=prior_l1_observation_summary,
+        symbol=symbol,
+        base_level=base_level,
+        rules_revision=BSP_RULES_REVISION,
+        as_of_root_l0_idx=cutoff,
+        latest_market_time=l1_observation_market_time,
+        prefix_continuity_verified=observation_prefix_continuity_verified,
+        # Only a validated prior summary may establish that a morphology is
+        # newly observed. A cold start or rules/source reset is a baseline,
+        # even when the complete current frame already contains the event.
+        realtime_event_ids=[],
     )
     current_structural = [
         event
@@ -549,11 +642,119 @@ def build_official_bsp_event_bundle(
             event,
             current_root_l0_idx=cutoff,
         )
+        or str(event.get("event_id") or "") in tracked_observation_event_ids
     ]
     events = sorted(
         [promote_and_trigger(event) for event in current_structural],
         key=lambda event: (str(event.get("trigger", {}).get("triggered_at") or event.get("event_time") or ""), str(event.get("event_id") or "")),
     )
+    expiry = max(1, int(expire_minutes or 30))
+    if current_l1_candidates_only:
+        # MT5 consumes the outer candidate before its parent-bound stroke and
+        # fractal check. No historical shape or independent observer is a signal.
+        bind_trade_opportunity_evidence(events, levels=levels, centers_by_level=centers_by_level)
+        if kline_rows:
+            from mt5_sync_support.closed_bars import kline_close_time
+            latest_market_dt = kline_close_time(kline_rows[-1], base_level=base_level)
+            latest_market_time = latest_market_dt.strftime("%Y-%m-%d %H:%M:%S")
+        _classify_trigger_freshness(events, latest_market_time, latest_market_dt, expiry)
+        return {
+            "schema_version": "chan_bsp_events_v1",
+            "official_engine": "sidepath_same_level", "trade_system": _trade_system_contract(),
+            "status": "warning" if macd_diagnostics["status"] == "unavailable" else "ok",
+            "reason": "macd_metrics_unavailable" if macd_diagnostics["status"] == "unavailable" else "",
+            "symbol": str(symbol).strip().upper(), "base_level": str(base_level).strip().upper(),
+            "input_validation": input_validation, "execution_policy": current_execution_policy(),
+            "macd_diagnostics": macd_diagnostics, "as_of_root_l0_idx": cutoff,
+            "snapshot_revision": snapshot_revision, "manifest_revision": manifest_revision,
+            "generation_revision": generation_revision, "latest_market_time": latest_market_time,
+            "expire_minutes": expiry, "events": events,
+            "l1_observation_summary": l1_observation_summary,
+            "l1_observation_diagnostics": l1_observation_diagnostics,
+            "first_class_anchor_ledger": validated_anchor_records,
+            "realtime_l0_trend_turn_anchor_candidates": l0_trend_turn_anchor_candidates,
+            "realtime_l0_trend_turn_anchor_candidate_count": len(l0_trend_turn_anchor_candidates),
+            "second_class_diagnostics": second_class_diagnostics,
+        }
+    historical_morphology_events = sorted(
+        [
+            _as_historical_morphology_event(event)
+            for event in all_structural
+            if _is_historical_morphology_event(
+                event,
+                current_root_l0_idx=cutoff,
+            )
+            and str(event.get("event_id") or "")
+            not in tracked_observation_event_ids
+        ],
+        key=lambda event: (
+            str(event.get("event_time") or ""),
+            str(event.get("event_id") or ""),
+        ),
+    )
+    # A later classification may relate to an already emitted return. Recheck
+    # only that return's missing label in the current prefix; historical events
+    # remain in their own lane and cannot become new entries.
+    complement = {"2B": "3B", "3B": "2B", "2S": "3S", "3S": "2S"}
+    prior_returns = []
+    for signal in prior_trade_opportunities:
+        codes = signal.get("bsp_codes") or []
+        if len(codes) != 1 or codes[0] not in complement:
+            continue
+        for source in signal.get("source_events") or []:
+            event = source["event"]
+            returned = (event.get("trade_return_evidence") or {}).get("return_source_fingerprint")
+            if returned:
+                prior_returns.append((event, (codes[0], returned), (complement[codes[0]], returned)))
+
+    def return_key(event: Mapping[str, Any]) -> tuple[Any, Any]:
+        return event.get("bsp_code"), (event.get("critical_leg") or {}).get("source_fingerprint")
+
+    present_keys = {
+        return_key(event) for event in all_structural
+        if event.get("bsp_family") == "third" or event.get("second_third_merge")
+    } if prior_returns else set()
+    needed_keys = {
+        key for _, original, sibling in prior_returns if sibling in present_keys
+        for key in (original, sibling)
+    }
+    historical_updates = [
+        promote_and_trigger(event)
+        for event in all_structural
+        if return_key(event) in needed_keys
+        and _is_historical_morphology_event(event, current_root_l0_idx=cutoff)
+    ] if needed_keys else []
+    for event in historical_updates:
+        event["analysis_lane"] = "historical_opportunity_evidence"
+        event["event_revision"] = bsp_event_revision(event)
+    bind_trade_opportunity_evidence(
+        [*events, *historical_updates],
+        levels=levels,
+        centers_by_level=centers_by_level,
+    )
+    proofs_by_return: dict[tuple[Any, Any], list[tuple[str, dict[str, Any]]]] = {}
+    for event in [*events, *historical_updates]:
+        key = return_key(event)
+        if key in needed_keys and (identity := paired_opportunity_id(event)):
+            proofs_by_return.setdefault(key, []).append((identity, event))
+    opportunity_evidence_updates: dict[str, dict[str, Any]] = {}
+    for prior, original, sibling in prior_returns:
+        identity = paired_opportunity_id(prior)
+        newly_bound = None
+        if not identity:
+            for candidate_id, candidate in proofs_by_return.get(original, []):
+                if same_trade_return(prior, candidate):
+                    identity, newly_bound = candidate_id, candidate
+                    break
+        complements = [
+            event for candidate_id, event in proofs_by_return.get(sibling, [])
+            if candidate_id == identity
+        ]
+        if complements:
+            if newly_bound is not None:
+                opportunity_evidence_updates[newly_bound["event_id"]] = newly_bound
+            for event in complements:
+                opportunity_evidence_updates[event["event_id"]] = event
     prospective_tail_setups: list[dict[str, Any]] = []
     prewatch_tail_setups: list[dict[str, Any]] = []
     prospective_tail_diagnostics: dict[str, Any] = {
@@ -800,47 +1001,10 @@ def build_official_bsp_event_bundle(
                     prewatch_tail_setups
                 ),
             }
-    triggered = [event for event in events if str(event.get("analysis_state") or "") == "TRIGGERED"]
-    actionable: list[dict[str, Any]] = []
-    local_audit_fresh: list[dict[str, Any]] = []
-    expiry = max(1, int(expire_minutes or 30))
-    for event in triggered:
-        triggered_at = str(dict(event.get("trigger") or {}).get("triggered_at") or "")
-        triggered_dt = _parse_time(triggered_at)
-        age_minutes = (
-            (latest_market_dt - triggered_dt).total_seconds() / 60.0
-            if latest_market_dt is not None and triggered_dt is not None
-            else None
-        )
-        fresh = age_minutes is not None and 0.0 <= age_minutes <= expiry
-        event["freshness"] = {
-            "fresh": fresh,
-            "age_minutes": round(age_minutes, 6) if age_minutes is not None else None,
-            "expire_minutes": expiry,
-            "latest_market_time": latest_market_time,
-        }
-        authorization = dict(event.get("execution_authorization") or {})
-        if fresh and authorization.get("ea_export_allowed") is True:
-            event["actionability"] = {
-                "status": "ACTIVE",
-                "reason": "confirmed_fresh_and_execution_authorized",
-            }
-            actionable.append(event)
-        elif fresh:
-            event["actionability"] = {
-                "status": "LOCAL_AUDIT_ONLY",
-                "reason": "fresh_structural_trigger_execution_blocked",
-            }
-            event["delivery"] = {
-                "status": "LOCAL_AUDIT_PENDING",
-                "idempotency_key": str(event.get("event_id") or ""),
-                "ea_export_allowed": False,
-            }
-            local_audit_fresh.append(event)
-        else:
-            event["actionability"] = {"status": "EXPIRED", "reason": "missing_market_clock_or_signal_expired"}
-            event["delivery"] = {"status": "BLOCKED", "reason": "signal_not_fresh"}
-        event["event_revision"] = bsp_event_revision(event)
+    triggered, actionable, local_audit_fresh = _classify_trigger_freshness(
+        events, latest_market_time, latest_market_dt, expiry
+    )
+    opportunities = trade_opportunity_candidates(events)
     execution_policy = current_execution_policy()
     market_structure_snapshot = build_current_l1_structure_snapshot(
         symbol=symbol,
@@ -887,6 +1051,8 @@ def build_official_bsp_event_bundle(
         ),
         "triggered_count": len(triggered), "actionable_triggered_count": len(actionable),
         "latest_market_time": latest_market_time, "expire_minutes": expiry,
+        "l1_observation_summary": l1_observation_summary,
+        "l1_observation_diagnostics": l1_observation_diagnostics,
         "first_class_anchor_ledger": validated_anchor_records,
         "realtime_l0_trend_turn_anchor_candidates": l0_trend_turn_anchor_candidates,
         "realtime_l0_trend_turn_anchor_candidate_count": len(
@@ -920,8 +1086,15 @@ def build_official_bsp_event_bundle(
             for family in ("first", "second", "third")
         },
         "historical_morphology_events": historical_morphology_events,
+        "consolidation_divergence_count": len(consolidation_divergence_events),
+        "consolidation_divergence_events": consolidation_divergence_events,
         "market_structure_snapshot": market_structure_snapshot,
         "events": events, "triggered_events": triggered,
+        "trade_opportunities": opportunities,
+        "triggered_opportunity_count": len({
+            paired_opportunity_id(event) or event["event_id"] for event in triggered
+        }),
+        "opportunity_evidence_updates": list(opportunity_evidence_updates.values()),
         "latest_triggered_event": actionable[-1] if actionable else None,
         "latest_local_audit_triggered_event": (
             local_audit_fresh[-1] if local_audit_fresh else None
@@ -949,10 +1122,18 @@ def build_ea_signal_from_official_events(payload: Mapping[str, Any]) -> dict[str
     ):
         return {"schema_version": "mt5_ea_signal_v1", "status": "no_signal", "source": "official_bsp_events_v1", "reason": "official_bsp_not_fresh_or_active", "signal": {}}
     trigger = dict(event.get("trigger") or {})
+    opportunity = next(
+        (
+            item for item in payload.get("trade_opportunities") or []
+            if any(row.get("event_id") == event.get("event_id") for row in item.get("source_events") or [])
+        ),
+        {},
+    )
     return {
         "schema_version": "mt5_ea_signal_v1", "status": "ok", "source": "official_bsp_events_v1",
         "signal": {
-            "signal_id": str(event.get("event_id") or ""), "event_revision": str(event.get("event_revision") or ""),
+            **opportunity,
+            "signal_id": paired_opportunity_id(event) or str(event.get("event_id") or ""), "event_revision": str(event.get("event_revision") or ""),
             "symbol": str(event.get("symbol") or ""), "base_level": str(event.get("base_level") or ""),
             "level": str(event.get("target_level") or ""), "side": str(event.get("side") or ""),
             "action": "enter", "setup_type": str(event.get("bsp_type") or event.get("bsp_code") or ""),

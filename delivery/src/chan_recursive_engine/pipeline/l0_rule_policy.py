@@ -90,7 +90,7 @@ def resolve_endpoint_rule_profile(
         allow_legal_reverse_origin_break_confirmation=legacy,
         allow_reverse_third_bsp_completion=legacy,
         allow_same_direction_third_bsp_return_completion=legacy,
-        allow_origin_prefix_member_overlap_completion=legacy,
+        allow_origin_prefix_member_overlap_completion=False,
         allow_terminal_pending_reverse_confirmation=legacy,
         prefer_long_forming_tail=legacy,
         require_extreme_forming_origin=legacy,
@@ -116,6 +116,16 @@ class CompletionPriority(IntEnum):
     TERMINAL_SHORT_REVERSE_ORIGIN_BREAK = 9
     CONFIRMED_REVERSE_ATOM_ORIGIN_BREAK = 10
     SAME_DIRECTION_THIRD_BSP_MEMBER_CONTACT = 11
+    FORMAL_CENTER_OPPOSITE_CORE_CROSSING = 12
+    FORMAL_CENTER_MEMBER_OVERLAP_BRIDGE = 13
+    FORMAL_CENTER_NINE_MEMBER_UPGRADE = 14
+    UNABSORBABLE_CONTINUATION_SUCCESSOR = 15
+    # A boundary-spanning reference is selected by its real evidence frontier.
+    # At a tie it yields to every existing independent completion channel.
+    CROSS_BOUNDARY_REFERENCE_THIRD_BSP = 16
+    # A reached legal entry's own fixed tail reference is a non-root hard cut.
+    # It keeps the older evidence order when another channel confirms equally.
+    ENTRY_TAIL_REFERENCE_THIRD_BSP = 17
 
 
 class RootedCompletionPriority(IntEnum):
@@ -126,13 +136,36 @@ class RootedCompletionPriority(IntEnum):
 CompletionOption = tuple[IntEnum, Mapping[str, Any]]
 
 
+def completion_available_frontier(witness: Mapping[str, Any]) -> int:
+    """Return the maximum evidence frontier declared by this witness."""
+    values = [
+        int(witness[key])
+        for key in (
+            "confirmation_effective_seg_idx",
+            "boundary_decision_asof_seg_idx",
+            "evidence_confirmation_asof_seg_idx",
+        )
+        if witness.get(key) is not None
+    ]
+    if not values:
+        raise ValueError("completion witness has no source-bound frontier")
+    return max(values)
+
+
 def completion_option_key(
-    option: CompletionOption, *, earliest_confirmation: bool,
+    option: CompletionOption,
+    *,
+    earliest_confirmation: bool,
+    source_bound_frontier: bool = False,
 ) -> tuple[int, int]:
     priority, witness = option
     return (
         (
-            int(witness["confirmation_effective_seg_idx"])
+            (
+                completion_available_frontier(witness)
+                if source_bound_frontier
+                else int(witness["confirmation_effective_seg_idx"])
+            )
             if earliest_confirmation
             else int(priority)
         ),
@@ -141,14 +174,19 @@ def completion_option_key(
 
 
 def select_completion_witness(
-    options: Sequence[CompletionOption], *, earliest_confirmation: bool,
+    options: Sequence[CompletionOption],
+    *,
+    earliest_confirmation: bool,
+    source_bound_frontier: bool = False,
 ) -> Mapping[str, Any] | None:
     if not options:
         return None
     return min(
         options,
         key=lambda option: completion_option_key(
-            option, earliest_confirmation=earliest_confirmation,
+            option,
+            earliest_confirmation=earliest_confirmation,
+            source_bound_frontier=source_bound_frontier,
         ),
     )[1]
 
@@ -157,9 +195,14 @@ def completion_confirmation_upper_bound(
     options: Sequence[CompletionOption],
     *,
     before_priority: IntEnum | None = None,
+    source_bound_frontier: bool = False,
 ) -> int | None:
     values = [
-        int(witness["confirmation_effective_seg_idx"])
+        (
+            completion_available_frontier(witness)
+            if source_bound_frontier
+            else int(witness["confirmation_effective_seg_idx"])
+        )
         for priority, witness in options
         if before_priority is None or int(priority) < int(before_priority)
     ]
@@ -275,6 +318,7 @@ __all__ = [
     "V43_RULE_STAGES",
     "V43_RULE_IDS_BY_STAGE",
     "completion_confirmation_upper_bound",
+    "completion_available_frontier",
     "completion_option_key",
     "prefer_legal_path_entries",
     "resolve_endpoint_rule_profile",

@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from chan_bsp.events import BSP_RULES_REVISION
+from chan_bsp.live_generator.common import RULES_REVISION as BSP_RULES_REVISION
 
 from .closed_bars import parse_kline_open_time, period_delta, select_proven_closed_rows
 
@@ -162,13 +162,15 @@ def build_receipt(
         )
         if key in result
     }
-    from chan_bsp.online.nesting_positioning import live_nesting_revision
-    from mt5_sync_support.fractal_bsp import fractal_signal_revision
+    from mt5_sync_support.fractal_publication import ANALYSIS_PATH
+    from mt5_sync_support.live_bsp_publication import live_signal_revision
+    from mt5_sync_support.native_evidence import publication_evidence_revision
     return {
         "schema_version": SCHEMA_VERSION,
         "bsp_rules_revision": BSP_RULES_REVISION,
-        "live_internal_rules_revision": live_nesting_revision(),
-        "fractal_signal_revision": fractal_signal_revision(),
+        "bsp_analysis_path": ANALYSIS_PATH,
+        "signal_evidence_pending": result.get("auxiliary_status") == "warning",
+        "fractal_signal_revision": publication_evidence_revision(live_signal_revision()),
         "symbol": symbol,
         "base_level": base_level,
         "stub": stub,

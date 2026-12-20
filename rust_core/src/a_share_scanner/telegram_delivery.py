@@ -16,7 +16,9 @@ import re
 import uuid
 from enum import Enum
 from pathlib import Path
+from traceback import walk_tb
 from typing import Any, Callable, Iterable, Mapping, Sequence
+from urllib.error import HTTPError, URLError
 
 
 # Receipt signatures deliberately use a key derived from the live Telegram
@@ -257,6 +259,43 @@ class DeliveryProviderError(DeliveryUncertain):
     """The provider did not return a verifiable success acknowledgement."""
 
 
+def _delivery_error_context(exc: BaseException, *, stage: str) -> dict[str, Any]:
+    """Return non-secret failure metadata for one ambiguous provider call."""
+
+    cause = exc.__cause__
+    context: dict[str, Any] = {
+        "schema_version": "telegram_delivery_error_v1",
+        "stage": str(stage),
+        "exception_type": type(exc).__name__,
+        "cause_type": type(cause).__name__ if cause is not None else None,
+    }
+    if isinstance(cause, HTTPError):
+        status = cause.code
+        if isinstance(status, int) and not isinstance(status, bool):
+            context["http_status"] = int(status)
+    elif isinstance(cause, URLError):
+        reason = cause.reason
+        context["url_error_reason_type"] = type(reason).__name__
+        for attribute, field in (
+            ("errno", "url_error_reason_errno"),
+            ("winerror", "url_error_reason_winerror"),
+        ):
+            value = getattr(reason, attribute, None)
+            if isinstance(value, int) and not isinstance(value, bool):
+                context[field] = int(value)
+        frames = [
+            {
+                "file_basename": os.path.basename(frame.f_code.co_filename),
+                "function": frame.f_code.co_name,
+                "line": int(line),
+            }
+            for frame, line in walk_tb(getattr(reason, "__traceback__", None))
+        ]
+        if frames:
+            context["url_error_reason_traceback"] = frames[-12:]
+    return context
+
+
 def _provider_ack_identity(
     response: Any,
     *,
@@ -421,6 +460,42 @@ def _chunk_openers(stack: Sequence[str]) -> str:
     return "".join(str(token) for token in stack)
 
 
+def _complete_line_chunks(source: str, limit: int) -> list[str] | None:
+    """Pack independent report lines without splitting a stock or its target."""
+    lines = source.splitlines()
+    if not lines:
+        return None
+    for line in lines:
+        if not line.strip():
+            continue
+        if len(line) > limit:
+            return None
+        try:
+            plain = telegram_html_to_plaintext(line)
+        except DeliveryProviderError:
+            return None  # Cross-line markup keeps the existing general path.
+        if not plain or plain != plain.strip():
+            return None
+    chunks: list[str] = []
+    current: list[str] = []
+    for line in lines:
+        if not current and not line.strip():
+            continue
+        if current and len("\n".join([*current, line])) > limit:
+            while current and not current[-1].strip():
+                current.pop()
+            if current:
+                chunks.append("\n".join(current))
+            current = []
+        if current or line.strip():
+            current.append(line)
+    while current and not current[-1].strip():
+        current.pop()
+    if current:
+        chunks.append("\n".join(current))
+    return chunks or None
+
+
 def chunk_message(text: str, *, max_chars: int = 3900) -> list[str]:
     """Chunk Telegram HTML without splitting tags or entities.
 
@@ -434,6 +509,9 @@ def chunk_message(text: str, *, max_chars: int = 3900) -> list[str]:
     source = str(text)
     if not source:
         return [""]
+    complete_lines = _complete_line_chunks(source, limit)
+    if complete_lines is not None:
+        return complete_lines
 
     chunks: list[str] = []
     current = ""
@@ -510,6 +588,27 @@ def chunk_message(text: str, *, max_chars: int = 3900) -> list[str]:
     if current:
         chunks.append(current + _chunk_closers(stack))
     return chunks or [""]
+
+
+def _provider_ack_diagnostic(response: Any, expected_hash: str) -> dict[str, Any]:
+    """Keep recoverable provider identity without message text or credentials."""
+    result = response.get("result") if isinstance(response, Mapping) else None
+    if not isinstance(result, Mapping):
+        return {"reason": "ACK_RESULT_MALFORMED"}
+    diagnostic: dict[str, Any] = {"reason": "ACK_IDENTITY_REJECTED"}
+    message_id = result.get("message_id")
+    if isinstance(message_id, int) and not isinstance(message_id, bool) and message_id > 0:
+        diagnostic["message_id"] = message_id
+    chat = result.get("chat")
+    if isinstance(chat, Mapping) and isinstance(chat.get("id"), (str, int)):
+        diagnostic["chat_hash"] = hashlib.sha256(str(chat["id"]).encode()).hexdigest()
+    text = result.get("text")
+    if isinstance(text, str):
+        text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        diagnostic.update(text_sha256=text_hash, text_characters=len(text))
+        if text_hash != expected_hash:
+            diagnostic["reason"] = "RETURNED_TEXT_HASH_MISMATCH"
+    return diagnostic
 
 
 def _atomic(path: Path, payload: Mapping[str, Any]) -> None:
@@ -1084,11 +1183,16 @@ class TelegramDelivery:
             try:
                 response = send(chunk)
             except Exception as exc:
-                # Persist only a type/reason marker, never token/chat/message.
+                # Persist only a typed, non-secret failure context.  Exception
+                # text, URLs, response bodies and message content are omitted.
                 record = self.store.transition(
                     key,
                     DeliveryState.UNCERTAIN,
                     error_type=type(exc).__name__,
+                    error_context=_delivery_error_context(
+                        exc,
+                        stage="send_request",
+                    ),
                 )
                 results.append(record)
                 break
@@ -1117,6 +1221,11 @@ class TelegramDelivery:
                     key,
                     DeliveryState.UNCERTAIN,
                     error_type=type(exc).__name__,
+                    error_context=_delivery_error_context(
+                        exc,
+                        stage="provider_ack",
+                    ),
+                    provider_ack_diagnostic=_provider_ack_diagnostic(response, plaintext_hashes[index]),
                 )
                 results.append(record)
                 break

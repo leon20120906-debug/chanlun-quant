@@ -5,6 +5,7 @@ surrounding L1 structure is a formal BSP or a revocable engineering setup.
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Mapping, Sequence
 
 from ..macd import strict_segment_macd_divergence
@@ -40,24 +41,24 @@ def _confirmed_l0(row: Mapping[str, Any]) -> bool:
     )
 
 
-def _low(row: Mapping[str, Any]) -> float:
-    values = [float(row.get("p1") or 0.0), float(row.get("p2") or 0.0)]
-    if row.get("low") is not None:
-        values.append(float(row["low"]))
-    return min(values)
-
-
-def _high(row: Mapping[str, Any]) -> float:
-    values = [float(row.get("p1") or 0.0), float(row.get("p2") or 0.0)]
-    if row.get("high") is not None:
-        values.append(float(row["high"]))
-    return max(values)
+def _leg_extreme(row: Mapping[str, Any], *, high: bool) -> float | None:
+    bound = "high" if high else "low"
+    try:
+        values = [float(row["p1"]), float(row["p2"])]
+        if bound in row:
+            values.append(float(row[bound]))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if any(not math.isfinite(value) for value in values):
+        return None
+    return max(values) if high else min(values)
 
 
 def _metric_matches(metric: Mapping[str, Any], leg: Mapping[str, Any]) -> bool:
     try:
         return bool(
-            str(metric.get("macd_revision") or "")
+            isinstance(metric, Mapping)
+            and str(metric.get("macd_revision") or "")
             and int(metric.get("segment_idx")) == _idx(leg)
             and [
                 int(root)
@@ -66,8 +67,10 @@ def _metric_matches(metric: Mapping[str, Any], leg: Mapping[str, Any]) -> bool:
                 )
             ]
             == _roots(leg)
-            and str(metric.get("segment_t1") or "") == str(leg.get("t1") or "")
-            and str(metric.get("segment_t2") or "") == str(leg.get("t2") or "")
+            and leg.get("t1")
+            and str(metric.get("segment_t1") or "") == str(leg["t1"])
+            and leg.get("t2")
+            and str(metric.get("segment_t2") or "") == str(leg["t2"])
         )
     except (TypeError, ValueError):
         return False
@@ -80,12 +83,13 @@ def strict_tail_l0_divergence_evidence(
     l0_macd_metrics_by_idx: Mapping[int, Mapping[str, Any]],
     side: str,
     as_of_root_l0_idx: int,
+    completed_return: bool = False,
 ) -> dict[str, Any]:
-    """Locate a current down-up-down/up-down-up strict divergence in ``tail``.
+    """Locate a down-up-down/up-down-up strict divergence inside one L1 leg.
 
-    The terminal L0 leg must be visible at the current closed-bar cutoff and
-    must extend the price extreme of the preceding same-direction L0 leg.
-    No L0 data outside the projected L1 tail is admitted.
+    An active terminal L0 leg is evidence only for a prospective observation
+    at the current cutoff. A completed return requires a confirmed terminal
+    leg and may be historical within the closed prefix.
     """
     tail_roots = [
         int(root) for root in (tail.get("root_l0_segment_indices") or [])
@@ -109,27 +113,23 @@ def strict_tail_l0_divergence_evidence(
             "reason": "tail_l0_provenance_incomplete",
         }
     expected = "down" if side == "buy" else "up"
+    is_current_tail = max(tail_roots) == int(as_of_root_l0_idx)
     if len(atoms) < 3:
         return {
             "status": "PENDING",
             "reason": "fewer_than_two_comparable_l0_legs",
-            "is_current_snapshot_tail": (
-                max(tail_roots) == int(as_of_root_l0_idx)
-            ),
+            "is_current_snapshot_tail": is_current_tail,
         }
     previous, middle, terminal = atoms[-3], atoms[-2], atoms[-1]
     terminal_is_current_active = bool(
-        terminal.get("is_sure") is False
-        and _roots(terminal)
-        and max(_roots(terminal)) == int(as_of_root_l0_idx)
-        and max(tail_roots) == int(as_of_root_l0_idx)
+        not completed_return and terminal.get("is_sure") is False and is_current_tail
     )
     if (
         not _confirmed_l0(previous)
         or not _confirmed_l0(middle)
         or not (_confirmed_l0(terminal) or terminal_is_current_active)
         or _direction(previous) != expected
-        or _direction(middle) == expected
+        or _direction(middle) != ("up" if expected == "down" else "down")
         or _direction(terminal) != expected
     ):
         return {
@@ -140,19 +140,18 @@ def strict_tail_l0_divergence_evidence(
                 if terminal_is_current_active
                 else "NOT_CURRENT_OR_UNCONFIRMED"
             ),
-            "is_current_snapshot_tail": (
-                max(tail_roots) == int(as_of_root_l0_idx)
-            ),
+            "is_current_snapshot_tail": is_current_tail,
         }
 
-    normalized_metrics: dict[int, Mapping[str, Any]] = {}
-    for key, metric in l0_macd_metrics_by_idx.items():
-        try:
-            normalized_metrics[int(key)] = metric
-        except (TypeError, ValueError):
-            continue
-    previous_metric = normalized_metrics.get(_idx(previous), {})
-    terminal_metric = normalized_metrics.get(_idx(terminal), {})
+    previous_idx, terminal_idx = _idx(previous), _idx(terminal)
+    previous_metric = (
+        l0_macd_metrics_by_idx.get(previous_idx)
+        or l0_macd_metrics_by_idx.get(str(previous_idx), {})
+    )
+    terminal_metric = (
+        l0_macd_metrics_by_idx.get(terminal_idx)
+        or l0_macd_metrics_by_idx.get(str(terminal_idx), {})
+    )
     metrics_bound = bool(
         _metric_matches(previous_metric, previous)
         and _metric_matches(terminal_metric, terminal)
@@ -166,20 +165,16 @@ def strict_tail_l0_divergence_evidence(
         if metrics_bound
         else {"available": False, "strict_macd_divergence": False}
     )
-    price_extreme_extended = (
-        _low(terminal) < _low(previous)
-        if side == "buy"
-        else _high(terminal) > _high(previous)
-    )
-    is_current_tail = bool(
-        _roots(terminal)
-        and max(_roots(terminal)) == int(as_of_root_l0_idx)
-        and max(tail_roots) == int(as_of_root_l0_idx)
+    previous_extreme = _leg_extreme(previous, high=side == "sell")
+    terminal_extreme = _leg_extreme(terminal, high=side == "sell")
+    price_extreme_extended = bool(
+        previous_extreme is not None and terminal_extreme is not None
+        and (terminal_extreme < previous_extreme if side == "buy" else terminal_extreme > previous_extreme)
     )
     if (
         not divergence.get("strict_macd_divergence")
         or not price_extreme_extended
-        or not is_current_tail
+        or (not completed_return and not is_current_tail)
     ):
         return {
             "status": "PENDING",
@@ -198,7 +193,10 @@ def strict_tail_l0_divergence_evidence(
         }
     return {
         "status": "CONFIRMED",
-        "confirmation_scope": "prospective_return_tail_internal_l0_divergence",
+        "confirmation_scope": (
+            "completed_return_internal_l0_divergence"
+            if completed_return else "prospective_return_tail_internal_l0_divergence"
+        ),
         "previous_leg_segment_idx": _idx(previous),
         "terminal_leg_segment_idx": _idx(terminal),
         "previous_leg_root_l0_indices": _roots(previous),
@@ -214,7 +212,7 @@ def strict_tail_l0_divergence_evidence(
         "revocable": terminal_is_current_active,
         "structure_terminal_time": str(terminal.get("t2") or ""),
         "evidence_complete_at_root_l0_idx": max(_roots(terminal)),
-        "is_current_snapshot_tail": True,
+        "is_current_snapshot_tail": is_current_tail,
     }
 
 

@@ -560,10 +560,11 @@ def _load_pytdx_exhq():
 def _load_pytdx_hq():
     try:
         from pytdx.config.hosts import hq_hosts  # type: ignore
-        from pytdx.hq import TdxHq_API  # type: ignore
         from pytdx.params import TDXParams  # type: ignore
 
-        return TdxHq_API, TDXParams, list(hq_hosts)
+        from .tdx_hq_compat import TdxHqMacCompatAPI
+
+        return TdxHqMacCompatAPI, TDXParams, list(hq_hosts)
     except Exception as exc:  # pragma: no cover
         raise RuntimeError(f"pytdx.hq import failed: {exc}") from exc
 
@@ -702,7 +703,28 @@ def _is_explicit_tdx_transport_exception(exc: BaseException) -> bool:
     containing words such as ``connect`` or ``timeout`` may be a protocol or
     schema failure and must remain non-retryable.
     """
-    return isinstance(exc, (TimeoutError, ConnectionError, OSError)) or _is_pytdx_transport_exception(exc)
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (TimeoutError, ConnectionError, OSError)) or _is_pytdx_transport_exception(current):
+            return True
+        cls = type(current)
+        if str(cls.__module__ or "") == "pytdx.parser.base" and cls.__name__ in {
+            "SendRequestPkgFails",
+            "ResponseHeaderRecvFails",
+            "ResponseRecvFails",
+        }:
+            return True
+        if (
+            str(cls.__module__ or "") == "pytdx.errors"
+            and cls.__name__ == "TdxFunctionCallError"
+        ):
+            nested = getattr(current, "original_exception", None)
+            current = nested if isinstance(nested, BaseException) else None
+        else:
+            current = None
+    return False
 
 
 def _tdx_transport_error(message: str, cause: BaseException | None = None) -> TdxTransportError:
@@ -835,7 +857,7 @@ def _connect_tdx_hq(
             host = str(item[1])
             port = int(item[2])
             endpoint = (host, port)
-            api = TdxHq_API(raise_exception=False, auto_retry=False)
+            api = TdxHq_API(raise_exception=True, auto_retry=False)
             try:
                 connected = api.connect(host, port, time_out=1.2)
                 if connected:
@@ -964,11 +986,18 @@ def _emit_tdx_evidence(sink: Callable[[Mapping[str, Any]], None] | None, event: 
         sink(dict(event))
 
 
+def _tdx_rejected_response_root() -> Path:
+    override = str(os.environ.get("A_SHARE_DIAGNOSTICS_ROOT") or "").strip()
+    if override:
+        return Path(override).expanduser().resolve() / "tdx_rejected"
+    return _TDX_REJECTED_RESPONSE_ROOT
+
+
 def _persist_tdx_rejected_response(*, symbol: str, payload: Mapping[str, Any]) -> Path:
     """Save complete decoded pytdx pages before any endpoint replacement."""
     clock = datetime.now()
     market_id, code = _normalize_symbol_tdx_cn(symbol)
-    directory = _TDX_REJECTED_RESPONSE_ROOT / clock.strftime("%Y-%m-%d") / f"{'sh' if market_id == 1 else 'sz'}_{code}"
+    directory = _tdx_rejected_response_root() / clock.strftime("%Y-%m-%d") / f"{'sh' if market_id == 1 else 'sz'}_{code}"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{clock.strftime('%H%M%S_%f')}_{uuid.uuid4().hex}.json"
     temporary = path.with_suffix(".tmp")

@@ -12,6 +12,7 @@ from ..market_structure_snapshot import (
     SCHEMA_VERSION as MARKET_STRUCTURE_SNAPSHOT_SCHEMA_VERSION,
     build_blocked_structure_snapshot,
 )
+from ..trade_opportunities import opportunity_metadata, opportunity_source, paired_opportunity_id, same_trade_return
 from .anchor_ledger import append_realtime_first_class_anchor
 from .clock import validate_observation_clock
 from .identity import stable_hypothesis_id, stable_signal_id
@@ -33,6 +34,17 @@ TERMINAL_STATES = {
 }
 
 
+def current_observation_signals(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Read this observation's batch, with the legacy one-signal fallback."""
+    decision = snapshot.get("current_decision") or {}
+    if decision.get("emitted") is not True:
+        return []
+    rows = snapshot.get("current_signals")
+    if rows is None:
+        rows = [decision.get("signal")]
+    return [dict(row) for row in rows if isinstance(row, Mapping)]
+
+
 def _without_online_internal_fields(event: Mapping[str, Any]) -> dict[str, Any]:
     return {
         key: deepcopy(value)
@@ -51,9 +63,10 @@ def _int_or_none(value: Any) -> int | None:
 def _is_legacy_project_rules_revision(value: Any) -> bool:
     text = str(value or "")
     return bool(
-        text.startswith(
-            "chan-l1-bsp-history-all-families-current-nesting-l0-movement-v"
-        )
+        text.startswith((
+            "chan-l1-bsp-history-all-families-current-nesting-l0-movement-v",
+            "chan-l1-bsp-complete-ac-ddgg-second-anchor-v",
+        ))
         and text != BSP_RULES_REVISION
     )
 
@@ -144,15 +157,20 @@ class OnlineBspOrchestrator:
                 raise ValueError("online state scope mismatch")
             payload.setdefault("blocked_observations", [])
             payload.setdefault("pending_blocked_gap_recovery", False)
-            # Do not let a v9 state file suppress the upgrade merely because
-            # an older writer already materialised ``pending_rules_upgrade``
-            # as false.  v10 state isolation is mandatory on every restart.
+            # A persisted false flag cannot bypass a mandatory rule upgrade.
             payload["pending_rules_upgrade"] = bool(
                 payload.get("pending_rules_upgrade")
             ) or _persisted_state_needs_rules_upgrade(payload)
             payload.setdefault("market_structure_snapshot", {})
             payload.setdefault("last_reconciliation_clock", {})
             payload.setdefault("realtime_l0_trend_turn_anchor_ledger", [])
+            if "retired_event_ids" not in payload:
+                payload["retired_event_ids"] = sorted({
+                    str(row["event_id"]) for row in payload.get("signal_journal") or []
+                    if row.get("to_state") == "CANCELLED"
+                    and str(row.get("event_id") or "").startswith("bsp_")
+                    and row.get("reason") != "rules_revision_changed"
+                })
             # ``snapshot()`` intentionally exports only ``open_setups`` and
             # removes the internal mapping.  Rehydrate that public list when
             # loading a state written by the previous cycle; otherwise the
@@ -177,6 +195,7 @@ class OnlineBspOrchestrator:
             "signal_journal": [],
             "outbox": [],
             "emitted_signal_ids": [],
+            "retired_event_ids": [],
             "historical_annotations": [],
             "realtime_first_class_anchor_ledger": [],
             "realtime_l0_trend_turn_anchor_ledger": [],
@@ -184,6 +203,7 @@ class OnlineBspOrchestrator:
             "pending_blocked_gap_recovery": False,
             "pending_rules_upgrade": False,
             "current_decision": {"emitted": False, "signal": None},
+            "current_signals": [],
             "market_structure_snapshot": {},
         }
 
@@ -321,6 +341,7 @@ class OnlineBspOrchestrator:
         )
         self._state["pending_blocked_gap_recovery"] = True
         self._state["current_decision"] = {"emitted": False, "signal": None}
+        self._state["current_signals"] = []
         self._state["market_structure_snapshot"] = (
             build_blocked_structure_snapshot(
                 symbol=self.symbol,
@@ -380,6 +401,7 @@ class OnlineBspOrchestrator:
         )
         self._state["pending_blocked_gap_recovery"] = True
         self._state["current_decision"] = {"emitted": False, "signal": None}
+        self._state["current_signals"] = []
         self._state["market_structure_snapshot"] = (
             build_blocked_structure_snapshot(
                 symbol=self.symbol,
@@ -430,6 +452,11 @@ class OnlineBspOrchestrator:
         for event in events:
             if str(event.get("target_level") or "").upper() != "L1":
                 raise ValueError("online production observer accepts target_level=L1 only")
+            if (
+                str(event.get("symbol") or "").upper() != self.symbol
+                or str(event.get("base_level") or "").upper() != self.base_level
+            ):
+                raise ValueError("online BSP event scope mismatch")
             if str(event.get("_online_source_lane") or "") == "formal_events":
                 if str(event.get("schema_version") or "") != "chan_bsp_event_v1":
                     raise ValueError("formal online lane accepts chan_bsp_event_v1 only")
@@ -879,6 +906,125 @@ class OnlineBspOrchestrator:
             "semantic_mapping": deepcopy(dict(event.get("semantic_mapping") or {})),
         }
 
+    def _add_opportunity_source(
+        self,
+        signal: dict[str, Any],
+        *,
+        event: Mapping[str, Any],
+        clock: Mapping[str, Any],
+        first_seen_time: str,
+    ) -> bool:
+        identity = paired_opportunity_id(event)
+        if not identity:
+            return False
+        sources = list(signal.get("source_events") or [])
+        known = signal.get("trade_opportunity_id") or next(
+            (key for row in sources if (key := paired_opportunity_id(row["event"]))), "",
+        )
+        if known and known != identity:
+            return False
+        previous_source = next((row for row in sources if row["event_id"] == event.get("event_id")), None)
+        if previous_source is not None:
+            if known:
+                return True
+            if not same_trade_return(previous_source["event"], event):
+                return False
+            sources.remove(previous_source)
+            first_seen_time = str(previous_source["first_seen_time"] or first_seen_time)
+        elif not known and (
+            sources
+            or signal.get("event_id") != event.get("event_id")
+            or signal.get("bsp_code") != event.get("bsp_code")
+            or signal.get("evidence_complete_time") != event["locator_confirmation"]["confirmed_at"]
+        ):
+            return False
+        sources.append(opportunity_source(
+            _without_online_internal_fields(event), first_seen_time=first_seen_time,
+        ))
+        signal.update(opportunity_metadata(str(signal.get("opportunity_id") or signal["signal_id"]), sources))
+        signal["trade_opportunity_id"] = identity
+        signal["evidence_updated_at"] = str(clock["as_of_bar_close_time"])
+        signal.setdefault("evidence_updates", []).append({
+            "event_id": event["event_id"],
+            "bsp_code": event["bsp_code"],
+            "observed_at": str(clock["as_of_bar_close_time"]),
+        })
+        return True
+
+    def _publish_ready_opportunities(
+        self,
+        *,
+        ready: Mapping[str, list[tuple[dict[str, Any], dict[str, Any]]]],
+        clock: Mapping[str, Any],
+        emitted_by_id: Mapping[str, dict[str, Any]],
+        emitted_by_event: Mapping[str, dict[str, Any]],
+    ) -> None:
+        emitted_ids = set(self._state["emitted_signal_ids"])
+        current_signals = []
+        for identity, records in sorted(ready.items()):
+            ranked = sorted(records, key=lambda pair: (pair[1]["bsp_code"], pair[1]["event_id"]))
+            existing = emitted_by_id.get(identity)
+            pending = []
+            for setup, event in ranked:
+                duplicate = existing or emitted_by_event.get(str(event["event_id"]))
+                if duplicate is None:
+                    pending.append((setup, event))
+                    continue
+                if existing is not None:
+                    self._add_opportunity_source(
+                        duplicate, event=event, clock=clock,
+                        first_seen_time=str(setup["first_seen_time"]),
+                    )
+                setup["opportunity_id"] = duplicate.get("opportunity_id") or identity
+                append_transition(self._state, setup=setup, to_state="SUPERSEDED", clock=dict(clock),
+                                  reason="trade_opportunity_already_emitted" if existing is not None else "event_already_emitted")
+            if not pending:
+                continue
+            setup, event = pending[0]
+            paired = paired_opportunity_id(event)
+            signal = self._signal_payload(setup=setup, event=event, clock=clock)
+            if paired:
+                signal["signal_id"] = identity
+                signal["trade_opportunity_id"] = identity
+            if signal["signal_id"] in emitted_ids:
+                continue
+            sources = [
+                opportunity_source(
+                    _without_online_internal_fields(source_event),
+                    first_seen_time=str(source_setup["first_seen_time"]),
+                )
+                for source_setup, source_event in pending
+            ]
+            signal.update(opportunity_metadata(identity, sources))
+            earliest = min((row for row, _ in pending), key=lambda row: int(row["first_seen_generation"]))
+            signal["first_seen_time"] = str(earliest["first_seen_time"])
+            signal["first_seen_generation"] = int(earliest["first_seen_generation"])
+            setup["opportunity_id"] = identity
+            setup["evidence_complete_time"] = str(signal["evidence_complete_time"])
+            setup["signal_time"] = str(signal["signal_time"])
+            append_transition(self._state, setup=setup, to_state="TRIGGERED", clock=dict(clock),
+                              reason="ready_at_current_closed_bar")
+            append_transition(self._state, setup=setup, to_state="EMITTED", clock=dict(clock),
+                              reason="local_audit_outbox_append_once")
+            for other, _ in pending[1:]:
+                other["opportunity_id"] = identity
+                append_transition(self._state, setup=other, to_state="SUPERSEDED", clock=dict(clock),
+                                  reason="same_trade_opportunity")
+            self._state["emitted_signal_ids"].append(signal["signal_id"])
+            self._state["outbox"].append(signal)
+            emitted_ids.add(signal["signal_id"])
+            current_signals.append(signal)
+            self._state["realtime_first_class_anchor_ledger"] = append_realtime_first_class_anchor(
+                self._state["realtime_first_class_anchor_ledger"], event=event, signal=signal,
+            )
+        current_signals.sort(
+            key=lambda signal: (str(signal["evidence_complete_time"]), str(signal["signal_id"])),
+            reverse=True,
+        )
+        self._state["current_signals"] = deepcopy(current_signals)
+        if current_signals:
+            self._state["current_decision"] = {"emitted": True, "signal": deepcopy(current_signals[0])}
+
     def _supersede_causal_setups_replaced_by_same_level(
         self,
         *,
@@ -925,25 +1071,19 @@ class OnlineBspOrchestrator:
     ) -> list[dict[str, Any]]:
         """Prefer a formal event when a tail WATCH resolves in the same prefix."""
         by_hypothesis: dict[str, dict[str, Any]] = {}
-        order: list[str] = []
-        for event in events:
+        for event in sorted(
+            events,
+            key=lambda row: (
+                row.get("is_prospective") is True or row.get("schema_version") != "chan_bsp_event_v1",
+                str(row.get("event_id") or ""), str(row.get("event_revision") or ""),
+            ),
+        ):
             hypothesis_id = stable_hypothesis_id(
                 event,
                 rules_revision=rules_revision,
             )
-            if hypothesis_id not in by_hypothesis:
-                order.append(hypothesis_id)
-                by_hypothesis[hypothesis_id] = event
-                continue
-            current = by_hypothesis[hypothesis_id]
-            current_is_prospective = current.get("is_prospective") is True
-            incoming_is_formal = (
-                event.get("is_prospective") is not True
-                and str(event.get("schema_version") or "") == "chan_bsp_event_v1"
-            )
-            if current_is_prospective and incoming_is_formal:
-                by_hypothesis[hypothesis_id] = event
-        return [by_hypothesis[hypothesis_id] for hypothesis_id in order]
+            by_hypothesis.setdefault(hypothesis_id, event)
+        return [by_hypothesis[hypothesis_id] for hypothesis_id in sorted(by_hypothesis)]
 
     def observe(
         self,
@@ -953,6 +1093,10 @@ class OnlineBspOrchestrator:
         warmup: bool = False,
     ) -> dict[str, Any]:
         events = self._validate_bundle(event_bundle, include_prospective=True)
+        updates = self._validate_bundle(
+            {**event_bundle, "events": event_bundle.get("opportunity_evidence_updates") or []},
+            include_prospective=False,
+        )
         previous_clock = dict(self._state.get("last_clock") or {})
         # A rule upgrade may rebuild the last closed prefix without a new bar.
         # Accept that exact clock only for explicit warmup; the upgrade path
@@ -968,7 +1112,7 @@ class OnlineBspOrchestrator:
         normalized_clock = validate_observation_clock(
             clock,
             previous_clock=None if same_bar_rule_upgrade else (previous_clock or None),
-            events=events,
+            events=[*events, *updates],
         )
         previous_rules_revision = str(previous_clock.get("rules_revision") or "")
         blocked_gap_recovery = bool(
@@ -982,7 +1126,7 @@ class OnlineBspOrchestrator:
         self._validate_causal_binding(
             event_bundle=event_bundle,
             clock=normalized_clock,
-            events=events,
+            events=[*events, *updates],
         )
         market_structure_snapshot = (
             self._validated_market_structure_snapshot(
@@ -999,9 +1143,26 @@ class OnlineBspOrchestrator:
             rules_revision=str(normalized_clock["rules_revision"]),
         )
         self._state["current_decision"] = {"emitted": False, "signal": None}
+        self._state["current_signals"] = []
+        emitted_by_id = {
+            str(key): signal for signal in self._state["outbox"]
+            if (key := signal.get("trade_opportunity_id") or signal.get("opportunity_id"))
+        }
+        emitted_by_event = {
+            str(source["event_id"]): signal for signal in self._state["outbox"]
+            for source in signal.get("source_events") or [signal] if source.get("event_id")
+        }
         if rules_revision_changed:
             self._cancel_open_setups_for_rule_upgrade(clock=normalized_clock)
-        if warmup or rules_revision_changed or blocked_gap_recovery:
+        isolated = warmup or rules_revision_changed or blocked_gap_recovery
+        for event in events if isolated else [*events, *updates]:
+            prior = emitted_by_event.get(str(event.get("event_id") or ""))
+            if prior is not None and self._add_opportunity_source(
+                prior, event=event, clock=normalized_clock,
+                first_seen_time=str(prior.get("first_seen_time") or ""),
+            ):
+                emitted_by_id[str(prior["trade_opportunity_id"])] = prior
+        if isolated:
             for event in events:
                 locator = dict(event.get("locator_confirmation") or {})
                 analysis_state = str(event.get("analysis_state") or event.get("state") or "")
@@ -1076,6 +1237,22 @@ class OnlineBspOrchestrator:
             str(row.get("hypothesis_id") or "")
             for row in self._state["historical_annotations"]
         }
+        retired_events = set(self._state["retired_event_ids"])
+        backfilled_opportunities = {
+            identity
+            for row in self._state["historical_annotations"]
+            if (identity := paired_opportunity_id(row.get("event") or {}))
+        }
+        for event in updates:
+            signal = emitted_by_id.get(paired_opportunity_id(event))
+            if signal is not None:
+                hypothesis_id = stable_hypothesis_id(event, rules_revision=str(normalized_clock["rules_revision"]))
+                earlier = self._state["setups"].get(hypothesis_id) or {}
+                self._add_opportunity_source(
+                    signal, event=event, clock=normalized_clock,
+                    first_seen_time=str(earlier.get("first_seen_time") or normalized_clock["as_of_bar_close_time"]),
+                )
+        ready: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
         seen: set[str] = set()
         setups = self._state["setups"]
         self._supersede_causal_setups_replaced_by_same_level(
@@ -1115,7 +1292,7 @@ class OnlineBspOrchestrator:
                 )
                 seen.add(hypothesis_id)
                 continue
-            if hypothesis_id in backfilled_ids:
+            if hypothesis_id in backfilled_ids or event.get("event_id") in retired_events:
                 continue
             seen.add(hypothesis_id)
             setup = setups.get(hypothesis_id)
@@ -1169,40 +1346,18 @@ class OnlineBspOrchestrator:
                 )
             if target_state != "READY_NOW":
                 continue
-            signal = self._signal_payload(
-                setup=setup,
-                event=event,
-                clock=normalized_clock,
-            )
-            signal_id = str(signal["signal_id"])
-            if signal_id in self._state["emitted_signal_ids"]:
+            identity = paired_opportunity_id(event) or str(event["event_id"])
+            if identity in backfilled_opportunities and identity not in emitted_by_id:
+                setup["opportunity_id"] = identity
+                append_transition(self._state, setup=setup, to_state="SUPERSEDED",
+                                  clock=normalized_clock, reason="historical_trade_opportunity_never_publish")
                 continue
-            setup["evidence_complete_time"] = str(signal["evidence_complete_time"])
-            setup["signal_time"] = str(signal["signal_time"])
-            append_transition(
-                self._state,
-                setup=setup,
-                to_state="TRIGGERED",
-                clock=normalized_clock,
-                reason="ready_at_current_closed_bar",
-            )
-            append_transition(
-                self._state,
-                setup=setup,
-                to_state="EMITTED",
-                clock=normalized_clock,
-                reason="local_audit_outbox_append_once",
-            )
-            self._state["emitted_signal_ids"].append(signal_id)
-            self._state["outbox"].append(signal)
-            self._state["current_decision"] = {"emitted": True, "signal": deepcopy(signal)}
-            self._state["realtime_first_class_anchor_ledger"] = (
-                append_realtime_first_class_anchor(
-                    self._state["realtime_first_class_anchor_ledger"],
-                    event=event,
-                    signal=signal,
-                )
-            )
+            ready.setdefault(identity, []).append((setup, event))
+
+        self._publish_ready_opportunities(
+            ready=ready, clock=normalized_clock,
+            emitted_by_id=emitted_by_id, emitted_by_event=emitted_by_event,
+        )
 
         for hypothesis_id, setup in list(setups.items()):
             if (
@@ -1264,6 +1419,7 @@ class OnlineBspOrchestrator:
                     reason="rule_upgrade_final_reconciliation_never_publish",
                 )
             self._state["current_decision"] = {"emitted": False, "signal": None}
+            self._state["current_signals"] = []
             self._state["pending_rules_upgrade"] = False
             self._state["last_reconciliation_clock"] = normalized_clock
             self._persist()
@@ -1283,6 +1439,7 @@ class OnlineBspOrchestrator:
                     reason="final_snapshot_event_never_seen_in_prefix_journal",
                 )
         self._state["current_decision"] = {"emitted": False, "signal": None}
+        self._state["current_signals"] = []
         self._state["last_reconciliation_clock"] = normalized_clock
         self._persist()
         return self.snapshot()
@@ -1298,4 +1455,4 @@ class OnlineBspOrchestrator:
         return payload
 
 
-__all__ = ["OnlineBspOrchestrator"]
+__all__ = ["OnlineBspOrchestrator", "current_observation_signals"]

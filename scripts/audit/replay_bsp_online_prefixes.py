@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+if __name__ == "__main__":
+    raise SystemExit("历史买卖点和旧版分析入口已停用。当前分析请使用 V70。")
+
 import sys
 from pathlib import Path as _PathForBootstrap
 
@@ -508,6 +511,7 @@ def _semantic_replay_fingerprint(
                 "rules_revision",
                 "events",
                 "historical_morphology_events",
+                "opportunity_evidence_updates",
                 "prospective_tail_setups",
                 "prewatch_tail_setups",
                 "prospective_tail_diagnostics",
@@ -526,7 +530,6 @@ def _full_bundle_activity_snapshot(bundle: Mapping[str, Any]) -> dict[str, Any]:
     """Retain only FULL-builder activity needed to guard later LIGHT reuse."""
 
     sequence_keys = (
-        "events",
         "prospective_tail_setups",
         "prewatch_tail_setups",
         "macd_early_warning_observations",
@@ -547,6 +550,10 @@ def _full_bundle_activity_snapshot(bundle: Mapping[str, Any]) -> dict[str, Any]:
             key: deepcopy(bundle.get(key) or {})
             for key in diagnostic_keys
         },
+        "events": deepcopy([
+            *list(bundle.get("events") or []),
+            *list(bundle.get("opportunity_evidence_updates") or []),
+        ]),
     }
 
 
@@ -736,6 +743,7 @@ def _build_light_bsp_event_bundle(
             "blocked_current_without_realtime_anchor_count": 0,
         },
         "events": [],
+        "opportunity_evidence_updates": [],
         "historical_morphology_events": cached_historical_morphology_events,
         "prospective_tail_setup_count": 0,
         "prospective_tail_setups": [],
@@ -931,6 +939,10 @@ def build_replay_report(
         {
             "signal_id": signal.get("signal_id"),
             "bsp_code": signal.get("bsp_code"),
+            **{
+                key: signal[key] for key in ("opportunity_id", "bsp_codes", "merged_bsp_code")
+                if signal.get(key)
+            },
             "anchor_to_first_seen_minutes": _latency_minutes(
                 str(signal.get("anchor_time") or ""),
                 str(signal.get("first_seen_time") or ""),
@@ -1232,6 +1244,7 @@ def audit_causal_snapshot(
     cutoff_time = _parse_market_time(as_of_bar_close_time)
     all_events = [
         *list(event_bundle.get("events") or []),
+        *list(event_bundle.get("opportunity_evidence_updates") or []),
         *list(event_bundle.get("prospective_tail_setups") or []),
         *list(event_bundle.get("prospective_setups") or []),
         *list(
@@ -1533,6 +1546,14 @@ def _record_identity_values(record: Mapping[str, Any]) -> tuple[set[str], set[st
     return event_ids, hypothesis_ids
 
 
+def _review_opportunity_fields(record: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        key: record[key]
+        for key in ("opportunity_id", "bsp_codes", "merged_bsp_code", "source_events", "second_third_merge")
+        if record.get(key)
+    }
+
+
 def _review_disposition(
     record: Mapping[str, Any],
     *,
@@ -1556,6 +1577,7 @@ def _review_disposition(
         "online_decision_cutoff_time": str(
             record.get("decision_cutoff_time") or ""
         ),
+        **{f"online_{key}": value for key, value in _review_opportunity_fields(record).items()},
     }
 
 
@@ -1565,6 +1587,13 @@ def _index_review_dispositions(
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     by_event: dict[str, dict[str, Any]] = {}
     by_hypothesis: dict[str, dict[str, Any]] = {}
+
+    def assign(record: Mapping[str, Any], disposition: dict[str, Any]) -> None:
+        event_ids, hypothesis_ids = _record_identity_values(record)
+        for event_id in event_ids:
+            by_event[event_id] = disposition
+        for hypothesis_id in hypothesis_ids:
+            by_hypothesis[hypothesis_id] = disposition
 
     def bind(
         record: Mapping[str, Any],
@@ -1577,11 +1606,14 @@ def _index_review_dispositions(
             disposition=disposition,
             causal_realtime=causal_realtime,
         )
-        event_ids, hypothesis_ids = _record_identity_values(record)
-        for event_id in event_ids:
-            by_event[event_id] = evidence
-        for hypothesis_id in hypothesis_ids:
-            by_hypothesis[hypothesis_id] = evidence
+        assign(record, evidence)
+        for source in record.get("source_events") or []:
+            if isinstance(source, Mapping):
+                assign(source, {
+                    **evidence,
+                    "online_first_seen_time": str(source.get("first_seen_time") or evidence["online_first_seen_time"]),
+                    "online_evidence_complete_time": str(source.get("confirmed_at") or evidence["online_evidence_complete_time"]),
+                })
 
     for setup in state.get("open_setups") or []:
         if isinstance(setup, Mapping):
@@ -1595,11 +1627,13 @@ def _index_review_dispositions(
                 ),
             )
     realtime_records = list(state.get("outbox") or [])
-    decision_signal = dict(
-        dict(state.get("current_decision") or {}).get("signal") or {}
-    )
-    if decision_signal:
-        realtime_records.append(decision_signal)
+    realtime_records.extend(state.get("current_signals") or [])
+    if "current_signals" not in state:
+        decision_signal = dict(
+            dict(state.get("current_decision") or {}).get("signal") or {}
+        )
+        if decision_signal:
+            realtime_records.append(decision_signal)
     for signal in realtime_records:
         if isinstance(signal, Mapping):
             bind(signal, disposition="EMITTED_REALTIME", causal_realtime=True)
@@ -1617,14 +1651,14 @@ def _annotate_review_event(
     annotated = dict(event)
     event_ids, hypothesis_ids = _record_identity_values(event)
     evidence = next(
-        (dict(by_event[event_id]) for event_id in event_ids if event_id in by_event),
+        (dict(by_event[event_id]) for event_id in sorted(event_ids) if event_id in by_event),
         None,
     )
     if evidence is None:
         evidence = next(
             (
                 dict(by_hypothesis[hypothesis_id])
-                for hypothesis_id in hypothesis_ids
+                for hypothesis_id in sorted(hypothesis_ids)
                 if hypothesis_id in by_hypothesis
             ),
             None,
@@ -1809,6 +1843,10 @@ def build_review_snapshot(
     )
     by_event, by_hypothesis = _index_review_dispositions(state=state)
     observation_time = str(clock.get("as_of_bar_close_time") or "")
+    opportunity_updates = [
+        row for row in (bsp.get("opportunity_evidence_updates") or [])
+        if isinstance(row, Mapping) and str(row.get("event_id") or "") in by_event
+    ]
     formal_events = [
         _annotate_review_event(
             row,
@@ -1817,7 +1855,7 @@ def build_review_snapshot(
             default_disposition="FINAL_SNAPSHOT_ONLY",
             default_observation_time=observation_time,
         )
-        for row in (bsp.get("events") or [])
+        for row in [*list(bsp.get("events") or []), *opportunity_updates]
         if isinstance(row, Mapping)
     ]
     formal_candidates = [
@@ -1964,6 +2002,8 @@ def build_review_snapshot(
             if isinstance(row, Mapping)
         ],
         "current_decision": dict(state.get("current_decision") or {}),
+        "current_signals": list(state.get("current_signals") or []),
+        "opportunity_evidence_updates": opportunity_updates,
         "market_structure_snapshot": dict(
             state.get("market_structure_snapshot") or {}
         ),
@@ -2432,7 +2472,7 @@ def _discovery_delay_label(row: Mapping[str, Any]) -> str:
 
 
 def _review_event_label(event: Mapping[str, Any]) -> str:
-    code = str(event.get("bsp_code") or "WATCH")
+    code = str(event.get("online_merged_bsp_code") or event.get("bsp_code") or "WATCH")
     disposition = str(event.get("online_disposition") or "")
     disposition_labels = {
         "EMITTED_REALTIME": "当时实时记录",
@@ -2475,6 +2515,10 @@ def _snapshot_event_review_row(
         "event_id": str(nested.get("event_id") or ""),
         "hypothesis_id": str(nested.get("hypothesis_id") or ""),
         "bsp_code": str(nested.get("bsp_code") or ""),
+        **_review_opportunity_fields({
+            key.removeprefix("online_"): value for key, value in nested.items()
+            if key.startswith("online_")
+        }),
         "display_code": str(nested.get("display_code") or ""),
         "state": disposition,
         "current_structure_state": str(
@@ -2717,10 +2761,14 @@ def render_online_review_html(
     for index, row in enumerate(rows):
         movement_proxy_summary = _movement_proxy_summary(row)
         discovery_delay = _discovery_delay_label(row)
+        bsp_code = str(row.get("bsp_code") or "")
+        merged_code = row.get("merged_bsp_code")
+        if merged_code:
+            bsp_code = f"{merged_code}（结构 {bsp_code}）"
         table_rows.append(
             "<tr>"
             f"<td>{index + 1}</td>"
-            f"<td>{html.escape(str(row.get('bsp_code') or ''))}</td>"
+            f"<td>{html.escape(bsp_code)}</td>"
             f"<td>{html.escape(str(row.get('state') or ('EMITTED' if row.get('signal_id') else '')))}</td>"
             f"<td>{html.escape(str(row.get('current_structure_state') or ''))}</td>"
             f"<td>{html.escape(str(row.get('readiness_basis') or row.get('reason') or ''))}</td>"
@@ -2868,6 +2916,7 @@ def render_online_review_html(
                 f"x2='{sx(max(row_roots)):.2f}' y2='{sy(float(row.get('p2') or 0)):.2f}' "
                 f"stroke='{color}' stroke-width='4.2' opacity='.92'/>"
             )
+        plotted_opportunities: set[str] = set()
         for event in events:
             critical = dict(event.get("critical_leg") or {})
             prospective_tail = dict(event.get("prospective_tail") or {})
@@ -2884,6 +2933,11 @@ def render_online_review_html(
             ]
             if not event_roots or event.get("event_price") is None:
                 continue
+            opportunity_id = str(event.get("online_opportunity_id") or "")
+            if opportunity_id and event.get("online_merged_bsp_code"):
+                if opportunity_id in plotted_opportunities:
+                    continue
+                plotted_opportunities.add(opportunity_id)
             x = sx(max(event_roots))
             y = sy(float(event["event_price"]))
             side = str(event.get("side") or "")
@@ -2907,10 +2961,17 @@ def render_online_review_html(
             cutoff_time = html.escape(
                 str(event.get("online_decision_cutoff_time") or "")
             )
+            source_proofs = ", ".join(
+                f"{source.get('bsp_code') or ''}@{source.get('confirmed_at') or ''}"
+                for source in event.get("online_source_events") or []
+                if isinstance(source, Mapping)
+            )
             tooltip = (
                 f"{disposition}; structure={structure_time}; "
                 f"first_seen={first_seen}; evidence_complete={evidence_complete}; "
                 f"signal={signal_time}; cutoff={cutoff_time}; "
+                f"opportunity={html.escape(opportunity_id)}; "
+                f"source_proofs={html.escape(source_proofs)}; "
                 "review-only, not an execution signal"
             )
             if causal_realtime:
@@ -3300,6 +3361,7 @@ def replay(args: argparse.Namespace) -> dict[str, Any]:
         ReplayMode,
         ReplayScheduler,
     )
+    from chan_bsp.trade_opportunities import paired_opportunity_id
     from mt5_sync_support.higher_level import (
         build_l0_to_l4_delivery,
         validate_l0_to_l4_sidepath_bundle,
@@ -3704,8 +3766,14 @@ def replay(args: argparse.Namespace) -> dict[str, Any]:
                     )
                     or []
                 ),
+                "prior_trade_opportunities": current_state_for_schedule.get("outbox") or [],
             }
             current_ledger_fingerprint = _ledger_fingerprint(current_ledger)
+            competing_return_pending = any(
+                len(signal.get("bsp_codes") or []) == 1
+                and any(paired_opportunity_id(source["event"]) for source in signal.get("source_events") or [])
+                for signal in current_ledger["prior_trade_opportunities"]
+            )
             ledger_changed_for_schedule = _ledger_changed_since_full_bundle(
                 current_ledger_fingerprint=current_ledger_fingerprint,
                 bundle_ledger_fingerprint=bundle_ledger_fingerprint,
@@ -3717,7 +3785,8 @@ def replay(args: argparse.Namespace) -> dict[str, Any]:
                 l0_revision=l0_revision,
                 previous_l0_revision=prior_l0_revision,
                 candidate_active=bool(
-                    current_state_for_schedule.get("open_setups")
+                    competing_return_pending
+                    or current_state_for_schedule.get("open_setups")
                     or current_warning_for_schedule.get("open_predictions")
                     or current_prewatch_for_schedule.get("open_predictions")
                 ),
@@ -4027,6 +4096,7 @@ def replay(args: argparse.Namespace) -> dict[str, Any]:
                     contract_validation=validation,
                     first_class_anchor_ledger=online_anchors,
                     l0_trend_turn_anchor_ledger=online_l0_turn_anchors,
+                    prior_trade_opportunities=current_ledger["prior_trade_opportunities"],
                     macd_rows=prefix_macd_rows,
                 )
                 full_evaluation_count += 1
@@ -4433,6 +4503,7 @@ def replay(args: argparse.Namespace) -> dict[str, Any]:
                 ).get("alerted")
                 is True
                 or dict(state.get("current_decision") or {}).get("emitted") is True
+                or any(signal.get("evidence_updated_at") == close_time for signal in state.get("outbox") or [])
             )
             if should_capture:
                 review_snapshots = retain_priority_review_snapshot(
@@ -4679,8 +4750,3 @@ def _parser() -> argparse.ArgumentParser:
         default=CORE / "target" / "release" / "seg_runner.exe",
     )
     return parser
-
-
-if __name__ == "__main__":
-    result = replay(_parser().parse_args())
-    print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -944,11 +944,11 @@ def test_l0_daily_recommendations_do_not_merge_high_level_history():
 
 def test_saved_stock_5m_v33_offline_path(tmp_path):
     config = workbench.load_workbench_config()
-    config.update(output_root=str(tmp_path / "output"), state_root=str(tmp_path / "state"))
+    config.update(output_root=str(tmp_path / "output"), state_root=str(tmp_path / "state"), recommendation_level="L0")
     scan = workbench.run_workbench_scan(["sh.600000"], config, refresh=False, as_of="2026-09-24 15:00:00")
     assert scan["success_count"] == 1, scan["results"]
     snapshot = json.loads((tmp_path / "output/stocks/sh_600000/latest.json").read_text(encoding="utf-8"))
-    assert snapshot["rule_version"] == "ver9_legal_whole_priority_v33_non_extreme_front_members"
+    assert snapshot["rule_version"] == workbench.l0_whole_priority.RULE_VERSION
     assert snapshot["contract_validation"]["passed"] is True
     assert snapshot["recommendation_level"] == "L0" and snapshot["kline_count"] > 800
     assert all(event["target_level"] == "L0" for event in snapshot["l0_signal_bundle"]["events"])
