@@ -1,8 +1,8 @@
 {
   "schema_version": "v71_r4f_core_source_manifest_v1",
   "project_version": "chan.py_ver9_V71_R4F",
-  "file_count": 1534,
-  "content_bytes_excluding_this_manifest": 28967863,
+  "file_count": 1545,
+  "content_bytes_excluding_this_manifest": 29035233,
   "manifest_self_excluded": true,
   "files": [
     {
@@ -17,13 +17,18 @@
     },
     {
       "path": ".gitignore",
-      "size": 1715,
-      "sha256": "1419332c81662a979fa690b510a8cec94b79bf2152fecddcaf249d4390247f45"
+      "size": 1791,
+      "sha256": "004a17861f7afcc30ff4579e0616ced854bf725236e3a049b396d14f20133d50"
     },
     {
       "path": "02_管理A股自动任务.cmd",
       "size": 346,
       "sha256": "00a960c04ded1ac63f5a64f3e1de15a003325badc21f9c4442fb162bcaa16aa7"
+    },
+    {
+      "path": "03_从GitHub更新.cmd",
+      "size": 268,
+      "sha256": "e6be0dae2e5ef01faacf58f481a1bf1bc480e864b3f3b90cf90b6c8b1b326bf0"
     },
     {
       "path": "ACKNOWLEDGMENTS.md",
@@ -52,13 +57,13 @@
     },
     {
       "path": "README.html",
-      "size": 2797,
-      "sha256": "1c20006380ecf0b8a3a83bf9e2cdc5a4282c07dee185ad713ae32459a33cfc6a"
+      "size": 2963,
+      "sha256": "758c0e2151a0c26e07f88d42744cefeb81f213a5a4330cba0af14d8b65ad891a"
     },
     {
       "path": "README.md",
-      "size": 5951,
-      "sha256": "70abf7971ce2b663458263a27a83f1d971458db7c95f524040b91735877ede56"
+      "size": 6303,
+      "sha256": "8ee33c3885df147505101584d62f76e04842bef27cafb10c85cfc2a416f46dfd"
     },
     {
       "path": "V70_二三类预期验收.md",
@@ -2461,14 +2466,44 @@
       "sha256": "b9a3558f97ef7abfbdb056eeb83b2880216b7c0fd444a858fff203c774310179"
     },
     {
+      "path": "deploy/build_portable_release.py",
+      "size": 4204,
+      "sha256": "5f15fdde3ab71cc9e47a3bda78e1d9b78a7e04652556321cb8675f08c43382e8"
+    },
+    {
+      "path": "deploy/github_update.py",
+      "size": 11808,
+      "sha256": "a5a94dbcd407d030b6f2a99cabc03ff604f6b57b21e4f241778c8a808c24b26a"
+    },
+    {
+      "path": "deploy/portable.py",
+      "size": 9680,
+      "sha256": "25af5a4010c00f4458835aa5ec5c0d01a10f72ee1e98fb15109019e7593576f3"
+    },
+    {
+      "path": "deploy/release_fetch.py",
+      "size": 13559,
+      "sha256": "c68c3079f4e1e95c24de1c4a4af4eaa605e36a5ac1276c5aee27e7d5b0ced2b6"
+    },
+    {
+      "path": "deploy/start_update.ps1",
+      "size": 2549,
+      "sha256": "d30aa80426ab7219a658ca0305dd613c152d1ea2b8b2430d1cb2f68065658a5c"
+    },
+    {
+      "path": "deploy/update_guard.py",
+      "size": 8131,
+      "sha256": "b520b592e7818095ab5351cd16eec662985a0249b72f0d86c1909e35a7b1d493"
+    },
+    {
       "path": "docs/ARCHITECTURE_BOUNDARIES.md",
       "size": 4631,
       "sha256": "4f473371674afa90fe078853c213a735e1cfeb69f362a81afc26f1c021e5b69d"
     },
     {
       "path": "docs/A_SHARE_AUTOMATION.md",
-      "size": 5133,
-      "sha256": "9f22472e8fb2ae02a316912d45556366e3df66111b708266030c90c92261d31a"
+      "size": 5225,
+      "sha256": "a640c0d82b365fe2b7230a130d7f202b87dfe0e576e30238c49c6aeaa8b7d2ba"
     },
     {
       "path": "docs/A_SHARE_DAILY_OFFICIAL_SCANNER.md",
@@ -2519,6 +2554,11 @@
       "path": "docs/L0_TO_L4_STABILITY_PLAN.md",
       "size": 6423,
       "sha256": "f4a00e8d5218d075569c854b498d01740483de6589973e3933488f9e397dd83a"
+    },
+    {
+      "path": "docs/PORTABLE_UPDATE.md",
+      "size": 4232,
+      "sha256": "d8c451c1527368a1e3bf5281d770f004c591e88d77c317bc72f60eafc73ffd9e"
     },
     {
       "path": "docs/QUICKSTART.md",
@@ -7066,6 +7106,16 @@
       "sha256": "19bf0196de4da231180efb5e217aad529362cbe8fda8728e8bd69d0170453d00"
     },
     {
+      "path": "tests/test_portable_update.py",
+      "size": 4605,
+      "sha256": "b551535fc71aaf5849790780b3adbd817af71ffbe6f166952cdaab7e88cd7648"
+    },
+    {
+      "path": "tests/test_release_fetch.py",
+      "size": 4725,
+      "sha256": "d451907fec906b1e0106a6f8890756361b542092432872445d509389b92d56c4"
+    },
+    {
       "path": "tests/test_replay_bsp_online_prefixes.py",
       "size": 38894,
       "sha256": "3217eb653230f63735f2a94c37797cec853457ce9db926493054290592af2a7c"
@@ -7169,6 +7219,11 @@
       "path": "tests/test_timely_l1_observation.py",
       "size": 9293,
       "sha256": "90c60102744198c89dd0706c20400f71cda3b274a09ca7134a7a01d425493064"
+    },
+    {
+      "path": "tests/test_update_guard.py",
+      "size": 2923,
+      "sha256": "cece35266ac5cce8b8e5ba433c0f013d94000a3fbbee21811af469fbef6937bb"
     },
     {
       "path": "tests/test_ver7_sidepath_batch_modes.py",

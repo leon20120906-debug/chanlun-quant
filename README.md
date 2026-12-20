@@ -9,9 +9,13 @@
 | 规则与更新 | [规则说明](VER9_RULES.md) · [本次更新](docs/V71_R4F.md) · [变更记录](CHANGELOG_VER9.md) |
 | 协作与升级 | [Git 操作与回退](docs/GIT.md) · [贡献说明](CONTRIBUTING.md) |
 
+## 从 GitHub 一键更新
+
+已安装便携版时，双击 `03_从GitHub更新.cmd` 获取最新正式版。保留配置、数据和 Windows 任务。旧版没有 03 时，只需加一次 [更新入口补丁](https://github.com/leon20120906-debug/chanlun-quant/releases/latest/download/Chan9_Updater.zip)。[升级、恢复与发布说明](docs/PORTABLE_UPDATE.md)
+
 ## Windows 便携包与 A 股自动任务
 
-**[下载 Windows x64 便携包](https://github.com/leon20120906-debug/chanlun-quant/releases/download/v71-r4f-ashare-win64/Chan9_Win64_Ashare.zip)** · [查看一键部署和停用说明](docs/A_SHARE_AUTOMATION.md)
+**[下载 Windows x64 便携包](https://github.com/leon20120906-debug/chanlun-quant/releases/latest/download/Chan9_Win64_Ashare.zip)** · [查看一键部署和停用说明](docs/A_SHARE_AUTOMATION.md)
 
 完整解压到短路径，例如 `D:\chan9`。先运行 `00_一键部署.cmd` 做离线自检，需要定时运行时再打开 `02_管理A股自动任务.cmd`。便携包内置运行环境，使用 A 股功能不需要 MT5。以下源码安装步骤只供自行构建时使用。
 

@@ -1,6 +1,8 @@
 # Windows 一键部署 A 股定时任务
 
-[下载 Windows 64 位便携包](https://github.com/leon20120906-debug/chanlun-quant/releases/download/v71-r4f-ashare-win64/Chan9_Win64_Ashare.zip) · [返回首页](../README.md)
+[下载 Windows 64 位便携包](https://github.com/leon20120906-debug/chanlun-quant/releases/latest/download/Chan9_Win64_Ashare.zip) · [返回首页](../README.md)
+
+更新无需重新注册或启用任务。请在原目录使用 [03 一键更新](PORTABLE_UPDATE.md)。
 
 ## 首次启用
 

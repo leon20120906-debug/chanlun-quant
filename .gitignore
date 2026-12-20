@@ -103,3 +103,6 @@ build/
 /runtime/
 /deploy/mt5-files.txt
 *.dpapi
+
+# Local update journal, isolated staging and recovery files
+/.chan-update/
