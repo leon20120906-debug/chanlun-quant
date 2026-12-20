@@ -12,6 +12,7 @@ from typing import Any, Mapping
 
 from chan_recursive_engine.notify.telegram import TelegramClient, load_telegram_config
 
+from .current_recipient import LEGACY, load_enrollment
 from .production_runtime import (
     LockHeldError,
     RunLock,
@@ -43,7 +44,7 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
 def _load_client(root: Path) -> TelegramClient:
-    credentials = load_telegram_config(root / TELEGRAM_CONFIG_RELATIVE)
+    credentials = load_enrollment(root) or load_telegram_config(root / TELEGRAM_CONFIG_RELATIVE)
     token = str(credentials.get("bot_token") or "").strip()
     chat_id = str(credentials.get("chat_id") or "").strip()
     if not token or not chat_id:
@@ -67,7 +68,14 @@ def _chat_hash(client: TelegramClient) -> str:
 def _verify_authorized_chat(root: Path, current_chat_hash: str) -> None:
     """Bind the new task to the last explicitly used production recipient."""
 
-    receipt_path = root / "var" / "a_share" / "state" / "daily_once" / "last_run.json"
+    receipt_path = root / LEGACY
+    # An existing production receipt always wins, including invalid or pending receipts.
+    if not receipt_path.exists() and not receipt_path.is_symlink():
+        enrolled = load_enrollment(root)
+        if enrolled is not None:
+            if _sha256_text(enrolled["chat_id"]) != current_chat_hash:
+                raise ValueError("authorized_recipient_mismatch")
+            return
     receipt = _read_json(receipt_path)
     delivery = receipt.get("delivery")
     if not isinstance(delivery, Mapping):

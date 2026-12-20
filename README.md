@@ -9,6 +9,14 @@
 | 规则与更新 | [规则说明](VER9_RULES.md) · [本次更新](docs/V71_R4F.md) · [变更记录](CHANGELOG_VER9.md) |
 | 协作与升级 | [Git 操作与回退](docs/GIT.md) · [贡献说明](CONTRIBUTING.md) |
 
+## Windows 便携包与 A 股自动任务
+
+**[下载 Windows x64 便携包](https://github.com/leon20120906-debug/chanlun-quant/releases/download/v71-r4f-ashare-win64/Chan9_Win64_Ashare.zip)** · [查看一键部署和停用说明](docs/A_SHARE_AUTOMATION.md)
+
+完整解压到短路径，例如 `D:\chan9`。先运行 `00_一键部署.cmd` 做离线自检，需要定时运行时再打开 `02_管理A股自动任务.cmd`。便携包内置运行环境，使用 A 股功能不需要 MT5。以下源码安装步骤只供自行构建时使用。
+
+自动任务默认关闭。可分别启用北京时间工作日 09:20 的盘中静默跟踪和 16:00 的收盘选股与 Telegram 推送。收盘推送需要在本机核实收件人。不要让两台电脑同时发送相同报告。内置交易日历覆盖 2026 年。
+
 ## 获取和验证
 
 在 Windows PowerShell 中执行。需要 64 位 Python 3.11 或以上版本。首次安装依赖需要联网。

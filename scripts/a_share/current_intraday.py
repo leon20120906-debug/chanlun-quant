@@ -1,7 +1,6 @@
 """One trading day of silent 5M first-point and first-return observations."""
 from __future__ import annotations
 
-import os
 import sys
 import time
 from collections import Counter, deque
@@ -18,6 +17,7 @@ for directory in ("scripts", "delivery/src", "rust_core/src"):
 from a_share.current_daily import (
     CALENDAR, DAILY, INTRADAY, SHARDS, _authorize, _clock, _read,
 )
+from a_share.current_diagnostics import expire_intraday, prepare_diagnostics
 from a_share.daily_code_bundle import verify_bundle
 from a_share_scanner.current_l0 import REVISION, _prior_anchors, analyze_current_l0, can_scan_sell
 from a_share_scanner.current_priority import TIER_NAMES, watch_tier
@@ -398,9 +398,12 @@ def worker(run_dir: Path):
         calendar.require_open(day)
         configured = _read(CODE / "rust_core/config/a_share_daily_scanner.json").get("position_ledger_path")
         ledger_path = (root / configured).resolve() if configured else None
-        os.environ["A_SHARE_DIAGNOSTICS_ROOT"] = str(run_dir / "diagnostics")
         with RunLock(root / INTRADAY / ".monitor.lock"):
-            return 0 if _session(root, day, calendar, report, ledger_path) else 2
+            prepare_diagnostics(run_dir)
+            if not _session(root, day, calendar, report, ledger_path):
+                return 2
+            expire_intraday(root, _clock())
+            return 0
     except Exception as error:
         report("FAILED", error_type=type(error).__name__)
         return 2

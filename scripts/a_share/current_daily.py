@@ -16,6 +16,7 @@ for directory in ("scripts", "delivery/src", "rust_core/src"):
     if str(CODE / directory) not in sys.path:
         sys.path.insert(0, str(CODE / directory))
 
+from a_share.current_diagnostics import prepare_diagnostics
 from a_share.daily_code_bundle import build_bundle, verify_bundle
 from a_share.worker_process import _launch_via_wmi
 from a_share_scanner.current_l0 import REVISION
@@ -219,7 +220,7 @@ def worker(run_dir: Path) -> int:
             raise RuntimeError("invalid daily launch context")
         TradingCalendar(CODE / CALENDAR).require_open(day)
         os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
-        os.environ["A_SHARE_DIAGNOSTICS_ROOT"] = str(run_dir / "diagnostics")
+        prepare_diagnostics(run_dir)
         from a_share_scanner.current_report import render_current
         from a_share_scanner.current_delivery import deliver_current, verify_current_receipts
 

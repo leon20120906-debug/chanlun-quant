@@ -1,8 +1,8 @@
 {
   "schema_version": "v71_r4f_core_source_manifest_v1",
   "project_version": "chan.py_ver9_V71_R4F",
-  "file_count": 1524,
-  "content_bytes_excluding_this_manifest": 28899417,
+  "file_count": 1534,
+  "content_bytes_excluding_this_manifest": 28967863,
   "manifest_self_excluded": true,
   "files": [
     {
@@ -17,8 +17,13 @@
     },
     {
       "path": ".gitignore",
-      "size": 1641,
-      "sha256": "2b1861289fe4599ddf87e4d2b858defb1e25482d0faa66495b84532387db845e"
+      "size": 1715,
+      "sha256": "1419332c81662a979fa690b510a8cec94b79bf2152fecddcaf249d4390247f45"
+    },
+    {
+      "path": "02_管理A股自动任务.cmd",
+      "size": 346,
+      "sha256": "00a960c04ded1ac63f5a64f3e1de15a003325badc21f9c4442fb162bcaa16aa7"
     },
     {
       "path": "ACKNOWLEDGMENTS.md",
@@ -47,13 +52,13 @@
     },
     {
       "path": "README.html",
-      "size": 2545,
-      "sha256": "93399941250e0228cc4763664c72c23f4a977f65070f5a7b809b12fa6fb42119"
+      "size": 2797,
+      "sha256": "1c20006380ecf0b8a3a83bf9e2cdc5a4282c07dee185ad713ae32459a33cfc6a"
     },
     {
       "path": "README.md",
-      "size": 5139,
-      "sha256": "e947fc44946ee11e1e97a4a98acba0c17f52d0809247ab67a96ae4ea13733ec7"
+      "size": 5951,
+      "sha256": "70abf7971ce2b663458263a27a83f1d971458db7c95f524040b91735877ede56"
     },
     {
       "path": "V70_二三类预期验收.md",
@@ -2441,14 +2446,34 @@
       "sha256": "e3046cb1b427ebfdbc186cfc6ed8a1b093727ecd3835b789b3de596de91199f1"
     },
     {
+      "path": "deploy/ashare_job.py",
+      "size": 7385,
+      "sha256": "a068f59548c8d81d2df2d8a420ab5426eea1ab0533743f9aef2ff31af3831cc7"
+    },
+    {
+      "path": "deploy/ashare_monitor.py",
+      "size": 11395,
+      "sha256": "467163e80510b1a9b84c404e2b9c493e9c14f1694974a5a09eb8d5674f6cc5d9"
+    },
+    {
+      "path": "deploy/ashare_tasks.ps1",
+      "size": 13235,
+      "sha256": "b9a3558f97ef7abfbdb056eeb83b2880216b7c0fd444a858fff203c774310179"
+    },
+    {
       "path": "docs/ARCHITECTURE_BOUNDARIES.md",
       "size": 4631,
       "sha256": "4f473371674afa90fe078853c213a735e1cfeb69f362a81afc26f1c021e5b69d"
     },
     {
+      "path": "docs/A_SHARE_AUTOMATION.md",
+      "size": 5133,
+      "sha256": "9f22472e8fb2ae02a316912d45556366e3df66111b708266030c90c92261d31a"
+    },
+    {
       "path": "docs/A_SHARE_DAILY_OFFICIAL_SCANNER.md",
-      "size": 9612,
-      "sha256": "35d7afa6c05f98e8fe2d22c88777370f242c5dddd79b0ecebbc8c700fb72691f"
+      "size": 10725,
+      "sha256": "345ec3b5792b0198ad494563fef0b8fc0e6c68fbf41f03b81d56681004ce20ad"
     },
     {
       "path": "docs/A_SHARE_MAJOR_INDICES_DAILY.md",
@@ -4417,8 +4442,8 @@
     },
     {
       "path": "rust_core/src/a_share_scanner/current_delivery.py",
-      "size": 17681,
-      "sha256": "d523c6c8fdaeae5c3022b4337c05498db4df668eeb2e8764d0be3dc7a32a9579"
+      "size": 18094,
+      "sha256": "183c162a05edd46b9112251d2a5a089497e0e6df75a78653c4a35c66ec659b31"
     },
     {
       "path": "rust_core/src/a_share_scanner/current_l0.py",
@@ -4429,6 +4454,11 @@
       "path": "rust_core/src/a_share_scanner/current_priority.py",
       "size": 6442,
       "sha256": "2068f6206e8355f56ad873035964cc0251b8fcc4ae91deb86c41af70199f165e"
+    },
+    {
+      "path": "rust_core/src/a_share_scanner/current_recipient.py",
+      "size": 3073,
+      "sha256": "d913a1c659d7e571510de88d8ce426942b47aa7fe50ed3bd7a9102b22c3a1205"
     },
     {
       "path": "rust_core/src/a_share_scanner/current_report.py",
@@ -5602,13 +5632,18 @@
     },
     {
       "path": "scripts/a_share/current_daily.py",
-      "size": 14205,
-      "sha256": "876a5c630fb7272fcf66227799c7629b40ba150753689962de790622303692f6"
+      "size": 14224,
+      "sha256": "990918fd16e6d47826f3fc1b35ca1b4e98128ee202dc94e9b4eef5c3f571ca0d"
+    },
+    {
+      "path": "scripts/a_share/current_diagnostics.py",
+      "size": 11160,
+      "sha256": "078303a72c42867941d041046991890d91edca8491c649f6d6d5bf206fcb843e"
     },
     {
       "path": "scripts/a_share/current_intraday.py",
-      "size": 21314,
-      "sha256": "8869a3f47ab1fe0e9d5597f83fe0f5d02997fdee4b3084483cef3b1fe7264660"
+      "size": 21423,
+      "sha256": "830192c70777a4b0c5a90c0fe4330d58638c2a6abf10a0e3a29aa0224bca806f"
     },
     {
       "path": "scripts/a_share/daily_code_bundle.py",
@@ -5652,8 +5687,8 @@
     },
     {
       "path": "scripts/a_share/run_current_l0.py",
-      "size": 2640,
-      "sha256": "665199e12c6dddd55cceb1207f44b181c98baa05ebe295aa5022a0bc3fbe116a"
+      "size": 2846,
+      "sha256": "4bee4e48169570f770992a23dcb0f63f9884b37b75631fa33d9c5b45758fb8c6"
     },
     {
       "path": "scripts/a_share/run_daily_buy_recommendation.py",
@@ -6761,6 +6796,11 @@
       "sha256": "6e4088aebc01df4f7bda8af92643fdb2c7ee8c4ece19190ba89b0cb91fb42fca"
     },
     {
+      "path": "tests/test_a_share_current_diagnostics.py",
+      "size": 5362,
+      "sha256": "31131ecf87628b48c3c2b3aaaa42429ac47bd95dd72fed28f8ca27bb698e2655"
+    },
+    {
       "path": "tests/test_a_share_daily_chart_attachment.py",
       "size": 4786,
       "sha256": "a847e902836384cbbb03d2399613b9f69e269595f1a48bae2c263c6b6ace005d"
@@ -6934,6 +6974,16 @@
       "path": "tests/test_anchor_history_adapters.py",
       "size": 2069,
       "sha256": "93c10f92bf7af3134e926ef5a5ee14606f235becc318f6bbbaf4e368209e4a40"
+    },
+    {
+      "path": "tests/test_ashare_job.py",
+      "size": 3274,
+      "sha256": "516898f57d28330f1586a846fb0b20d13702390664e708e0916fa6d3412b56ea"
+    },
+    {
+      "path": "tests/test_ashare_monitor.py",
+      "size": 5085,
+      "sha256": "b0beef9d39c0b8b731218723f47f6e251ac4aaa5fa93f56bb2aa7c85a3b745dc"
     },
     {
       "path": "tests/test_benchmark_mt5_full_pipeline.py",

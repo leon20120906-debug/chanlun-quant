@@ -98,3 +98,8 @@ build/
 *.local.yml
 *.local.yaml
 *.local.env
+
+# Local machine deploy artifacts
+/runtime/
+/deploy/mt5-files.txt
+*.dpapi

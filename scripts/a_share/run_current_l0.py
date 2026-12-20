@@ -35,6 +35,10 @@ def main(argv: list[str] | None = None) -> int:
         from a_share.current_daily import launch
         return launch(ROOT, intraday=True) if args.intraday else launch(ROOT)
     output = args.output_dir or ROOT / "var/output/a_share_current_l0"
+    if not args.offline:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from a_share.current_diagnostics import prepare_diagnostics
+        prepare_diagnostics(ROOT / "var/a_share", manual=True)
     payload = run_current_scan(
         repo_root=ROOT,
         output_dir=output,
